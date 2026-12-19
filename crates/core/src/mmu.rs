@@ -1,0 +1,97 @@
+//! Sv39 address translation. No TLB yet: every access walks the page table.
+
+use crate::bus::Bus;
+use crate::cpu::{Access, Cpu, Exception, Prv, CAUSE_FETCH_ACCESS, CAUSE_FETCH_PAGE, CAUSE_LOAD_ACCESS, CAUSE_LOAD_PAGE, CAUSE_STORE_ACCESS, CAUSE_STORE_PAGE};
+use crate::csr::{MPP, MPP_SHIFT, MPRV, MXR, SUM};
+
+const PTE_V: u64 = 1;
+const PTE_R: u64 = 1 << 1;
+const PTE_W: u64 = 1 << 2;
+const PTE_X: u64 = 1 << 3;
+const PTE_U: u64 = 1 << 4;
+const PTE_A: u64 = 1 << 6;
+const PTE_D: u64 = 1 << 7;
+const PPN_MASK: u64 = (1 << 44) - 1;
+
+fn page_fault(a: Access) -> u64 {
+    match a {
+        Access::Fetch => CAUSE_FETCH_PAGE,
+        Access::Load => CAUSE_LOAD_PAGE,
+        Access::Store => CAUSE_STORE_PAGE,
+    }
+}
+fn access_fault(a: Access) -> u64 {
+    match a {
+        Access::Fetch => CAUSE_FETCH_ACCESS,
+        Access::Load => CAUSE_LOAD_ACCESS,
+        Access::Store => CAUSE_STORE_ACCESS,
+    }
+}
+
+impl<B: Bus> Cpu<B> {
+    fn effective_prv(&self, a: Access) -> Prv {
+        let st = self.csr.mstatus;
+        if a != Access::Fetch && st & MPRV != 0 {
+            match (st & MPP) >> MPP_SHIFT {
+                3 => Prv::M,
+                1 => Prv::S,
+                _ => Prv::U,
+            }
+        } else {
+            self.prv
+        }
+    }
+
+    pub(crate) fn translate(&mut self, va: u64, a: Access) -> Result<u64, Exception> {
+        let prv = self.effective_prv(a);
+        let satp = self.csr.satp;
+        if prv == Prv::M || satp >> 60 == 0 {
+            return Ok(va);
+        }
+        let pf = Exception { cause: page_fault(a), tval: va };
+        if (((va as i64) << 25) >> 25) as u64 != va {
+            return Err(pf);
+        }
+        let st = self.csr.mstatus;
+        let mut table = satp & PPN_MASK;
+        let mut level = 2u32;
+        loop {
+            let idx = (va >> (12 + 9 * level)) & 0x1ff;
+            let pte_addr = (table << 12) + idx * 8;
+            let pte = self.bus.load(pte_addr, 8).map_err(|_| Exception { cause: access_fault(a), tval: va })?;
+            if pte & PTE_V == 0 || (pte & PTE_R == 0 && pte & PTE_W != 0) || pte >> 54 != 0 {
+                return Err(pf);
+            }
+            let ppn = (pte >> 10) & PPN_MASK;
+            if pte & (PTE_R | PTE_X) == 0 {
+                if level == 0 {
+                    return Err(pf);
+                }
+                level -= 1;
+                table = ppn;
+                continue;
+            }
+            let user_ok = if prv == Prv::U {
+                pte & PTE_U != 0
+            } else {
+                pte & PTE_U == 0 || (st & SUM != 0 && a != Access::Fetch)
+            };
+            let perm_ok = match a {
+                Access::Fetch => pte & PTE_X != 0,
+                Access::Load => pte & PTE_R != 0 || (st & MXR != 0 && pte & PTE_X != 0),
+                Access::Store => pte & PTE_W != 0,
+            };
+            let low_mask = (1u64 << (9 * level)) - 1;
+            if !user_ok || !perm_ok || ppn & low_mask != 0 {
+                return Err(pf);
+            }
+            // Hardware A/D update, like QEMU: set the bits instead of faulting.
+            let want = pte | PTE_A | if a == Access::Store { PTE_D } else { 0 };
+            if want != pte {
+                self.bus.store(pte_addr, 8, want).map_err(|_| Exception { cause: access_fault(a), tval: va })?;
+            }
+            let ppn = (ppn & !low_mask) | ((va >> 12) & low_mask);
+            return Ok((ppn << 12) | (va & 0xfff));
+        }
+    }
+}

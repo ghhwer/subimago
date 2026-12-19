@@ -1,0 +1,96 @@
+# Subimago design (v0, living document)
+
+## Shape
+
+```
+ browser page ── xterm.js ─┐
+                           │ JS shim (thin, in a Worker)
+ ┌─────────────────────────▼───────────────────────────────────┐
+ │ subimago.wasm (Rust)                                         │
+ │  core    RV64 hart: interpreter now, WASM JIT later          │
+ │  devices CLINT/PLIC, UART|virtio-console, virtio-9p, virtio-net │
+ │  netstack  userspace gateway: DHCP, DNS, TCP/UDP termination │
+ └───────────────────────────────┬──────────────────────────────┘
+                                 │ Transport (trait; JS implements it)
+                  ┌──────────────┴───────────────┐
+                  │ relay service (HTTP/fetch)   │  ← the only thing that
+                  └──────────────┬───────────────┘    leaves the sandbox
+                              internet
+```
+
+The guest is a real Linux (riscv64, Alpine/musl userland). Nothing in it is
+patched; the guest sees an ordinary ethernet NIC.
+
+## Networking
+
+Browsers cannot open raw TCP/UDP sockets, so a guest that "reaches the
+network" needs a relay somewhere. Decisions:
+
+1. **virtio-net in the guest, userspace gateway in the WASM.** The guest gets
+   a NIC, DHCP lease and a DNS server, all answered by our Rust netstack
+   (`smoltcp` is the candidate). The gateway terminates the guest's TCP
+   connections and UDP flows itself, so no raw frames ever leave the sandbox.
+2. **The gateway talks to the outside through a `Transport` trait**, not a
+   concrete socket API. One method set: open stream (host, port), send,
+   receive, close; plus datagrams and DNS lookup. JS implements it.
+3. **First transport: a `fetch()` relay** (docs/RELAY.md). One multiplexed
+   HTTP endpoint carries framed TCP streams, so it works from any page, Worker
+   or proxy-fronted host with no WebSocket support required. The relay is a
+   separate service the page is pointed at; for dev it's `cargo run -p
+   subimago-relay` on this machine, later it's a hosted service with the same
+   API. Alternatives stay open behind the same trait: WebSocket/Wisp for lower
+   latency, WebTransport, or a native socket transport when the core runs
+   outside a browser (tests, CLI, server-side scale-out).
+4. **Hermetic by default.** No `Transport` means no NIC, and the guest cannot
+   reach the host or the network at all. A transport is opt-in per instance and
+   carries a policy (allow/deny host and port lists, rate and byte limits,
+   no RFC1918 / loopback targets by default). Policy is enforced in the
+   gateway *and* should be enforced by the relay; the relay is untrusted
+   infrastructure from the sandbox's point of view, not a security boundary
+   we depend on.
+5. **TLS stays in the guest.** The relay sees ciphertext, so `apk`, `pip`,
+   `npm` and `curl` work against real HTTPS servers without us touching
+   certificate handling. The rootfs ships a CA bundle.
+
+Why not a full virtual L2 bridge to the relay? It is simpler on the wire, but
+the relay would then see guest frames and have to enforce isolation per
+instance. Terminating in the gateway keeps the policy point inside the
+sandbox and makes the thousand-instances-per-relay case cheap.
+
+## Phases
+
+| Phase | Deliverable | Status |
+|---|---|---|
+| 0 | Workspace, RV64IM interpreter, tests, builds for wasm32 | done |
+| 1a | A, C, Zicsr, M/S/U privilege, traps/delegation, interrupts, Sv39 (hand-written tests; PMP stored, not enforced; no TLB) | done |
+| 1b | Official riscv-tests: all 245 rv64ui/um/ua/uc/uf/ud/mi/si binaries pass (`make isa`); `breakpoint` skipped (needs debug triggers) | done |
+| 1c | F/D via rustc_apfloat (own sqrt, NaN-boxing, canonical NaNs); all rv64uf/ud pass | done |
+| 2 | CLINT/PLIC/UART; boot OpenSBI + Linux to busybox, natively (no browser) | |
+| 3 | WASM build + xterm.js page. **Milestone A minus fs/net** | |
+| 4 | virtio-9p with a host-visible VFS. **Milestone A** | |
+| 4.5 | Relay service + fetch client, policy, e2e tests (`crates/relay`, `web/relay-client.js`) | done |
+| 5 | virtio-net + in-WASM gateway (smoltcp) wired to the relay client; `wget` from the page works | |
+| 6 | Snapshot/restore, CoW memory | |
+| 7 | Python, then Node (measure; WASM JIT if needed). **Milestone B** | |
+
+Network (phase 5) is deliberately ordered after the filesystem, but its
+interfaces (`Transport`, device model) are fixed now so earlier phases don't
+paint us into a corner.
+
+## Why our own core
+
+Surveyed 2026-12: the Rust RISC-V crates on crates.io are either stale
+(`rvemu` 2021, `rv64emu` 2023) or RV64IMAC only (`rueda-rvemu`). Mainstream
+riscv64 userlands (Alpine, Debian) are built for rv64gc and need F/D. We
+also need the memory model to support snapshots and CoW, and the dispatch
+loop to be replaceable by a JIT. Writing the core is a few thousand lines;
+the existing ones remain useful as test oracles.
+
+## Open questions
+
+- Guest image: Alpine minirootfs + a kernel we build ourselves (needs a
+  riscv64 cross toolchain, which this machine does not have yet) vs. a
+  prebuilt kernel from a distro. Prebuilt first, to unblock phase 2.
+- Relay deployment: who runs it for users of a hosted page? Self-hosted
+  only for now.
+- SMP/threads: single hart until phase 7.

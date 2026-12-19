@@ -1,0 +1,11 @@
+[package]
+name = "subimago-relay"
+version = "0.0.1"
+edition.workspace = true
+description = "Stream relay: lets a sandboxed page reach TCP through plain fetch()."
+
+[dependencies]
+axum = "0.8"
+rand = "0.10.5"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
+tower-http = { version = "0.7.1", features = ["cors"] }
