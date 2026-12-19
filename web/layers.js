@@ -74,16 +74,28 @@ export function mergeStack(manifests) {
   return map;
 }
 
+/**
+ * What one layer holds, as it is: every entry (including whiteouts, which mean "deleted here"), not merged
+ * with anything. A layer lists only what changed, so the directories above its files are usually not in it;
+ * those are added as `implicit` directories so the files can be reached.
+ */
+export function layerView(manifest, layer) {
+  const map = new Map();
+  for (const e of manifest.entries) map.set(e.path, { entry: e, layer });
+  for (const path of [...map.keys()]) {
+    for (let p = parentOf(path); p && !map.has(p); p = parentOf(p)) {
+      map.set(p, { entry: { type: 'dir', path: p, mode: 0o755, uid: 0, gid: 0, mtime: 0, size: 0, chunks: [], target: '', implicit: true }, layer });
+    }
+  }
+  return map;
+}
+
 /** A browsable view: Map(dir path -> sorted children), with `''` the root. Entries without a listed
  *  parent directory are ignored (a stack Rust accepted never has them). */
 export function buildIndex(map) {
   const kids = new Map([['', []]]);
-  for (const [path, v] of map) {
-    if (!kids.has(parentOf(path)) && parentOf(path) !== '') continue;
-    if (!kids.has(parentOf(path))) kids.set(parentOf(path), []);
-    kids.get(parentOf(path)).push(path);
-    if (v.entry.type === 'dir') kids.set(path, kids.get(path) ?? []);
-  }
+  for (const [path, v] of map) if (v.entry.type === 'dir') kids.set(path, []); // every directory first: map order is arbitrary
+  for (const path of map.keys()) kids.get(parentOf(path))?.push(path);
   for (const list of kids.values()) {
     list.sort((a, b) => {
       const da = map.get(a)?.entry.type === 'dir', db = map.get(b)?.entry.type === 'dir';

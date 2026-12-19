@@ -127,6 +127,27 @@ test('a layer whose data is missing from the store is incomplete, not usable', a
   await settled(2);
 });
 
+test('"browse this layer" shows the layer\'s own diff, including files under unlisted parents and deletions', async (t) => {
+  if (!ready) return t.skip();
+  const l = await put(manifest('W etc/motd', 'D opt/zzsub 755 0 0 0', 'F opt/zzsub/f 644 0 0 0 0 -'));
+  add(l);
+  await settled(3);
+  tab('Stack');
+  const card = cards()[0]; // top of the stack
+  click([...card.querySelectorAll('button')].find((b) => b.textContent === 'browse this layer'));
+  const names = () => rows().map((r) => r.replace(/ \((context|deleted)\)$/, ''));
+  await wait(() => names().includes('opt'), () => 'diff root listing: rows=' + JSON.stringify(rows()) + ' stack=' + JSON.stringify(panel.stack.map((x) => [x.status, x.detail])) + ' text=' + panel.shadowRoot.textContent.replace(/\s+/g, ' ').slice(-200));
+  assert.deepEqual(names().sort(), ['etc', 'opt'], 'only what this layer touches, not the whole base');
+  click([...panel.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('etc')));
+  await wait(() => /motd/.test(panel.shadowRoot.textContent) && /deleted/.test(panel.shadowRoot.textContent), 'whiteout listed');
+  click([...panel.shadowRoot.querySelectorAll('.crumbs span')][0]);
+  click([...panel.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('opt')));
+  await wait(() => rows().some((r) => r.startsWith('zzsub')), 'file under an unlisted parent');
+  panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: l }, bubbles: true }));
+  await settled(2);
+  tab('Browse');
+});
+
 test('boot passes only validated manifests; commit uploads chunks then the manifest, and the layer joins the stack', async (t) => {
   if (!ready) return t.skip();
   click($('boot'));

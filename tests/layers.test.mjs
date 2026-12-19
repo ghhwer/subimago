@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { parseManifest, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes } from '../web/layers.js';
+import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes } from '../web/layers.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const D = (n) => n.repeat(64).slice(0, 64);
@@ -79,4 +79,20 @@ test('the real base layer parses and merges to the same entry count the builder 
   const idx = buildIndex(map);
   assert.ok(listDir(idx, map, '').some((e) => e.name === 'bin'));
   assert.ok(listDir(idx, map, 'bin').length > 10);
+});
+
+test('a single layer is shown as its diff: files under unlisted parents are reachable, deletions are visible', () => {
+  // The shape a guest commit produces: no entry for "opt" or "etc", only what changed.
+  const diff = m('W etc/motd', 'D opt/demo 755 0 0 0', 'F opt/demo/note.txt 644 0 0 0 3 ' + D('a') + ':3', 'F root/.ash_history 600 0 0 0 0 -');
+  assert.deepEqual(listDir(buildIndex(mergeStack([diff])), mergeStack([diff]), ''), [], 'merged view of a lone diff cannot reach them (the bug)');
+  const map = layerView(diff, 3);
+  const idx = buildIndex(map);
+  assert.deepEqual(listDir(idx, map, '').map((e) => e.name), ['etc', 'opt', 'root']);
+  assert.ok(listDir(idx, map, '').every((e) => e.entry.implicit), 'parents are marked as context');
+  assert.deepEqual(listDir(idx, map, 'opt').map((e) => [e.name, !!e.entry.implicit]), [['demo', false]]);
+  assert.deepEqual(listDir(idx, map, 'opt/demo').map((e) => e.name), ['note.txt']);
+  const gone = listDir(idx, map, 'etc');
+  assert.deepEqual(gone.map((e) => [e.name, e.entry.type]), [['motd', 'whiteout']], 'deletions are listed, not applied');
+  assert.ok([...map.values()].every((v) => v.layer === 3));
+  assert.deepEqual(search(map, 'note').map((e) => e.path), ['opt/demo/note.txt']);
 });

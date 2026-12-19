@@ -6,7 +6,7 @@
 // Events (bubbling): layer-add {digest}, layer-remove {digest}, verify-data, refresh-changes,
 //                    retry-upload, refresh-known
 
-import { mergeStack, buildIndex, listDir, search, fmtBytes, fmtMode } from './layers.js';
+import { mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode } from './layers.js';
 
 const PALETTE = ['#8b949e', '#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#f778ba', '#39c5cf', '#ff9b6b'];
 const colorOf = (i) => PALETTE[i % PALETTE.length];
@@ -88,10 +88,15 @@ class LayerPanel extends HTMLElement {
     for (const l of this.#stack) { if (!l.usable || !l.parsed) break; usable.push(l); }
     const key = usable.map((l) => l.digest).join() + '|' + this.#source;
     if (this.#merged?.key !== key) {
-      const src = this.#source === 'merged' ? usable : usable.filter((l, i) => i === this.#source);
-      const map = mergeStack(src.map((l) => l.parsed));
-      if (this.#source !== 'merged') for (const v of map.values()) v.layer = this.#source;
-      else for (const v of map.values()) v.layer = usable[v.layer] ? this.#stack.indexOf(usable[v.layer]) : 0;
+      let map;
+      if (this.#source === 'merged') {
+        map = mergeStack(usable.map((l) => l.parsed));
+        for (const v of map.values()) v.layer = usable[v.layer] ? this.#stack.indexOf(usable[v.layer]) : 0;
+      } else {
+        // One layer on its own: its diff, not the result of applying it.
+        const l = this.#stack[this.#source];
+        map = l?.usable && l.parsed ? layerView(l.parsed, this.#source) : new Map();
+      }
       this.#merged = { key, map, index: buildIndex(map), count: usable.length };
     }
     return this.#merged;
@@ -126,7 +131,7 @@ class LayerPanel extends HTMLElement {
         h('div', { class: 'mono', title: l.digest }, short(l.digest) + '…'),
         h('div', { class: 'dim' }, l.usable || l.entries ? `${l.entries} entries · ${fmtBytes(l.bytes)}` : '', l.pending ? ' · not uploaded' : ''),
         !l.usable && h('div', { class: 'err' }, l.detail || l.status),
-        l.usable && h('div', { class: 'row', style: 'margin-top:.3rem' }, h('button', { class: 'b', onclick: () => { this.#source = i; this.#path = ''; this.#selected = null; this.#tab = 'browse'; this.#render(); } }, 'browse this layer')));
+        l.usable && h('div', { class: 'row', style: 'margin-top:.3rem' }, h('button', { class: 'b', onclick: () => { this.#source = i; this.#path = ''; this.#query = ''; this.#selected = null; this.#preview = null; this.#tab = 'browse'; this.#render(); } }, 'browse this layer')));
     });
     const candidates = this.#known.filter((k) => !inStack.has(k.digest));
     const sel = h('select', { class: 'grow' }, h('option', { value: '' }, candidates.length ? 'layers in the store…' : '(no other layers in the store)'),
@@ -153,7 +158,7 @@ class LayerPanel extends HTMLElement {
   #renderBrowse() {
     const { map, index, count } = this.#view();
     if (!count) return h('div', { class: 'dim' }, 'No usable layers to browse.');
-    const src = h('select', { onchange: (e) => { this.#source = e.target.value === 'merged' ? 'merged' : +e.target.value; this.#path = ''; this.#selected = null; this.#render(); } },
+    const src = h('select', { onchange: (e) => { this.#source = e.target.value === 'merged' ? 'merged' : +e.target.value; this.#path = ''; this.#query = ''; this.#selected = null; this.#preview = null; this.#render(); } },
       h('option', { value: 'merged', selected: this.#source === 'merged' }, 'merged stack'),
       this.#stack.map((l, i) => l.usable && h('option', { value: i, selected: this.#source === i }, `only layer ${i} (${short(l.digest)})`)));
     const q = h('input', { class: 'grow', placeholder: 'find a path…', value: this.#query, oninput: (e) => { this.#query = e.target.value; this.#renderList(listBox); } });
@@ -169,19 +174,19 @@ class LayerPanel extends HTMLElement {
   #renderList(box) {
     const { map, index } = this.#view();
     const rows = this.#query ? search(map, this.#query) : listDir(index, map, this.#path);
-    box.replaceChildren(rows.length ? h('table', {}, rows.map((r) => this.#row(r))) : h('div', { class: 'dim' }, this.#query ? 'no matches' : 'empty directory'),
-      this.#query && rows.length >= 200 && h('div', { class: 'dim' }, 'showing the first 200 matches'));
+    box.replaceChildren(...[rows.length ? h('table', {}, rows.map((r) => this.#row(r))) : h('div', { class: 'dim' }, this.#query ? 'no matches' : 'empty directory'),
+      this.#query && rows.length >= 200 && h('div', { class: 'dim' }, 'showing the first 200 matches')].filter(Boolean));
   }
 
   #row(r) {
     const e = r.entry;
-    const icon = e.type === 'dir' ? '📁' : e.type === 'link' ? '🔗' : '📄';
+    const icon = e.type === 'dir' ? '📁' : e.type === 'link' ? '🔗' : e.type === 'whiteout' ? '🚫' : '📄';
     const label = this.#query ? r.path : r.name;
     return h('tr', { class: 'item', onclick: () => (e.type === 'dir' ? this.#cd(r.path) : this.#open(r)) },
       h('td', {}, icon),
-      h('td', { class: 'name mono', title: r.path }, label, e.type === 'link' && h('span', { class: 'dim' }, ` → ${e.target}`)),
+      h('td', { class: `name mono ${e.type === 'whiteout' ? 'D' : ''}`, title: e.type === 'whiteout' ? `${r.path}: deleted by this layer` : e.implicit ? `${r.path}: not changed by this layer, shown so its files can be reached` : r.path }, label, e.type === 'link' && h('span', { class: 'dim' }, ` → ${e.target}`), e.type === 'whiteout' && h('span', { class: 'dim' }, ' (deleted)'), e.implicit && h('span', { class: 'dim' }, ' (context)')),
       h('td', { class: 'dim mono' }, e.type === 'file' ? fmtBytes(e.size) : ''),
-      h('td', { class: 'dim mono' }, fmtMode(e.type, e.mode)),
+      h('td', { class: 'dim mono' }, e.type === 'whiteout' ? '' : fmtMode(e.type, e.mode)),
       h('td', {}, h('span', { class: 'dot', style: `--c:${colorOf(r.layer)}`, title: `layer ${r.layer}` }), String(r.layer)));
   }
 
