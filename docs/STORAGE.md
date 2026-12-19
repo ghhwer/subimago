@@ -1,0 +1,143 @@
+# Subimago storage (v0 sketch, nothing implemented)
+
+Layered, content-addressed guest filesystem. Status: design only; lands with
+phase 4 (virtio-9p) of docs/DESIGN.md.
+
+## Goals
+
+- Immutable base image; everything else is a stack of diffs on top.
+- A client selects a state by naming a few layer hashes (2-4 typical): "base +
+  python + my logged-in tools".
+- A session can commit its changes as a new layer and restore it later.
+- Constraints on the filesystem are enforced by the emulator, never by the
+  guest.
+
+## Shape
+
+```
+guest ── plain 9p mount ──► VFS (in subimago.wasm)
+                              ├─ upper   (writable, per instance, in memory)
+                              ├─ layer N (ro)
+                              ├─ …
+                              └─ base    (ro)
+                                   ▲ chunks, verified by digest
+                         ┌─────────┴──────────┐
+                         │ layer store (HTTP) │  untrusted blob service
+                         └────────────────────┘
+```
+
+The union lives in our Rust VFS, not in guest overlayfs. The guest sees one
+ordinary filesystem, so nothing in it can bypass the policy, and the upper
+layer is a host-visible data structure we can diff, commit and snapshot.
+
+## Layer model
+
+```
+Layer    { manifest digest, built_on: Option<stack_id>, sealed: bool, entries }
+Entry    = Dir | File{size, mode, chunks:[(digest, len)]} | Symlink
+         | Whiteout | OpaqueDir          (OCI `.wh.` semantics)
+Stack    = base + [h1..hn] (ro) + upper (rw)
+stack_id = H(base, h1, …, hn)            order is part of the identity
+```
+
+- Lookup walks top to bottom. A whiteout hides everything below it; an opaque
+  dir hides lower contents of that dir.
+- Read-only layers are flattened into a single path index at mount time;
+  only the upper layer is mutable. Cache the index by `stack_id`.
+- Writing to a lower file copies it up into the upper layer.
+- File content is chunked and fetched lazily, so the page only downloads what
+  the guest touches. Chunks are shared across layers and instances.
+- Chunk boundaries are the writer's choice: the manifest lists explicit
+  `(digest, len)` pairs, so readers never assume a strategy. v1 writes
+  fixed-size chunks (small files are a single chunk); content-defined chunking
+  can be added later per layer without a format change.
+- Layer count is capped (4-8) so lookup cost stays bounded.
+
+## Composition
+
+Layers are mixins, not a strict chain: a client picks them independently.
+`built_on` records the stack a layer was committed against. It is advisory:
+a mismatch warns, it does not fail the mount, because a layer built on
+`base+python` may be harmless on `base+node`, or not (package db drift). A
+layer may opt into strict mode and require its exact `built_on`.
+
+## Commit
+
+1. The upper layer holds creates, modifications and whiteouts since mount.
+2. Serialize it: chunk, hash chunks, build the manifest, hash the manifest.
+3. Upload only chunks the store does not already have, then the manifest.
+4. The new manifest digest is the new layer. The client appends it to its
+   list, or re-commits to replace the previous top layer (squash).
+
+Restore is the same stack with the new digest included.
+
+## Layer store
+
+A server-side, content-addressed blob service. Deliberately dumb, same trust
+posture as the relay (docs/RELAY.md): untrusted infrastructure.
+
+- `GET /blob/<digest>`, `PUT /blob/<digest>` (server recomputes and rejects a
+  mismatch), `HEAD` for "do you have it" before upload.
+- No semantics in the server: it never parses manifests.
+- The WASM verifies every chunk and manifest against its digest. A hostile
+  store can withhold data but cannot change it.
+- Dev store: a directory on disk behind the same API.
+
+## Constraints
+
+Enforced in the VFS, returned to the guest as errno:
+
+- **Immutable base.** The base is never written. Writes copy up; chosen
+  subtrees can be marked never-writable (`EROFS`).
+- **Client layers are untrusted input.** Validate at mount: reject malformed
+  entries and digest mismatches; strip or reject device nodes and, by policy,
+  setuid/setgid; cap total size, entry count, path depth and name length.
+  Symlinks and `..` are guest-side data and never resolve to host paths.
+- **Upper-layer limits.** Byte and inode quota (`ENOSPC`), max file size.
+
+## Public and sealed layers
+
+Layers can contain credentials ("keys logged in"). A digest is not access
+control, so layers come in two kinds:
+
+- **Public**: plain, deduplicated, shareable (base, python, node).
+- **Sealed**: private to a client. Encrypted client-side; the store holds only
+  ciphertext.
+
+Deferred: encryption. v1 ships public layers only, but the manifest reserves
+`sealed` and an `encryption` field so adding it later is not a format change.
+Until it lands, do not commit credentials into a layer on a shared store.
+
+## Scope
+
+v1:
+1. Manifest and chunk format (digests, `built_on`, reserved `sealed`).
+2. In-memory stack (base + N ro layers + upper) behind virtio-9p.
+3. Commit to a layer, against the dev directory store.
+4. Mount-time validation of client layers.
+
+Deferred: sealed layers and encryption, squash tooling, hosted store, OCI
+import, persistence of an uncommitted upper across reloads.
+
+## Decisions
+
+- **Restore is a hash list.** The service takes an ordered list of layer
+  digests. Anything that wants names or presets (a user, a catalog, a build
+  system) translates them to a list on its side; the core knows only digests.
+- **Boot path: tiny initramfs, then `switch_root`.** The initramfs (busybox
+  plus `/init`, not layered) mounts the 9p share, mounts tmpfs on `/tmp`,
+  `/run` and `/dev/shm`, then switches root. The tmpfs mounts never cross 9p,
+  so scratch data stays out of committed layers. The kernel needs `9P_FS`,
+  `NET_9P`, `NET_9P_VIRTIO`. Check the 9p `cache=` mode early: executables
+  need mmap to work on the mount.
+
+## Open questions
+
+- Fixed chunk size (and whether to cap file size for single-chunk files).
+  **To benchmark** once commit exists: try e.g. 16/64/256 KiB on real layers
+  (base, python, node, a typical session upper). Measure dedup ratio across
+  layer versions, manifest size, request count and latency for lazy fetch,
+  and commit time.
+- Which paths besides the tmpfs mounts should be excluded from commit
+  (e.g. `/var/cache`)? **To benchmark:** diff the upper layer after typical
+  sessions (apk add, pip install, login flows) and see what is noise.

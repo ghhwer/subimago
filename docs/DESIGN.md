@@ -57,6 +57,12 @@ the relay would then see guest frames and have to enforce isolation per
 instance. Terminating in the gateway keeps the policy point inside the
 sandbox and makes the thousand-instances-per-relay case cheap.
 
+## Storage
+
+The guest filesystem is an immutable base plus content-addressed diff layers, served
+by a VFS inside the WASM over virtio-9p, with layers fetched from an untrusted
+store. See docs/STORAGE.md.
+
 ## Phases
 
 | Phase | Deliverable | Status |
@@ -67,8 +73,8 @@ sandbox and makes the thousand-instances-per-relay case cheap.
 | 1c | F/D via rustc_apfloat (own sqrt, NaN-boxing, canonical NaNs); all rv64uf/ud pass | done |
 | 2a | TLB; CLINT, PLIC, 16550 UART; generated device tree; native SBI (no firmware blob); deterministic instruction-based time with idle fast-forward; terminal runner (`crates/machine`, `crates/cli`; 4 bare-metal programs pass) | done |
 | 2b | Boot Linux 6.12 to a busybox shell (`make linux && make boot`): 464M instructions, ~13 s native / ~20 s in wasm-under-Node, deterministic. Idle waits in real time (`--fast-forward` for CI) | done |
-| 3 | WASM build (~120 KB, no imports) + xterm.js page in a Worker (`crates/web`, `web/`, `make serve`). Linux boot + typed commands verified through the same wasm/JS wrapper in Node; the page itself (HTML/xterm/Worker) not yet exercised in a real browser. **Milestone A minus fs/net** | built |
-| 4 | virtio-9p with a host-visible VFS. **Milestone A** | |
+| 3 | WASM build (~120 KB, no imports) + xterm.js page in a Worker (`crates/web`, `web/`, `make serve`). Linux boot + typed commands verified through the same wasm/JS wrapper in Node; the page itself (HTML/xterm/Worker) confirmed working in a real browser (no network, as expected before phase 5). **Milestone A minus fs/net** | done |
+| 4 | virtio-9p with a host-visible VFS, layered and content-addressed (docs/STORAGE.md). **Milestone A** | |
 | 4.5 | Relay service + fetch client, policy, e2e tests (`crates/relay`, `web/relay-client.js`) | done |
 | 5 | virtio-net + in-WASM gateway (smoltcp) wired to the relay client; `wget` from the page works | |
 | 6 | Snapshot/restore, CoW memory | |
