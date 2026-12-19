@@ -59,6 +59,14 @@ pub struct Cpu<B: Bus> {
     pub csr: Csr,
     pub bus: B,
     pub(crate) reservation: Option<u64>,
+    pub(crate) tlb: Box<crate::mmu::Tlb>,
+    /// When set, `ecall` from S-mode does not trap: it sets `host_call` and
+    /// retires, so the embedder can act as the M-mode firmware (SBI).
+    pub sbi_intercept: bool,
+    /// An intercepted S-mode ecall just retired; arguments are in a0-a7.
+    pub host_call: bool,
+    /// A `wfi` retired (and nothing was pending when the embedder last looked).
+    pub wfi: bool,
     /// Set when an instruction wrote minstret/mcycle: that write replaces the
     /// increment the instruction would otherwise have caused.
     pub(crate) instret_written: bool,
@@ -70,7 +78,12 @@ fn sext32(v: u32) -> u64 {
 
 impl<B: Bus> Cpu<B> {
     pub fn new(bus: B, pc: u64) -> Self {
-        Self { regs: [0; 32], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, instret_written: false }
+        Self { regs: [0; 32], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
+    }
+
+    /// Drop all cached translations (an embedder acting as firmware needs this for SBI fences).
+    pub fn flush_tlb(&mut self) {
+        self.tlb.flush();
     }
 
     fn set(&mut self, rd: usize, v: u64) {
@@ -319,7 +332,9 @@ impl<B: Bus> Cpu<B> {
                             if self.prv == Prv::U || (self.prv == Prv::S && self.csr.mstatus & TVM != 0) {
                                 return Err(illegal);
                             }
+                            self.tlb.flush();
                         }
+                        0x000 if self.sbi_intercept && self.prv == Prv::S => self.host_call = true,
                         0x000 => return Err(Exception::new(CAUSE_ECALL_U + [0, 1, 0, 3][self.prv as usize], 0)),
                         0x001 => return Err(Exception::new(CAUSE_BREAKPOINT, pc)),
                         0x102 => {
@@ -340,6 +355,7 @@ impl<B: Bus> Cpu<B> {
                             if self.prv == Prv::U {
                                 return Err(illegal);
                             }
+                            self.wfi = true;
                         }
                         _ => return Err(illegal),
                     }

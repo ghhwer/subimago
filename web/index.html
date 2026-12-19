@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subimago</title>
+<link rel="stylesheet" href="vendor/xterm/xterm.css">
+<style>
+  :root { color-scheme: dark; --bg: #0e1116; --panel: #161b22; --line: #30363d; --fg: #e6edf3; --dim: #8b949e; --accent: #58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; padding: .6rem 1rem; background: var(--panel); border-bottom: 1px solid var(--line); }
+  h1 { font-size: 1rem; margin: 0; letter-spacing: .02em; }
+  h1 small { color: var(--dim); font-weight: 400; margin-left: .5rem; }
+  button { background: var(--accent); color: #04121f; border: 0; border-radius: 6px; padding: .4rem .8rem; font: inherit; font-weight: 600; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  label { color: var(--dim); display: inline-flex; gap: .4rem; align-items: center; }
+  input[type=text] { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; width: 22rem; max-width: 100%; font: 12px ui-monospace, monospace; }
+  input[type=file] { color: var(--dim); max-width: 12rem; }
+  #status { margin-left: auto; color: var(--dim); font: 12px ui-monospace, monospace; }
+  #status.err { color: #ff7b72; }
+  main { flex: 1; min-height: 0; padding: .6rem; }
+  #term { height: 100%; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Subimago <small>RISC-V Linux in WebAssembly</small></h1>
+  <button id="boot">Boot Linux</button>
+  <button id="demo" class="secondary" title="A tiny bare-metal program that prints to the UART">Demo</button>
+  <button id="stop" class="secondary" disabled>Stop</button>
+  <label>kernel <input id="kernel" type="file"></label>
+  <label>initramfs <input id="initrd" type="file"></label>
+  <label>cmdline <input id="cmdline" type="text" value="console=ttyS0 earlycon=sbi panic=-1 rdinit=/init"></label>
+  <span id="status">idle</span>
+</header>
+<main><div id="term"></div></main>
+<script src="vendor/xterm/xterm.js"></script>
+<script src="vendor/xterm/addon-fit.js"></script>
+<script type="module" src="main.js"></script>
+</body>
+</html>

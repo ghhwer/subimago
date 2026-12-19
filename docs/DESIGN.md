@@ -65,8 +65,9 @@ sandbox and makes the thousand-instances-per-relay case cheap.
 | 1a | A, C, Zicsr, M/S/U privilege, traps/delegation, interrupts, Sv39 (hand-written tests; PMP stored, not enforced; no TLB) | done |
 | 1b | Official riscv-tests: all 245 rv64ui/um/ua/uc/uf/ud/mi/si binaries pass (`make isa`); `breakpoint` skipped (needs debug triggers) | done |
 | 1c | F/D via rustc_apfloat (own sqrt, NaN-boxing, canonical NaNs); all rv64uf/ud pass | done |
-| 2 | CLINT/PLIC/UART; boot OpenSBI + Linux to busybox, natively (no browser) | |
-| 3 | WASM build + xterm.js page. **Milestone A minus fs/net** | |
+| 2a | TLB; CLINT, PLIC, 16550 UART; generated device tree; native SBI (no firmware blob); deterministic instruction-based time with idle fast-forward; terminal runner (`crates/machine`, `crates/cli`; 4 bare-metal programs pass) | done |
+| 2b | Boot Linux 6.12 to a busybox shell (`make linux && make boot`): 464M instructions, ~13 s native / ~20 s in wasm-under-Node, deterministic. Idle waits in real time (`--fast-forward` for CI) | done |
+| 3 | WASM build (~120 KB, no imports) + xterm.js page in a Worker (`crates/web`, `web/`, `make serve`). Linux boot + typed commands verified through the same wasm/JS wrapper in Node; the page itself (HTML/xterm/Worker) not yet exercised in a real browser. **Milestone A minus fs/net** | built |
 | 4 | virtio-9p with a host-visible VFS. **Milestone A** | |
 | 4.5 | Relay service + fetch client, policy, e2e tests (`crates/relay`, `web/relay-client.js`) | done |
 | 5 | virtio-net + in-WASM gateway (smoltcp) wired to the relay client; `wget` from the page works | |
@@ -88,9 +89,10 @@ the existing ones remain useful as test oracles.
 
 ## Open questions
 
-- Guest image: Alpine minirootfs + a kernel we build ourselves (needs a
-  riscv64 cross toolchain, which this machine does not have yet) vs. a
-  prebuilt kernel from a distro. Prebuilt first, to unblock phase 2.
+- Guest image: decided. Kernel built from a pinned 6.12 LTS tarball (riscv
+  defconfig, no modules) with the xPack GCC; userland is Alpine's minirootfs
+  (musl + busybox) packed into an initramfs. Revisit the kernel config for
+  boot time once it boots.
 - Relay deployment: who runs it for users of a hosted page? Self-hosted
   only for now.
 - SMP/threads: single hart until phase 7.

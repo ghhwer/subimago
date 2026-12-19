@@ -1,0 +1,11 @@
+[package]
+name = "subimago-web"
+version = "0.0.1"
+edition.workspace = true
+description = "WebAssembly entry points for the Subimago machine (plain C ABI, no wasm-bindgen)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+subimago-machine = { path = "../machine" }

@@ -3,7 +3,8 @@ CARGO ?= cargo
 NODE  ?= node
 RELAY_ARGS ?=
 
-.PHONY: help build wasm test test-rust test-relay isa fetch-isa relay check fmt clean distclean
+
+.PHONY: help build wasm web serve test-web test test-rust test-relay isa fetch-isa baremetal linux boot relay check fmt clean distclean
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z_-]+:.*## /{printf "  \033[1m%-12s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -14,7 +15,7 @@ build: ## Build all crates (native, debug)
 wasm: ## Build the CPU core for wasm32 (release)
 	$(CARGO) build -p subimago-core --target wasm32-unknown-unknown --release
 
-test: test-rust test-relay isa ## Everything: unit tests, relay end-to-end, official ISA tests (if fetched)
+test: test-rust test-relay test-web ## Everything: unit tests, relay e2e, plus official ISA and bare-metal tests when built
 
 test-rust: ## Rust unit + integration tests
 	$(CARGO) test --workspace
@@ -28,6 +29,37 @@ fetch-isa: ## Download RISC-V GCC (~430 MB) and build the official riscv-tests i
 
 isa: ## Run the official riscv-tests (skips with a notice if fetch-isa hasn't been run)
 	$(CARGO) test -p subimago-core --test riscv_tests -- --nocapture
+
+BM_TC := image/cache/toolchain/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-
+BM_PROGS := hello timer plic_uart sbi bench
+
+baremetal: ## Build the bare-metal machine tests (needs fetch-isa's toolchain); `make test-rust` then runs them
+	@test -x $(BM_TC)gcc || { echo "toolchain missing: run 'make fetch-isa' first"; exit 1; }
+	@mkdir -p image/cache/baremetal
+	@for p in $(BM_PROGS); do \
+	  $(BM_TC)gcc -march=rv64imac_zicsr -mabi=lp64 -mcmodel=medany -nostdlib -static -Itests/baremetal \
+	    -T tests/baremetal/link.ld -o image/cache/baremetal/$$p.elf tests/baremetal/$$p.S && \
+	  $(BM_TC)objcopy -O binary image/cache/baremetal/$$p.elf image/cache/baremetal/$$p.bin || exit 1; \
+	done; echo "built: $(BM_PROGS)"
+
+web: ## Build the wasm module for the web UI into web/subimago.wasm
+	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
+	cp target/wasm32-unknown-unknown/release/subimago_web.wasm web/subimago.wasm
+
+serve: web ## Serve the web UI at http://127.0.0.1:8000 (guest images come from `make linux` / `make baremetal`)
+	python3 scripts/serve.py
+
+test-web: ## JS wrapper + wasm ABI tests in Node (bare-metal programs run through the same code the page uses)
+	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
+	$(NODE) --test tests/web-wasm.test.mjs
+
+linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initramfs (needs fetch-isa; ~150 MB download, ~10+ min)
+	scripts/build-rootfs.sh
+	scripts/build-linux.sh
+
+boot: ## Boot the guest in this terminal (Ctrl-A x quits); run `make linux` first
+	@test -s image/cache/linux/Image -a -s image/cache/linux/initramfs.cpio.gz || { echo "no guest image yet: run 'make linux' first" >&2; exit 1; }
+	$(CARGO) run --release -p subimago-cli -- run --kernel image/cache/linux/Image --initrd image/cache/linux/initramfs.cpio.gz
 
 relay: ## Run the dev relay on 127.0.0.1:8787 (RELAY_ARGS="--allow-private" for local targets)
 	$(CARGO) run -p subimago-relay -- $(RELAY_ARGS)

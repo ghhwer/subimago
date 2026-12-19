@@ -1,0 +1,12 @@
+[package]
+name = "subimago-cli"
+version = "0.0.1"
+edition.workspace = true
+description = "Run a Subimago machine in the terminal."
+
+[[bin]]
+name = "subimago"
+path = "src/main.rs"
+
+[dependencies]
+subimago-machine = { path = "../machine" }

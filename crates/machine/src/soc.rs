@@ -1,0 +1,93 @@
+//! The physical address map (QEMU `virt`-like) and the bus the CPU sees.
+
+use crate::{clint::Clint, plic::Plic, uart::Uart};
+use subimago_core::{Bus, BusError};
+
+pub const RAM_BASE: u64 = 0x8000_0000;
+pub const FINISHER_BASE: u64 = 0x10_0000;
+pub const CLINT_BASE: u64 = 0x0200_0000;
+pub const CLINT_SIZE: u64 = 0x1_0000;
+pub const PLIC_BASE: u64 = 0x0c00_0000;
+pub const PLIC_SIZE: u64 = 0x400_0000;
+pub const UART_BASE: u64 = 0x1000_0000;
+pub const UART_SIZE: u64 = 0x100;
+pub const UART_IRQ: usize = 10;
+
+pub struct Soc {
+    pub ram: Vec<u8>,
+    pub clint: Clint,
+    pub plic: Plic,
+    pub uart: Uart,
+    /// Set when the guest writes the test-finisher (bare-metal tests).
+    pub exit: Option<i32>,
+}
+
+impl Soc {
+    pub fn new(ram_bytes: usize) -> Self {
+        Self { ram: vec![0; ram_bytes], clint: Clint::default(), plic: Plic::default(), uart: Uart::default(), exit: None }
+    }
+
+    pub fn ram_end(&self) -> u64 {
+        RAM_BASE + self.ram.len() as u64
+    }
+
+    pub fn write_ram(&mut self, addr: u64, bytes: &[u8]) {
+        let o = (addr - RAM_BASE) as usize;
+        self.ram[o..o + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+fn within(addr: u64, base: u64, size: u64) -> Option<u64> {
+    (addr >= base && addr < base + size).then(|| addr - base)
+}
+
+impl Bus for Soc {
+    #[inline]
+    fn load(&mut self, addr: u64, size: u8) -> Result<u64, BusError> {
+        if addr >= RAM_BASE {
+            let o = (addr - RAM_BASE) as usize;
+            let s = self.ram.get(o..o + size as usize).ok_or(BusError)?;
+            let mut b = [0u8; 8];
+            b[..size as usize].copy_from_slice(s);
+            return Ok(u64::from_le_bytes(b));
+        }
+        if let Some(o) = within(addr, CLINT_BASE, CLINT_SIZE) {
+            Ok(self.clint.read(o, size))
+        } else if let Some(o) = within(addr, PLIC_BASE, PLIC_SIZE) {
+            Ok(self.plic.read(o))
+        } else if let Some(o) = within(addr, UART_BASE, UART_SIZE) {
+            Ok(self.uart.read(o))
+        } else if within(addr, FINISHER_BASE, 0x1000).is_some() {
+            Ok(0)
+        } else {
+            Err(BusError)
+        }
+    }
+
+    #[inline]
+    fn store(&mut self, addr: u64, size: u8, v: u64) -> Result<(), BusError> {
+        if addr >= RAM_BASE {
+            let o = (addr - RAM_BASE) as usize;
+            let s = self.ram.get_mut(o..o + size as usize).ok_or(BusError)?;
+            s.copy_from_slice(&v.to_le_bytes()[..size as usize]);
+            return Ok(());
+        }
+        if let Some(o) = within(addr, CLINT_BASE, CLINT_SIZE) {
+            self.clint.write(o, size, v);
+        } else if let Some(o) = within(addr, PLIC_BASE, PLIC_SIZE) {
+            self.plic.write(o, v);
+        } else if let Some(o) = within(addr, UART_BASE, UART_SIZE) {
+            self.uart.write(o, v);
+        } else if within(addr, FINISHER_BASE, 0x1000).is_some() {
+            // sifive_test: 0x5555 pass, 0x3333 fail (code in the upper half)
+            match v & 0xffff {
+                0x5555 => self.exit = Some(0),
+                0x3333 => self.exit = Some(((v >> 16) as i32).max(1)),
+                _ => {}
+            }
+        } else {
+            return Err(BusError);
+        }
+        Ok(())
+    }
+}

@@ -13,6 +13,44 @@ const PTE_A: u64 = 1 << 6;
 const PTE_D: u64 = 1 << 7;
 const PPN_MASK: u64 = (1 << 44) - 1;
 
+pub(crate) const TLB_SIZE: usize = 256;
+
+/// One cached 4 KiB translation. `tag` encodes the virtual page *and* the
+/// context it was checked in (effective privilege, SUM, MXR), so changing
+/// those never needs a flush; only satp writes and sfence.vma do.
+#[derive(Clone, Copy)]
+pub(crate) struct TlbEntry {
+    tag: u64,
+    ppn: u64,
+}
+
+impl TlbEntry {
+    const INVALID: Self = Self { tag: u64::MAX, ppn: 0 };
+}
+
+/// Separate direct-mapped arrays for fetch / load / store: a page that is
+/// readable but not yet dirty must still take the slow path on its first store.
+pub(crate) struct Tlb {
+    sets: [[TlbEntry; TLB_SIZE]; 3],
+}
+
+impl Tlb {
+    pub(crate) fn new() -> Box<Self> {
+        Box::new(Self { sets: [[TlbEntry::INVALID; TLB_SIZE]; 3] })
+    }
+    pub(crate) fn flush(&mut self) {
+        self.sets = [[TlbEntry::INVALID; TLB_SIZE]; 3];
+    }
+}
+
+fn kind(a: Access) -> usize {
+    match a {
+        Access::Fetch => 0,
+        Access::Load => 1,
+        Access::Store => 2,
+    }
+}
+
 fn page_fault(a: Access) -> u64 {
     match a {
         Access::Fetch => CAUSE_FETCH_PAGE,
@@ -48,11 +86,19 @@ impl<B: Bus> Cpu<B> {
         if prv == Prv::M || satp >> 60 == 0 {
             return Ok(va);
         }
+        let st = self.csr.mstatus;
+        let vpn = va >> 12;
+        let ctx = prv as u64 | (st & SUM != 0) as u64 * 4 | (st & MXR != 0) as u64 * 8;
+        let tag = vpn << 4 | ctx;
+        let slot = (vpn as usize) & (TLB_SIZE - 1);
+        let e = self.tlb.sets[kind(a)][slot];
+        if e.tag == tag {
+            return Ok(e.ppn << 12 | (va & 0xfff));
+        }
         let pf = Exception { cause: page_fault(a), tval: va };
         if (((va as i64) << 25) >> 25) as u64 != va {
             return Err(pf);
         }
-        let st = self.csr.mstatus;
         let mut table = satp & PPN_MASK;
         let mut level = 2u32;
         loop {
@@ -91,6 +137,7 @@ impl<B: Bus> Cpu<B> {
                 self.bus.store(pte_addr, 8, want).map_err(|_| Exception { cause: access_fault(a), tval: va })?;
             }
             let ppn = (ppn & !low_mask) | ((va >> 12) & low_mask);
+            self.tlb.sets[kind(a)][slot] = TlbEntry { tag, ppn };
             return Ok((ppn << 12) | (va & 0xfff));
         }
     }

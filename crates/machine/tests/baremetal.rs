@@ -1,0 +1,61 @@
+//! Runs the bare-metal programs in tests/baremetal on the whole machine.
+//! Build them with `make baremetal`; without them these tests report and pass.
+
+use std::{fs, path::PathBuf};
+use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
+
+fn program(name: &str) -> Option<Vec<u8>> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../image/cache/baremetal/{name}.bin"));
+    let b = fs::read(&p).ok();
+    if b.is_none() {
+        eprintln!("baremetal: {} missing (run `make baremetal`); skipping", p.display());
+    }
+    b
+}
+
+fn machine(sbi: bool, bin: &[u8]) -> Machine {
+    let mut m = Machine::new(MachineConfig { ram_mib: 16, sbi, ..Default::default() });
+    m.load(RAM_BASE, bin);
+    m.set_entry(RAM_BASE);
+    m
+}
+
+fn run_to_exit(m: &mut Machine) -> (Stop, String) {
+    let stop = m.run(50_000_000);
+    (stop, String::from_utf8_lossy(&m.take_output()).into_owned())
+}
+
+#[test]
+fn hello_over_uart() {
+    let Some(bin) = program("hello") else { return };
+    let mut m = machine(false, &bin);
+    assert_eq!(run_to_exit(&mut m), (Stop::Exit(0), "hello from subimago\n".into()));
+}
+
+#[test]
+fn machine_timer_interrupt_with_idle_fast_forward() {
+    let Some(bin) = program("timer") else { return };
+    let mut m = machine(false, &bin);
+    let (stop, out) = run_to_exit(&mut m);
+    assert_eq!((stop, out.as_str()), (Stop::Exit(0), "T"));
+    assert!(m.now() >= 50_000, "guest time reached the deadline");
+    assert!(m.cpu.csr.instret < 1000, "idle time was skipped, not executed (instret={})", m.cpu.csr.instret);
+}
+
+#[test]
+fn uart_receive_raises_external_interrupt_through_plic() {
+    let Some(bin) = program("plic_uart") else { return };
+    let mut m = machine(false, &bin);
+    // Nothing to do until input arrives: the guest idles.
+    assert_eq!(m.run(1_000_000), Stop::Idle);
+    m.push_input(b"q");
+    assert_eq!(run_to_exit(&mut m), (Stop::Exit(0), "Q".into()));
+}
+
+#[test]
+fn supervisor_uses_native_sbi() {
+    let Some(bin) = program("sbi") else { return };
+    let mut m = machine(true, &bin);
+    m.enter_supervisor(RAM_BASE);
+    assert_eq!(run_to_exit(&mut m), (Stop::Exit(0), "SK".into()));
+}

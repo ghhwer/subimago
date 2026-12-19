@@ -162,6 +162,7 @@ impl<B: Bus> Cpu<B> {
             0x180 => {
                 if matches!(v >> 60, 0 | 8) {
                     c.satp = v;
+                    self.tlb.flush();
                 }
             }
             0x300 => {

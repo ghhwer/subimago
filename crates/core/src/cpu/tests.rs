@@ -417,3 +417,35 @@ fn writing_minstret_suppresses_its_own_increment() {
     );
     assert_eq!((cpu.regs[10], cpu.regs[11]), (0, 1));
 }
+
+#[test]
+fn tlb_is_stale_until_sfence_vma() {
+    let mut cpu = paged(&[i(0, 2, 2, 3, 0x03), i(0, 2, 2, 4, 0x03), 0x1200_0073, i(0, 2, 2, 5, 0x03), EBREAK], &[EBREAK]);
+    cpu.bus.write_bytes(PA_A, &1u32.to_le_bytes());
+    cpu.bus.write_bytes(PA_B, &2u32.to_le_bytes());
+    cpu.regs[2] = 0x4000_2000;
+    cpu.step(); // first load caches the translation
+    cpu.bus.write_bytes(L0 + 2 * 8, &pte(PA_B, V | RW | AD)); // remap behind the TLB's back
+    cpu.step();
+    assert_eq!(cpu.regs[4], 1, "stale TLB entry still points at the old page");
+    cpu.step(); // sfence.vma
+    cpu.step();
+    assert_eq!(cpu.regs[5], 2, "after sfence.vma the new mapping is used");
+}
+
+#[test]
+fn user_rdtime_needs_both_counter_enables() {
+    // rdtime a1 in U-mode: allowed only if mcounteren.TM and scounteren.TM are both set.
+    let probe = |m: u64, sc: u64| {
+        let mut cpu = machine(&words(&[csrr(11, 0xc01)]), &[csrr(5, 0x342), EBREAK]);
+        cpu.prv = Prv::U;
+        cpu.csr.time = 1234;
+        cpu.csr.mcounteren = m;
+        cpu.csr.scounteren = sc;
+        run(&mut cpu);
+        cpu.regs[11]
+    };
+    assert_eq!(probe(2, 2), 1234, "both set: reads the time");
+    assert_eq!(probe(2, 0), 0, "scounteren clear: traps, no value");
+    assert_eq!(probe(0, 2), 0, "mcounteren clear: traps, no value");
+}
