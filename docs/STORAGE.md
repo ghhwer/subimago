@@ -23,9 +23,22 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   because every operation reads before it mutates. A chunk the host gives up on
   (`fs_fail`) becomes `EIO`; a tampered blob never matches its digest, so it is rejected
   the same way. Booting to a shell and a few commands touched 25 of 189 chunks.
-- Page: `Boot Linux` mounts the layered root when `make layer` has run and streams chunks
-  from `guest/store/` as the guest touches them; `Commit layer` returns the new blobs to the
-  page. The page does not persist or upload them yet.
+- **Stack validity** (`vfs::check`, also exposed to the page): a layer is usable only if its
+  manifest is present, hashes to its digest, passes every manifest rule, merges onto the layers
+  below it, **and every layer below it is usable**. The first bad layer blocks everything above
+  it; nothing is listed or browsable on top of one. The page adds the data check: chunks absent
+  from the store make a layer `incomplete`, chunks that fail their hash make it `corrupt`
+  (`Verify all data` downloads and hashes everything). The page refuses to boot a stack that is
+  not entirely valid. `built_on` mismatches stay advisory (a warning chip).
+- **Dev store server** (`scripts/serve.py`): `GET/HEAD/PUT /blob/<digest>` (PUT recomputes the
+  hash and refuses a mismatch, writes atomically, same-origin only), plus `/layers` (manifest
+  listing, flagging damaged ones) and `POST /have` (which digests are missing). Commit uploads
+  chunks first and the manifest last, reads the layer back verified, and only then adds it to the
+  stack (remembered in localStorage). A failed upload is shown with a retry, never dropped.
+- **Layers panel** (`<subimago-layers>`, `web/layer-panel.js`): Stack (cards bottom to top with
+  validity, running vs next boot, add/remove), Browse (merged stack or any single layer, search,
+  verified file preview, which layer supplies each path) and Changes (what a commit would capture
+  now, from `Vfs::changes`).
 
 Not yet (deliberately):
 

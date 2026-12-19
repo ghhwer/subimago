@@ -1,6 +1,6 @@
 // Runs the machine off the main thread, in slices, so the page stays responsive.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, fs?: {base, layers, blobs}} | {type:'commit', known:[hex]} | {type:'demo', wasm, program, supervisor} | {type:'input', data}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, fs?: {base, layers, blobs}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'demo', wasm, program, supervisor} | {type:'input', data}
 // worker -> main: {type:'output', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './machine.js';
 
@@ -102,6 +102,8 @@ onmessage = async (e) => {
       const digest = sm.commit();
       const blobs = digest ? sm.storeDigests().filter((d) => !before.has(d)).map((d) => ({ digest: d, bytes: sm.getBlob(d) })) : [];
       postMessage({ type: 'commit', digest, blobs });
+    } else if (m.type === 'changes' && sm) {
+      postMessage({ type: 'changes', changes: sm.fsChanges() });
     } else if (m.type === 'input' && sm) {
       sm.pushInput(new Uint8Array(m.data));
       wake?.();

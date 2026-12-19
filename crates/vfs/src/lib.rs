@@ -1,6 +1,7 @@
 //! Subimago's guest filesystem: a layered, content-addressed VFS and the 9P2000.L
 //! server that exposes it to the guest. See docs/STORAGE.md.
 
+pub mod check;
 pub mod layer;
 pub mod sha256;
 pub mod tree;

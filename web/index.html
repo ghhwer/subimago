@@ -20,8 +20,11 @@
   input[type=file] { color: var(--dim); max-width: 12rem; }
   #status { margin-left: auto; color: var(--dim); font: 12px ui-monospace, monospace; }
   #status.err { color: #ff7b72; }
-  main { flex: 1; min-height: 0; padding: .6rem; }
+  main { flex: 1; min-height: 0; display: flex; }
+  #termwrap { flex: 1; min-width: 0; padding: .6rem; }
   #term { height: 100%; }
+  subimago-layers { width: 26rem; max-width: 45vw; }
+  subimago-layers[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -30,14 +33,17 @@
   <button id="boot">Boot Linux</button>
   <button id="demo" class="secondary" title="A tiny bare-metal program that prints to the UART">Demo</button>
   <button id="stop" class="secondary" disabled>Stop</button>
+  <button id="layerstoggle" class="secondary" title="Layer stack, file browser and pending changes">Layers</button>
   <button id="commit" class="secondary" disabled title="Save what the guest changed on disk as a new layer">Commit layer</button>
   <label>kernel <input id="kernel" type="file"></label>
   <label>initramfs <input id="initrd" type="file"></label>
-  <label>layers <input id="layers" type="text" placeholder="extra layer digests, comma separated" style="width:14rem"></label>
   <label>cmdline <input id="cmdline" type="text" value="console=ttyS0 earlycon=sbi panic=-1 rdinit=/init"></label>
   <span id="status">idle</span>
 </header>
-<main><div id="term"></div></main>
+<main>
+  <div id="termwrap"><div id="term"></div></div>
+  <subimago-layers id="layers"></subimago-layers>
+</main>
 <script src="vendor/xterm/xterm.js"></script>
 <script src="vendor/xterm/addon-fit.js"></script>
 <script type="module" src="main.js"></script>

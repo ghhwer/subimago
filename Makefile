@@ -49,9 +49,9 @@ web: ## Build the wasm module for the web UI into web/subimago.wasm
 serve: web ## Serve the web UI at http://127.0.0.1:8000 (guest images come from `make linux` / `make baremetal`)
 	python3 scripts/serve.py
 
-test-web: ## JS wrapper + wasm ABI tests in Node, incl. the layered 9p root when `make layer` has run
+test-web: ## JS wrapper, wasm ABI, layer explorer, store server; page test needs `npm i --no-save jsdom`, layered-root tests need `make layer`
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
-	$(NODE) --test tests/web-wasm.test.mjs
+	$(NODE) --test tests/web-wasm.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
 
 linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initramfs (needs fetch-isa; ~150 MB download, ~10+ min)
 	scripts/build-rootfs.sh

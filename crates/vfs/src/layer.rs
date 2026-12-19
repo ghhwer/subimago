@@ -368,6 +368,11 @@ impl Store for DirStore {
     }
 }
 
+/// Chunk digests of `data` without storing anything (to compare against a manifest).
+pub fn chunk_digests(data: &[u8]) -> Vec<(Digest, u32)> {
+    data.chunks(CHUNK_SIZE).map(|c| (sha256(c), c.len() as u32)).collect()
+}
+
 /// Split `data` into v1 chunks, store them, return the manifest chunk list.
 pub fn chunk_into(store: &dyn Store, data: &[u8]) -> Vec<(Digest, u32)> {
     data.chunks(CHUNK_SIZE).map(|c| (store.put(c), c.len() as u32)).collect()

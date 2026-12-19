@@ -125,6 +125,37 @@ export class Subimago {
       this._with(unhex(layers.join('')), (lp) => this._check(this.x.sm_attach_fs(bp, lp, layers.length))));
   }
 
+  /** Validate base + layers from the manifests already put in the store: every layer must be intact and
+   *  so must everything below it. Works before any machine exists. Returns
+   *  `{ ok, error, layers: [{ index, digest, status, entries, bytes, chunkRefs, builtOn, detail, usable }], chunks }`
+   *  where `chunks` are the blobs the stack needs and `usable` is false for a layer that is bad or sits on a bad one. */
+  checkStack(base, layers = []) {
+    this._with(unhex(base), (bp) =>
+      this._with(unhex(layers.join('')), (lp) => this.x.sm_check_stack(bp, lp, layers.length)));
+    const all = [base, ...layers];
+    const rep = { ok: true, error: null, layers: [], chunks: [] };
+    for (const line of dec.decode(this._ret()).split('\n')) {
+      const f = line.split('\t');
+      if (f[0] === 'E') rep.error = f[1];
+      else if (f[0] === 'C') rep.chunks.push(f[1]);
+      else if (f[0] === 'L') {
+        const status = f[2];
+        rep.layers.push({ index: +f[1], digest: all[+f[1]], status, entries: +f[3], bytes: +f[4], chunkRefs: +f[5], builtOn: f[6] === '-' ? null : f[6] === '1', detail: f[7] ?? '', usable: status === 'ok' });
+      }
+    }
+    rep.ok = !rep.error && rep.layers.every((l) => l.usable);
+    return rep;
+  }
+
+  /** Changes a commit would capture right now, without committing: [{ kind: 'A'|'M'|'D', size, path }]. */
+  fsChanges() {
+    this._check(this.x.sm_fs_changes());
+    return dec.decode(this._ret()).split('\n').filter(Boolean).map((l) => {
+      const [kind, size, ...p] = l.split('\t');
+      return { kind, size: +size, path: p.join('\t') };
+    });
+  }
+
   /** Make missing chunks block the guest and show up in fsWanted() (instead of failing). Call after attachFs. */
   setLazy(on = true) { this.x.sm_store_lazy(on ? 1 : 0); }
 

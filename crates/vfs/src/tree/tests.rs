@@ -405,3 +405,23 @@ fn eager_stores_never_park() {
     assert_eq!(v2.read(walk(&v2, "f").unwrap(), 0, 3), Err(EIO));
     assert!(v2.take_wanted().is_empty());
 }
+
+#[test]
+fn changes_previews_a_commit_without_committing() {
+    let (_, mut v) = setup();
+    assert!(v.changes().is_empty());
+    let motd = walk(&v, "etc/motd").unwrap();
+    v.write(motd, 0, b"HELLO").unwrap();
+    let opt = v.mkdir(ROOT, b"opt", 0o755, 0, 0).unwrap();
+    v.create(opt, b"new", 0o644, 0, 0).unwrap();
+    let bin = walk(&v, "bin").unwrap();
+    v.remove(bin, b"sh", false).unwrap();
+    // rewriting identical bytes still bumps mtime, which a commit records too
+    let a = walk(&v, "etc/conf.d/a").unwrap();
+    v.write(a, 0, b"A").unwrap();
+    let c: Vec<_> = v.changes().into_iter().map(|(t, p, s)| (t, String::from_utf8(p).unwrap(), s)).collect();
+    assert_eq!(c, [('D', "bin/sh".into(), 0), ('M', "etc/conf.d/a".into(), 1), ('M', "etc/motd".into(), 5), ('A', "opt".into(), 0), ('A', "opt/new".into(), 0)]);
+    assert!(v.upper_bytes() > 0, "preview left the data in memory");
+    assert_eq!(v.layers().1.len(), 0, "and committed nothing");
+    assert!(v.commit().unwrap().is_some());
+}

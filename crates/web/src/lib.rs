@@ -309,6 +309,34 @@ pub extern "C" fn sm_store_lazy(on: u32) {
     with(|st| st.store.set_lazy(on != 0))
 }
 
+/// Validate a stack from the blobs already in the store (see `subimago_vfs::check`): the report
+/// (tab-separated lines, see `StackReport::to_text`) is in the return buffer. Works without a machine.
+///
+/// # Safety
+/// `base` must point at 32 bytes and `layers` at `32 * n`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_check_stack(base: *const u8, layers: *const u8, n: usize) -> i32 {
+    let (base, layers) = (digests(base, 1)[0], digests(layers, n));
+    with(|st| {
+        st.ret = subimago_machine::vfs::check::check_stack(&*st.store, &base, &layers, &Limits::default()).to_text().into_bytes();
+        0
+    })
+}
+
+/// What a commit would contain right now, without committing: lines `A|M|D <TAB> size <TAB> path`.
+#[no_mangle]
+pub extern "C" fn sm_fs_changes() -> i32 {
+    with(|st| {
+        let Some(fs) = st.machine.as_mut().and_then(|m| m.fs_mut()) else { return fail(st, "no filesystem attached") };
+        let mut out = String::new();
+        for (t, p, size) in fs.changes() {
+            out += &format!("{t}\t{size}\t{}\n", String::from_utf8_lossy(&p).replace(['\n', '\t'], "?"));
+        }
+        st.ret = out.into_bytes();
+        0
+    })
+}
+
 /// Commit the guest's changes as a new layer. 1: done, digest in the return buffer;
 /// 0: nothing changed; -1: error.
 #[no_mangle]

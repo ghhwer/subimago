@@ -157,7 +157,7 @@ fn remove_descendants(map: &mut BTreeMap<Vec<u8>, Entry>, path: &[u8]) {
 }
 
 /// Apply one layer's entries onto a flattened path map (OCI whiteout semantics).
-fn apply_layer(map: &mut BTreeMap<Vec<u8>, Entry>, m: &Manifest) -> Result<(), String> {
+pub(crate) fn apply_layer(map: &mut BTreeMap<Vec<u8>, Entry>, m: &Manifest) -> Result<(), String> {
     for e in &m.entries {
         if matches!(e.kind, Kind::Whiteout) {
             if map.remove(&e.path).is_some() {
@@ -894,7 +894,8 @@ impl Vfs {
         }
     }
 
-    fn flatten(&self) -> BTreeMap<Vec<u8>, Entry> {
+    /// `hash_owned`: chunk (hash only, store nothing) files still held in memory, for a preview.
+    fn flatten(&self, hash_owned: bool) -> BTreeMap<Vec<u8>, Entry> {
         let mut out = BTreeMap::new();
         let mut stack: Vec<(u64, Vec<u8>)> = vec![(ROOT, Vec::new())];
         while let Some((dir, prefix)) = stack.pop() {
@@ -912,7 +913,10 @@ impl Vfs {
                         Kind::Dir { opaque: false }
                     }
                     NodeKind::File(FileData::Chunks { size, chunks }) => Kind::File { size: *size, chunks: chunks.clone() },
-                    NodeKind::File(FileData::Owned(_)) => unreachable!("chunkify first"),
+                    NodeKind::File(FileData::Owned(d)) => {
+                        assert!(hash_owned, "chunkify first");
+                        Kind::File { size: d.len() as u64, chunks: chunk_digests(d) }
+                    }
                     NodeKind::Symlink(t) => Kind::Symlink(t.clone()),
                 };
                 out.insert(path.clone(), Entry { path, kind, mode: n.mode & 0o1777, uid: n.uid, gid: n.gid, mtime: n.mtime });
@@ -921,14 +925,10 @@ impl Vfs {
         out
     }
 
-    /// Serialize everything the guest changed since mount (or the last commit) as a
-    /// new layer in `store`. Returns its manifest digest, or `None` if nothing changed.
-    /// The Vfs then treats the new layer as part of its stack.
-    pub fn commit(&mut self) -> R<Option<Digest>> {
-        self.chunkify();
-        let cur = self.flatten();
+    /// The entries a commit would write, given the current tree.
+    fn diff(&self, cur: &BTreeMap<Vec<u8>, Entry>) -> Vec<Entry> {
         let mut entries = Vec::new();
-        for (p, e) in &cur {
+        for (p, e) in cur {
             let same = match self.lower.get(p) {
                 Some(l) => match (&l.kind, &e.kind) {
                     (Kind::Dir { .. }, Kind::Dir { .. }) => (l.mode, l.uid, l.gid) == (e.mode, e.uid, e.gid),
@@ -953,10 +953,38 @@ impl Vfs {
                 entries.push(Entry { path: p.clone(), kind: Kind::Whiteout, mode: 0, uid: 0, gid: 0, mtime: 0 });
             }
         }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        entries
+    }
+
+    /// What a commit would contain right now, without committing: `(A|M|D, path, size)`.
+    /// `A` added, `M` modified (content, mode, owner, type), `D` deleted.
+    pub fn changes(&self) -> Vec<(char, Vec<u8>, u64)> {
+        let cur = self.flatten(true);
+        self.diff(&cur)
+            .into_iter()
+            .map(|e| {
+                let size = if let Kind::File { size, .. } = &e.kind { *size } else { 0 };
+                let tag = match (&e.kind, self.lower.contains_key(&e.path)) {
+                    (Kind::Whiteout, _) => 'D',
+                    (_, true) => 'M',
+                    (_, false) => 'A',
+                };
+                (tag, e.path, size)
+            })
+            .collect()
+    }
+
+    /// Serialize everything the guest changed since mount (or the last commit) as a
+    /// new layer in `store`. Returns its manifest digest, or `None` if nothing changed.
+    /// The Vfs then treats the new layer as part of its stack.
+    pub fn commit(&mut self) -> R<Option<Digest>> {
+        self.chunkify();
+        let cur = self.flatten(false);
+        let entries = self.diff(&cur);
         if entries.is_empty() {
             return Ok(None);
         }
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
         let m = Manifest { built_on: Some(self.stack_id()), sealed: false, entries };
         // Never hand the store something a later mount would refuse.
         Manifest::decode(&m.encode(), &self.limits).map_err(|_| EFBIG)?;

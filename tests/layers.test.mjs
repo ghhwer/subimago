@@ -1,0 +1,82 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { parseManifest, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes } from '../web/layers.js';
+
+const root = new URL('..', import.meta.url).pathname;
+const D = (n) => n.repeat(64).slice(0, 64);
+const m = (...lines) => parseManifest(`subimago-layer 1\nbuilt_on -\nsealed 0\n${lines.join('\n')}\n`);
+
+test('parses every entry type and escaped names', () => {
+  const p = m('D etc 755 0 0 5', 'F etc/a%20b 644 1 2 9 3 ' + D('a') + ':3', 'L etc/ln 777 0 0 0 a%20b', 'O opt 755 0 0 0', 'W gone');
+  assert.deepEqual(p.entries.map((e) => [e.type, e.path]), [['dir', 'etc'], ['file', 'etc/a b'], ['link', 'etc/ln'], ['opaque', 'opt'], ['whiteout', 'gone']]);
+  const f = p.entries[1];
+  assert.deepEqual([f.size, f.mode, f.uid, f.gid, f.chunks], [3, 0o644, 1, 2, [{ digest: D('a'), len: 3 }]]);
+  assert.equal(p.entries[2].target, 'a b');
+  assert.throws(() => parseManifest('nope'));
+  assert.throws(() => m('C dev 644 0 0 0'));
+});
+
+test('merging follows whiteout and opaque semantics, and remembers which layer supplied each path', () => {
+  const base = m('D etc 755 0 0 0', 'F etc/motd 644 0 0 0 1 ' + D('1') + ':1', 'D etc/conf.d 755 0 0 0', 'F etc/conf.d/a 644 0 0 0 1 ' + D('2') + ':1', 'D bin 755 0 0 0', 'F bin/sh 755 0 0 0 0 -');
+  const l1 = m('F etc/motd 644 0 0 0 2 ' + D('3') + ':2', 'W bin/sh', 'D opt 755 0 0 0', 'F opt/x 644 0 0 0 0 -');
+  const l2 = m('O etc/conf.d 755 0 0 0', 'F etc/conf.d/b 644 0 0 0 0 -');
+  const map = mergeStack([base, l1, l2]);
+  assert.equal(map.get('etc/motd').layer, 1, 'overridden by layer 1');
+  assert.equal(map.get('etc/motd').entry.size, 2);
+  assert.ok(!map.has('bin/sh'), 'whiteout');
+  assert.ok(map.has('bin'));
+  assert.ok(!map.has('etc/conf.d/a'), 'opaque dir hides lower content');
+  assert.equal(map.get('etc/conf.d/b').layer, 2);
+  assert.equal(map.get('etc/conf.d').entry.type, 'dir');
+  // removing a directory removes everything under it
+  const l3 = m('W etc');
+  assert.deepEqual([...mergeStack([base, l3]).keys()].sort(), ['bin', 'bin/sh']);
+  // file replaced by directory and back
+  const l4 = m('D etc/motd 755 0 0 0', 'F etc/motd/inner 644 0 0 0 0 -');
+  assert.equal(mergeStack([base, l4]).get('etc/motd').entry.type, 'dir');
+});
+
+test('directory listing: directories first, sorted, with the supplying layer', () => {
+  const map = mergeStack([m('D b 755 0 0 0', 'D a 755 0 0 0', 'F z 644 0 0 0 0 -', 'F c 644 0 0 0 0 -', 'F a/inner 644 0 0 0 0 -')]);
+  const idx = buildIndex(map);
+  assert.deepEqual(listDir(idx, map, '').map((e) => e.name), ['a', 'b', 'c', 'z']);
+  assert.deepEqual(listDir(idx, map, 'a').map((e) => e.path), ['a/inner']);
+  assert.deepEqual(listDir(idx, map, 'nope'), []);
+  assert.deepEqual(search(map, 'INNER').map((e) => e.path), ['a/inner']);
+  assert.equal(search(map, '', 2).length, 2, 'search is capped');
+});
+
+const report = (...statuses) => ({ ok: statuses.every((s) => s === 'ok'), error: null, layers: statuses.map((status, i) => ({ index: i, digest: D(String(i)), status, usable: status === 'ok', detail: '' })) });
+
+test('missing or corrupt data makes a layer unusable and blocks everything above it', () => {
+  const parsed = [m('F a 644 0 0 0 1 ' + D('a') + ':1'), m('F b 644 0 0 0 1 ' + D('b') + ':1'), m('F c 644 0 0 0 1 ' + D('c') + ':1')];
+  const clean = applyDataChecks(report('ok', 'ok', 'ok'), parsed, new Map());
+  assert.ok(clean.ok);
+  const missing = applyDataChecks(report('ok', 'ok', 'ok'), parsed, new Map([[D('b'), 'missing']]));
+  assert.deepEqual(missing.layers.map((l) => [l.status, l.usable]), [['ok', true], ['incomplete', false], ['blocked', false]]);
+  assert.match(missing.layers[1].detail, /1 data chunk/);
+  assert.equal(missing.ok, false);
+  const corrupt = applyDataChecks(report('ok', 'ok', 'ok'), parsed, new Map([[D('a'), 'corrupt'], [D('c'), 'missing']]));
+  assert.deepEqual(corrupt.layers.map((l) => l.status), ['corrupt', 'blocked', 'blocked'], 'the lowest problem wins; nothing above is trusted');
+  // an already-bad layer stays as it was, and blocks the rest
+  const bad = applyDataChecks(report('ok', 'invalid', 'ok'), parsed, new Map());
+  assert.deepEqual(bad.layers.map((l) => l.status), ['ok', 'invalid', 'blocked']);
+});
+
+test('formatting helpers', () => {
+  assert.equal(fmtMode('file', 0o755), '-rwxr-xr-x');
+  assert.equal(fmtMode('dir', 0o700), 'drwx------');
+  assert.equal(fmtBytes(1536), '1.5 KiB');
+});
+
+test('the real base layer parses and merges to the same entry count the builder reported', (t) => {
+  const dir = `${root}image/cache/linux/`;
+  if (!existsSync(`${dir}base.digest`)) return t.skip('run `make layer`');
+  const p = parseManifest(readFileSync(`${dir}store/${readFileSync(`${dir}base.digest`, 'utf8').trim()}`, 'utf8'));
+  const map = mergeStack([p]);
+  assert.equal(map.size, p.entries.length, 'no path lost or invented by merging a single layer');
+  const idx = buildIndex(map);
+  assert.ok(listDir(idx, map, '').some((e) => e.name === 'bin'));
+  assert.ok(listDir(idx, map, 'bin').length > 10);
+});
