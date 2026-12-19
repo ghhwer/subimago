@@ -4,7 +4,7 @@ NODE  ?= node
 RELAY_ARGS ?=
 
 
-.PHONY: help build wasm web serve test-web test test-rust test-relay isa fetch-isa baremetal linux boot relay check fmt clean distclean
+.PHONY: help build wasm web serve test-web test test-rust test-relay isa fetch-isa baremetal linux layer boot relay check fmt clean distclean
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z_-]+:.*## /{printf "  \033[1m%-12s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -49,13 +49,16 @@ web: ## Build the wasm module for the web UI into web/subimago.wasm
 serve: web ## Serve the web UI at http://127.0.0.1:8000 (guest images come from `make linux` / `make baremetal`)
 	python3 scripts/serve.py
 
-test-web: ## JS wrapper + wasm ABI tests in Node (bare-metal programs run through the same code the page uses)
+test-web: ## JS wrapper + wasm ABI tests in Node, incl. the layered 9p root when `make layer` has run
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
 	$(NODE) --test tests/web-wasm.test.mjs
 
 linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initramfs (needs fetch-isa; ~150 MB download, ~10+ min)
 	scripts/build-rootfs.sh
 	scripts/build-linux.sh
+
+layer: ## Package the guest userland as a content-addressed base layer + the 9p-root initramfs (needs `make linux`)
+	scripts/build-layer.sh
 
 boot: ## Boot the guest in this terminal (Ctrl-A x quits); run `make linux` first
 	@test -s image/cache/linux/Image -a -s image/cache/linux/initramfs.cpio.gz || { echo "no guest image yet: run 'make linux' first" >&2; exit 1; }

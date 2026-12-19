@@ -1,10 +1,12 @@
 // JS wrapper around subimago.wasm's C ABI. Works in a page, a Worker, or Node.
 
-const STOP = ['budget', 'idle', 'exit', 'reboot', 'sleep'];
+const STOP = ['budget', 'idle', 'exit', 'reboot', 'sleep', 'fetch'];
 /** `time` ticks per millisecond (the guest's timebase is 10 MHz). */
 export const TICKS_PER_MS = 10_000;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+const unhex = (s) => Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16));
 
 export class Subimago {
   /** @param {BufferSource | Response | string} source wasm bytes, a fetch Response, or a URL */
@@ -93,6 +95,56 @@ export class Subimago {
 
   /** Tell the guest `ticks` of time passed while the host waited. */
   skipTime(ticks) { this.x.sm_skip_time(BigInt(Math.max(0, Math.floor(ticks)))); }
+
+  _ret() {
+    const p = this.x.sm_ret_ptr();
+    return this.mem.slice(p, p + this.x.sm_ret_len());
+  }
+
+  /** Add a blob (layer manifest or chunk) to the module's store; returns its sha-256 as hex. */
+  putBlob(bytes) {
+    this._with(bytes, (p, l) => this.x.sm_store_put(p, l));
+    return hex(this._ret());
+  }
+
+  /** A blob by hex digest, or null. */
+  getBlob(digest) {
+    return this._with(unhex(digest), (p) => (this.x.sm_store_get(p) < 0 ? null : this._ret()));
+  }
+
+  /** Hex digests of every blob in the store (to find what a commit added). */
+  storeDigests() {
+    const n = this.x.sm_store_list();
+    const all = this._ret();
+    return Array.from({ length: n }, (_, i) => hex(all.subarray(i * 32, i * 32 + 32)));
+  }
+
+  /** Mount base + layers (hex digests, bottom to top) as the guest's 9p root. Call before bootLinux. */
+  attachFs(base, layers = []) {
+    this._with(unhex(base), (bp) =>
+      this._with(unhex(layers.join('')), (lp) => this._check(this.x.sm_attach_fs(bp, lp, layers.length))));
+  }
+
+  /** Make missing chunks block the guest and show up in fsWanted() (instead of failing). Call after attachFs. */
+  setLazy(on = true) { this.x.sm_store_lazy(on ? 1 : 0); }
+
+  /** After run() returned 'fetch': hex digests of the chunks the guest is blocked on. */
+  fsWanted() {
+    const n = this.x.sm_fs_wanted();
+    const all = this._ret();
+    return Array.from({ length: n }, (_, i) => hex(all.subarray(i * 32, i * 32 + 32)));
+  }
+
+  /** The chunk could not be fetched: reads that need it fail with EIO. */
+  fsFail(digest) { this._with(unhex(digest), (p) => this.x.sm_fs_fail(p)); }
+
+  /** Retry the blocked guest request (after putBlob'ing the wanted chunks, or fsFail). */
+  fsResume() { this.x.sm_fs_resume(); }
+
+  /** Commit the guest's filesystem changes as a new layer: its hex digest, or null if nothing changed. */
+  commit() {
+    return this._check(this.x.sm_commit()) === 1 ? hex(this._ret()) : null;
+  }
 
   get exitCode() { return this.x.sm_exit_code(); }
   get instret() { return Number(this.x.sm_instret()); }

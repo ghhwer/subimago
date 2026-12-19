@@ -74,7 +74,7 @@ store. See docs/STORAGE.md.
 | 2a | TLB; CLINT, PLIC, 16550 UART; generated device tree; native SBI (no firmware blob); deterministic instruction-based time with idle fast-forward; terminal runner (`crates/machine`, `crates/cli`; 4 bare-metal programs pass) | done |
 | 2b | Boot Linux 6.12 to a busybox shell (`make linux && make boot`): 464M instructions, ~13 s native / ~20 s in wasm-under-Node, deterministic. Idle waits in real time (`--fast-forward` for CI) | done |
 | 3 | WASM build (~120 KB, no imports) + xterm.js page in a Worker (`crates/web`, `web/`, `make serve`). Linux boot + typed commands verified through the same wasm/JS wrapper in Node; the page itself (HTML/xterm/Worker) confirmed working in a real browser (no network, as expected before phase 5). **Milestone A minus fs/net** | done |
-| 4 | virtio-9p with a host-visible VFS, layered and content-addressed (docs/STORAGE.md). **Milestone A** | |
+| 4 | virtio-mmio + virtio-9p (`crates/machine/src/virtio.rs`) over a layered, content-addressed VFS with a 9P2000.L server (`crates/vfs`, docs/STORAGE.md). Linux boots a tiny initramfs, mounts the 9p root and `switch_root`s onto it; guest changes commit as a diff layer and restore from a digest list, natively (`make layer`, `subimago run --base/--layer/--commit`) and in wasm under Node and the page. Chunks stream lazily on demand (`Stop::Fetch`); only manifests are needed up front. **Milestone A** | done |
 | 4.5 | Relay service + fetch client, policy, e2e tests (`crates/relay`, `web/relay-client.js`) | done |
 | 5 | virtio-net + in-WASM gateway (smoltcp) wired to the relay client; `wget` from the page works | |
 | 6 | Snapshot/restore, CoW memory | |

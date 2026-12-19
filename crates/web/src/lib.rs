@@ -5,6 +5,8 @@
 //! pointer back. Nothing here needs imports from the host.
 
 use std::cell::RefCell;
+use std::rc::Rc;
+use subimago_machine::vfs::{Digest, Limits, MemStore, Quota, Store, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
 #[derive(Default)]
@@ -14,6 +16,10 @@ struct State {
     err: String,
     exit_code: i32,
     sleep_ticks: u64,
+    /// Layer blobs (manifests and chunks) the guest filesystem is built from.
+    store: Rc<MemStore>,
+    /// Scratch for values handed back to JS: a digest, a blob, a digest list.
+    ret: Vec<u8>,
 }
 
 thread_local! {
@@ -102,6 +108,7 @@ pub unsafe extern "C" fn sm_load_flat(ptr: *const u8, len: usize, supervisor: u3
 /// Run up to `budget` instructions. Returns 0 budget exhausted, 1 idle
 /// (waiting for input), 2 exited (see `sm_exit_code`), 3 reboot, 4 sleeping until
 /// a timer (`sm_sleep_ticks` ticks of 10 MHz; report elapsed time with `sm_skip_time`),
+/// 5 the guest filesystem needs chunks (`sm_fs_wanted`, then `sm_store_put`, then `sm_fs_resume`),
 /// -1 error.
 #[no_mangle]
 pub extern "C" fn sm_run(budget: u32) -> i32 {
@@ -117,6 +124,7 @@ pub extern "C" fn sm_run(budget: u32) -> i32 {
                 2
             }
             Stop::Reboot => 3,
+            Stop::Fetch => 5,
             Stop::Sleep(t) => {
                 st.sleep_ticks = t;
                 4
@@ -188,4 +196,142 @@ pub extern "C" fn sm_error_len() -> usize {
 #[no_mangle]
 pub extern "C" fn sm_error_ptr() -> *const u8 {
     with(|st| st.err.as_ptr())
+}
+
+// ---- guest filesystem (layered, over virtio-9p) ----
+//
+// JS puts blobs (layer manifests and chunks) into the module's store, attaches a
+// stack by digest, and after the guest has run can commit its changes as a new
+// layer and read the new blobs back out. Digests are always 32 raw bytes.
+
+unsafe fn digests(ptr: *const u8, n: usize) -> Vec<Digest> {
+    let b = bytes(ptr, n * 32);
+    b.chunks(32).map(|c| c.try_into().unwrap()).collect()
+}
+
+/// Add a blob to the store. Its digest (computed here, never trusted from JS) is
+/// readable at `sm_ret_ptr`/`sm_ret_len` afterwards.
+///
+/// # Safety
+/// `ptr` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_store_put(ptr: *const u8, len: usize) -> i32 {
+    let data = bytes(ptr, len);
+    with(|st| {
+        st.ret = st.store.put(data).to_vec();
+        0
+    })
+}
+
+/// Fetch a blob by digest into the return buffer. Returns its length, or -1 if absent.
+///
+/// # Safety
+/// `digest` must point at 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_store_get(digest: *const u8) -> i64 {
+    let d = unsafe { digests(digest, 1)[0] };
+    with(|st| match st.store.get(&d) {
+        Some(b) => {
+            st.ret = b;
+            st.ret.len() as i64
+        }
+        None => -1,
+    })
+}
+
+/// Put every digest in the store into the return buffer (32 bytes each).
+#[no_mangle]
+pub extern "C" fn sm_store_list() -> usize {
+    with(|st| {
+        st.ret = st.store.digests().concat();
+        st.ret.len() / 32
+    })
+}
+
+/// Mount `base` plus `n` layers (bottom to top) from the store and attach them to
+/// the machine as the 9p share tagged `root`. Call after `sm_create`, before booting.
+///
+/// # Safety
+/// `base` must point at 32 bytes and `layers` at `32 * n`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_attach_fs(base: *const u8, layers: *const u8, n: usize) -> i32 {
+    let (base, layers) = (digests(base, 1)[0], digests(layers, n));
+    with(|st| {
+        let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
+        match Vfs::mount(st.store.clone(), &base, &layers, Quota::default(), Limits::default()) {
+            Ok(fs) => {
+                m.attach_fs("root", fs);
+                0
+            }
+            Err(e) => fail(st, e),
+        }
+    })
+}
+
+/// The guest is blocked on these chunks (digests, 32 bytes each, in the return buffer): fetch them
+/// from the layer store, `sm_store_put` each, then `sm_fs_resume`. Returns the count.
+#[no_mangle]
+pub extern "C" fn sm_fs_wanted() -> usize {
+    with(|st| {
+        st.ret = st.machine.as_mut().map(|m| m.fs_wanted()).unwrap_or_default().concat();
+        st.ret.len() / 32
+    })
+}
+
+/// Give up on a chunk (fetch failed or the store returned the wrong bytes): reads needing it fail with EIO.
+///
+/// # Safety
+/// `digest` must point at 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_fs_fail(digest: *const u8) {
+    let d = digests(digest, 1)[0];
+    with(|st| {
+        if let Some(fs) = st.machine.as_mut().and_then(|m| m.fs_mut()) {
+            fs.fail_chunk(d);
+        }
+    })
+}
+
+/// Retry the blocked guest request.
+#[no_mangle]
+pub extern "C" fn sm_fs_resume() {
+    with(|st| {
+        if let Some(m) = st.machine.as_mut() {
+            m.fs_resume();
+        }
+    })
+}
+
+/// Make the store lazy: missing chunks park the guest and are requested via `sm_fs_wanted`
+/// instead of failing. Manifests must still be present at `sm_attach_fs`.
+#[no_mangle]
+pub extern "C" fn sm_store_lazy(on: u32) {
+    with(|st| st.store.set_lazy(on != 0))
+}
+
+/// Commit the guest's changes as a new layer. 1: done, digest in the return buffer;
+/// 0: nothing changed; -1: error.
+#[no_mangle]
+pub extern "C" fn sm_commit() -> i32 {
+    with(|st| {
+        let Some(fs) = st.machine.as_mut().and_then(|m| m.fs_mut()) else { return fail(st, "no filesystem attached") };
+        match fs.commit() {
+            Ok(Some(d)) => {
+                st.ret = d.to_vec();
+                1
+            }
+            Ok(None) => 0,
+            Err(e) => fail(st, format!("commit failed (errno {e})")),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn sm_ret_ptr() -> *const u8 {
+    with(|st| st.ret.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn sm_ret_len() -> usize {
+    with(|st| st.ret.len())
 }

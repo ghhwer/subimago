@@ -444,6 +444,7 @@ name = "subimago-machine"
 version = "0.0.1"
 dependencies = [
  "subimago-core",
+ "subimago-vfs",
 ]
 
 [[package]]
@@ -455,6 +456,10 @@ dependencies = [
  "tokio",
  "tower-http",
 ]
+
+[[package]]
+name = "subimago-vfs"
+version = "0.0.1"
 
 [[package]]
 name = "subimago-web"

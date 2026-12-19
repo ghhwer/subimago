@@ -1,5 +1,7 @@
 use crate::fdt::{self, DtbConfig};
-use crate::soc::{Soc, RAM_BASE, UART_IRQ};
+use crate::soc::{Soc, RAM_BASE, UART_IRQ, VIRTIO_IRQ};
+use crate::virtio::Virtio9p;
+use subimago_vfs::{self as vfs, P9Server, Vfs};
 use subimago_core::{Cpu, Prv};
 
 /// `time` ticks at this rate (matches QEMU virt).
@@ -50,6 +52,9 @@ pub enum Stop {
     Exit(i32),
     /// The guest asked for a reboot.
     Reboot,
+    /// The guest filesystem needs layer chunks the store does not have yet (lazy stores only).
+    /// Take them with [`Machine::fs_wanted`], put them in the store, call [`Machine::fs_resume`].
+    Fetch,
 }
 
 pub struct Machine {
@@ -68,6 +73,30 @@ impl Machine {
         let mut cpu = Cpu::new(soc, RAM_BASE);
         cpu.sbi_intercept = cfg.sbi;
         Self { cpu, cfg, stimecmp: u64::MAX, skipped: 0, stop: None }
+    }
+
+    /// Attach a guest filesystem, shown to Linux as a virtio-9p device with this mount
+    /// tag (`mount -t 9p TAG /mnt`). Call before `boot_linux` (it is in the device tree).
+    pub fn attach_fs(&mut self, tag: &str, vfs: Vfs) {
+        self.cpu.bus.virtio = Some(Virtio9p::new(tag, P9Server::new(vfs)));
+    }
+
+    /// Digests of the chunks the blocked guest request needs (drains the list).
+    pub fn fs_wanted(&mut self) -> Vec<vfs::Digest> {
+        self.cpu.bus.virtio.as_ref().map(|v| v.server.take_wanted()).unwrap_or_default()
+    }
+
+    /// Retry the blocked request after the wanted chunks were put in the store (or marked
+    /// failed with [`Vfs::fail_chunk`], which turns the read into `EIO`).
+    pub fn fs_resume(&mut self) {
+        if let Some(v) = self.cpu.bus.virtio.as_mut() {
+            v.resume();
+        }
+    }
+
+    /// The guest filesystem, e.g. to commit its changes as a layer.
+    pub fn fs_mut(&mut self) -> Option<&mut Vfs> {
+        self.cpu.bus.virtio.as_mut().map(|v| &mut v.server.vfs)
     }
 
     /// Copy bytes into RAM (bare-metal programs, test data).
@@ -114,6 +143,7 @@ impl Machine {
             cmdline,
             initrd: initrd_range,
             timebase_hz: TIMEBASE_HZ,
+            virtio_9p: self.cpu.bus.virtio.is_some(),
         });
         self.cpu.bus.write_ram(dtb_addr, &dtb);
 
@@ -165,7 +195,9 @@ impl Machine {
         let soc = &mut self.cpu.bus;
         soc.clint.mtime = now;
         self.cpu.csr.time = now;
+        soc.service_virtio(now / TIMEBASE_HZ as u64);
         soc.plic.set_irq(UART_IRQ, soc.uart.irq());
+        soc.plic.set_irq(VIRTIO_IRQ, soc.virtio.as_ref().is_some_and(|v| v.irq()));
         let mut hw = 0;
         if soc.clint.timer_pending() { hw |= MTIP }
         if soc.clint.msip { hw |= MSIP }
@@ -205,6 +237,9 @@ impl Machine {
                 return Stop::Budget;
             }
             self.poll();
+            if self.cpu.bus.virtio.as_ref().is_some_and(|v| v.parked()) {
+                return Stop::Fetch;
+            }
             let chunk = left.min(POLL_INTERVAL);
             let mut done = 0;
             while done < chunk {

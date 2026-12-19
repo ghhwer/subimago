@@ -30,8 +30,10 @@
   <button id="boot">Boot Linux</button>
   <button id="demo" class="secondary" title="A tiny bare-metal program that prints to the UART">Demo</button>
   <button id="stop" class="secondary" disabled>Stop</button>
+  <button id="commit" class="secondary" disabled title="Save what the guest changed on disk as a new layer">Commit layer</button>
   <label>kernel <input id="kernel" type="file"></label>
   <label>initramfs <input id="initrd" type="file"></label>
+  <label>layers <input id="layers" type="text" placeholder="extra layer digests, comma separated" style="width:14rem"></label>
   <label>cmdline <input id="cmdline" type="text" value="console=ttyS0 earlycon=sbi panic=-1 rdinit=/init"></label>
   <span id="status">idle</span>
 </header>

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Package the guest userland as a content-addressed base layer and build the tiny
+# initramfs that mounts it over virtio-9p (docs/STORAGE.md, "Boot path").
+#
+# Needs `make linux` first (it provides image/cache/linux/rootfs). Outputs, all
+# under image/cache/linux:
+#   store/            dev layer store: blobs named by sha256
+#   base.digest       the base layer's manifest digest
+#   initramfs-9p.cpio.gz   busybox + /init: mount 9p "root", tmpfs scratch, switch_root
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+L="$ROOT/image/cache/linux"
+[ -d "$L/rootfs/bin" ] || { echo "no rootfs: run 'make linux' first" >&2; exit 1; }
+
+# The userspace session the real root runs after switch_root. It lives in the layer,
+# so it can be replaced by a later layer.
+cat > "$L/rootfs/sbin/subimago-init" <<'INIT'
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=linux
+echo "subimago: userspace is up on a layered 9p root (busybox $(/bin/busybox | head -1 | cut -d' ' -f2))"
+# Not exec: PID 1 must never exit (the kernel would panic). When the shell ends, power off.
+/bin/busybox setsid /bin/busybox cttyhack /bin/sh
+echo "subimago: shell exited, powering off"
+exec /bin/busybox poweroff -f
+INIT
+chmod 755 "$L/rootfs/sbin/subimago-init"
+
+cargo build --release -p subimago-cli --manifest-path "$ROOT/Cargo.toml"
+CLI="$ROOT/target/release/subimago"
+rm -rf "$L/store" && mkdir -p "$L/store"
+"$CLI" layer build "$L/rootfs" --store "$L/store" --exclude init > "$L/base.digest"
+echo "base layer $(cat "$L/base.digest")"
+
+# --- the boot initramfs: just enough to mount the layered root ---
+I="$L/initrd9p"
+rm -rf "$I" && mkdir -p "$I/bin" "$I/lib"
+cp "$L/rootfs/bin/busybox" "$I/bin/busybox"
+cp "$L/rootfs/lib/ld-musl-riscv64.so.1" "$I/lib/"
+ln -s ld-musl-riscv64.so.1 "$I/lib/libc.musl-riscv64.so.1"
+for a in sh mount mkdir umount switch_root echo sleep poweroff; do ln -s busybox "$I/bin/$a"; done
+cat > "$I/init" <<'INIT'
+#!/bin/sh
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /newroot
+if ! mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose root /newroot; then
+  echo "subimago: cannot mount the 9p root (was the machine started with --base?)"
+  exec sleep 100000
+fi
+# Scratch space stays in guest memory: it never crosses 9p, so it never lands in a layer.
+mount -t tmpfs tmpfs /newroot/tmp
+mount -t tmpfs tmpfs /newroot/run
+mount -o move /proc /newroot/proc
+mount -o move /sys /newroot/sys
+mount -o move /dev /newroot/dev
+mkdir -p /newroot/dev/shm
+mount -t tmpfs tmpfs /newroot/dev/shm
+exec switch_root /newroot /sbin/subimago-init
+INIT
+chmod 755 "$I/init"
+python3 "$ROOT/scripts/mkinitramfs.py" "$I" "$L/initramfs-9p.cpio.gz"
+echo "built $L/initramfs-9p.cpio.gz ($(du -h "$L/initramfs-9p.cpio.gz" | cut -f1))"

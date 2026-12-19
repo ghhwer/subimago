@@ -3,7 +3,7 @@
 // Bare-metal programs come from `make baremetal`; tests that need them skip otherwise.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { Subimago } from '../web/machine.js';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -106,4 +106,145 @@ test('Linux boots to a shell and answers typed commands (needs `make linux`)', {
   out = '';
   sm.pushInput('cat /proc/cpuinfo | grep isa; exit\n');
   until('rv64imafdc');
+});
+
+// ---- layered guest filesystem over virtio-9p, through the same wasm/JS wrapper ----
+// Needs `make linux` and `make layer`; skips otherwise. Boots a full kernel (~20 s).
+const linuxDir = `${root}image/cache/linux/`;
+const layered = existsSync(`${linuxDir}base.digest`) && existsSync(`${linuxDir}Image`) && existsSync(`${linuxDir}initramfs-9p.cpio.gz`);
+
+function loadStack(sm, digests) {
+  const need = [...digests];
+  const seen = new Set();
+  while (need.length) {
+    const d = need.pop();
+    if (seen.has(d)) continue;
+    seen.add(d);
+    const b = readFileSync(`${linuxDir}store/${d}`);
+    sm.putBlob(b);
+    if (!sm.getBlob(d)) throw new Error(`blob ${d} stored under a different digest: store is corrupt`);
+    if (b.subarray(0, 16).toString().startsWith('subimago-layer')) {
+      for (const m of b.toString().matchAll(/([0-9a-f]{64}):\d+/g)) need.push(m[1]);
+    }
+  }
+}
+
+function bootLayered(layers, script) {
+  return async () => {
+    const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
+    const sm = (await Subimago.load(wasm)).create({ ramMib: 256, sbi: true, fastForward: true });
+    loadStack(sm, [base, ...layers]);
+    sm.attachFs(base, layers);
+    sm.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 earlycon=sbi panic=-1 rdinit=/init');
+    let out = '';
+    const pump = (until) => {
+      for (let i = 0; i < 5000 && !out.includes(until); i++) {
+        sm.run(1_000_000);
+        out += text(sm.takeOutput());
+      }
+      assert.ok(out.includes(until), `never saw ${JSON.stringify(until)}:\n${out.slice(-600)}`);
+    };
+    pump('userspace is up');
+    for (const [cmd, expect] of script) {
+      out = '';
+      sm.pushInput(cmd + '\n');
+      pump(expect);
+    }
+    return { sm, out };
+  };
+}
+
+test('layered root boots over 9p, a commit captures only the change, and the new layer restores', async (t) => {
+  if (!layered) return t.skip('run `make linux` then `make layer`');
+  const { sm } = await bootLayered([], [
+    ['mkdir -p /opt/n && echo from-the-guest > /opt/n/f && rm /etc/motd; echo ready-$((40+2))', 'ready-42'],
+    ['cat /opt/n/f; echo done-$((40+2))', 'done-42'],
+  ])();
+  const layer = sm.commit();
+  assert.match(layer, /^[0-9a-f]{64}$/);
+  const manifest = Buffer.from(sm.getBlob(layer)).toString();
+  assert.match(manifest, /^W etc\/motd$/m);
+  assert.match(manifest, /^F opt\/n\/f /m);
+  assert.doesNotMatch(manifest, /bin\/busybox/, 'unchanged files are not in the layer');
+  assert.equal(sm.commit(), null, 'second commit: nothing new');
+
+  // Restore from the digest list alone, in a fresh machine, after moving the blobs across.
+  const blobs = new Map(sm.storeDigests().map((d) => [d, sm.getBlob(d)]));
+  const sm2 = (await Subimago.load(wasm)).create({ ramMib: 256, sbi: true, fastForward: true });
+  for (const b of blobs.values()) sm2.putBlob(b);
+  const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
+  sm2.attachFs(base, [layer]);
+  sm2.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 earlycon=sbi panic=-1 rdinit=/init');
+  let out = '';
+  const until = (s) => { for (let i = 0; i < 5000 && !out.includes(s); i++) { sm2.run(1_000_000); out += text(sm2.takeOutput()); } assert.ok(out.includes(s), out.slice(-400)); };
+  until('userspace is up');
+  out = '';
+  sm2.pushInput('cat /opt/n/f; ls /etc/motd 2>&1; echo done-$((40+2))\n');
+  until('done-42');
+  assert.match(out, /from-the-guest/);
+  assert.match(out, /No such file/);
+});
+
+test('a hostile store cannot slip in a different blob', async (t) => {
+  if (!layered) return t.skip('run `make linux` then `make layer`');
+  const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, sbi: true });
+  sm.putBlob(Buffer.from('not the manifest'));
+  assert.throws(() => sm.attachFs(base, []), /not in store|verification|blob/);
+});
+
+test('layer data streams lazily: boot needs only the chunks the guest touches', async (t) => {
+  if (!layered) return t.skip('run `make linux` then `make layer`');
+  const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 256, sbi: true, fastForward: true });
+  sm.putBlob(readFileSync(`${linuxDir}store/${base}`)); // only the manifest up front
+  sm.attachFs(base, []);
+  sm.setLazy(true);
+  sm.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 earlycon=sbi panic=-1 rdinit=/init');
+  const total = readdirSync(`${linuxDir}store`).length;
+  const fetched = new Set();
+  let out = '', rounds = 0;
+  const serve = (r) => {
+    assert.equal(r, 'fetch');
+    rounds++;
+    const want = sm.fsWanted();
+    assert.ok(want.length > 0 && want.every((d) => !fetched.has(d)), 'asks only for chunks it lacks');
+    for (const d of want) {
+      assert.equal(sm.putBlob(readFileSync(`${linuxDir}store/${d}`)), d);
+      fetched.add(d);
+    }
+    sm.fsResume();
+  };
+  const until = (s) => {
+    for (let i = 0; i < 20000 && !out.includes(s); i++) {
+      const r = sm.run(1_000_000);
+      out += text(sm.takeOutput());
+      if (r === 'fetch') serve(r);
+    }
+    assert.ok(out.includes(s), out.slice(-500));
+  };
+  until('userspace is up');
+  out = '';
+  sm.pushInput('cat /etc/os-release | head -1; ls /usr/bin | wc -l; echo done-$((40+2))\n');
+  until('done-42');
+  assert.match(out, /Alpine/);
+  console.log(`streamed ${fetched.size} of ${total - 1} chunks in ${rounds} fetch rounds`);
+  assert.ok(fetched.size < (total - 1) * 0.5, `lazy: fetched ${fetched.size} of ${total - 1}`);
+
+  // A chunk the store cannot supply becomes EIO for the guest, not a hang.
+  out = '';
+  sm.pushInput('cat /bin/busybox >/dev/null; echo rc-$?-x\n');
+  const run2 = () => {
+    for (let i = 0; i < 20000 && !/rc-\d+-x/.test(out); i++) {
+      const r = sm.run(1_000_000);
+      out += text(sm.takeOutput());
+      if (r === 'fetch') {
+        const want = sm.fsWanted();
+        want.forEach((d, k) => (k === 0 && !fetched.has(d) ? sm.fsFail(d) : (sm.putBlob(readFileSync(`${linuxDir}store/${d}`)), fetched.add(d))));
+        sm.fsResume();
+      }
+    }
+  };
+  run2();
+  assert.match(out, /rc-\d+-x/);
 });

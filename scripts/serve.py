@@ -2,7 +2,8 @@
 """Dev server for the web UI: serves web/ plus the locally built guest images.
 
   /            -> web/
-  /guest/*     -> image/cache/linux/      (Image, initramfs.cpio.gz from `make linux`)
+  /guest/*     -> image/cache/linux/      (Image, initramfs.cpio.gz from `make linux`;
+                                 store/, base.digest, initramfs-9p.cpio.gz from `make layer`)
   /demo/*      -> image/cache/baremetal/  (from `make baremetal`)
 
 Usage: serve.py [port]    (binds 127.0.0.1 only)

@@ -1,7 +1,45 @@
-# Subimago storage (v0 sketch, nothing implemented)
+# Subimago storage
 
-Layered, content-addressed guest filesystem. Status: design only; lands with
-phase 4 (virtio-9p) of docs/DESIGN.md.
+Layered, content-addressed guest filesystem (phase 4 of docs/DESIGN.md).
+
+## Status
+
+Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
+
+- Manifest format, SHA-256 digests, `built_on`, reserved `sealed`; strict validation
+  of every manifest at mount (sorted/canonical, path rules, caps, no device nodes,
+  setuid/setgid stripped, digest-verified blobs and chunks).
+- Stack mount (base + up to 8 layers) with whiteouts and opaque dirs, flattened into
+  one inode tree; copy-up on first write; quotas (`ENOSPC`/`EFBIG`); read-only
+  subtrees (`mark_readonly`, `EROFS`).
+- `commit`: diff against what was mounted, chunk (64 KiB) and store, emit a layer;
+  restore is the same stack plus the new digest. Verified end to end in a booted guest.
+- 9P2000.L server and virtio-mmio v2 transport; dev store as a directory
+  (`subimago layer build`, `run --store --base --layer --commit`).
+- **Lazy streaming.** Only manifests are needed to boot. A read (or copy-up) that needs a
+  chunk the store lacks parks the 9p request untouched, the machine stops with
+  `Stop::Fetch`, the host fetches `Machine::fs_wanted()` (the chunks, plus 3 of readahead)
+  into the store and calls `fs_resume()`, and the request re-runs from scratch. Safe
+  because every operation reads before it mutates. A chunk the host gives up on
+  (`fs_fail`) becomes `EIO`; a tampered blob never matches its digest, so it is rejected
+  the same way. Booting to a shell and a few commands touched 25 of 189 chunks.
+- Page: `Boot Linux` mounts the layered root when `make layer` has run and streams chunks
+  from `guest/store/` as the guest touches them; `Commit layer` returns the new blobs to the
+  page. The page does not persist or upload them yet.
+
+Not yet (deliberately):
+
+- Sealed layers/encryption, squash, hosted store, OCI import, persisting an
+  uncommitted upper.
+- Hard links are kept in a live session but a commit stores them as separate files
+  (content dedupes through chunks).
+- Streaming is demand-only with a small fixed readahead; no background prefetch, and the
+  whole machine pauses during a fetch (deterministic, but the guest cannot run other work
+  meanwhile). Fetched chunks stay in memory.
+- Chunk size is fixed at 64 KiB; the benchmarks in "Open questions" are still to do.
+
+Boot-path note: `cache=loose` works for executables (mmap) and is safe because only
+the guest writes the filesystem; the host changes it only by committing a layer.
 
 ## Goals
 
@@ -110,7 +148,7 @@ Until it lands, do not commit credentials into a layer on a shared store.
 
 ## Scope
 
-v1:
+v1 (done):
 1. Manifest and chunk format (digests, `built_on`, reserved `sealed`).
 2. In-memory stack (base + N ro layers + upper) behind virtio-9p.
 3. Commit to a layer, against the dev directory store.

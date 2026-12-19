@@ -6,13 +6,20 @@
 //! Scripting: `--until TEXT` exits (status 0) once the guest has printed TEXT; `--fast-forward`
 //! skips idle time instead of waiting for it in real time; `--stats` prints instructions and wall time.
 
+mod layer;
+
 use std::io::{Read, Write};
+use std::rc::Rc;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
-const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--append CMDLINE] | --bare BIN) [--mem MiB]\n                     [--until TEXT] [--fast-forward] [--stats]";
+const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--append CMDLINE] | --bare BIN) [--mem MiB]
+                     [--until TEXT] [--fast-forward] [--stats]
+                     [--store DIR --base DIGEST [--layer DIGEST]... [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
+       subimago layer build DIR --store DIR [--exclude PATH]...                     (print the digest of a new layer)";
 
 /// Puts the terminal in raw mode for the session and restores it on drop.
 struct RawTerminal(Option<String>);
@@ -41,11 +48,14 @@ fn die(msg: &str) -> ! {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("run") {
-        die(USAGE);
+    match args.next().as_deref() {
+        Some("run") => {}
+        Some("layer") if args.next().as_deref() == Some("build") => return layer_build(args),
+        _ => die(USAGE),
     }
     let (mut kernel, mut initrd, mut bare, mut mem) = (None, None, None, 256usize);
     let (mut until, mut fast_forward, mut stats) = (None::<String>, false, false);
+    let (mut store, mut base, mut layers, mut commit) = (None::<String>, None::<String>, Vec::<String>::new(), false);
     let mut cmdline = "console=ttyS0 earlycon=sbi panic=-1 rdinit=/init".to_string();
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
@@ -58,12 +68,25 @@ fn main() {
             "--until" => until = Some(val()),
             "--fast-forward" => fast_forward = true,
             "--stats" => stats = true,
+            "--store" => store = Some(val()),
+            "--base" => base = Some(val()),
+            "--layer" => layers.push(val()),
+            "--commit" => commit = true,
             _ => die(USAGE),
         }
     }
     let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
 
     let mut m = Machine::new(MachineConfig { ram_mib: mem, sbi: bare.is_none(), fast_forward, ..Default::default() });
+    if let Some(base) = &base {
+        let store = Rc::new(DirStore(store.clone().unwrap_or_else(|| die("--base needs --store")).into()));
+        let digest = |s: &str| parse_hex(s).unwrap_or_else(|| die(&format!("bad digest {s:?}")));
+        let layers: Vec<_> = layers.iter().map(|l| digest(l)).collect();
+        let fs = Vfs::mount(store, &digest(base), &layers, Quota::default(), Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
+        m.attach_fs("root", fs);
+    } else if commit || store.is_some() || !layers.is_empty() {
+        die("--store/--layer/--commit need --base");
+    }
     match (&kernel, &bare) {
         (Some(k), None) => {
             let initrd = initrd.as_deref().map(read);
@@ -94,6 +117,16 @@ fn main() {
     let mut input_open = true;
     let started = Instant::now();
     let mut seen: Vec<u8> = Vec::new(); // console output so far, only kept for --until
+    let finish = |m: &mut Machine| {
+        if commit {
+            match m.fs_mut().map(|f| f.commit()) {
+                Some(Ok(Some(d))) => eprintln!("\r\nsubimago: committed layer {}", vfs::hex(&d)),
+                Some(Ok(None)) => eprintln!("\r\nsubimago: no changes to commit"),
+                Some(Err(e)) => eprintln!("\r\nsubimago: commit failed (errno {e})"),
+                None => {}
+            }
+        }
+    };
     let report = |m: &Machine| {
         if stats {
             let secs = started.elapsed().as_secs_f64();
@@ -109,6 +142,7 @@ fn main() {
             seen.extend(&chunk);
             if seen.windows(needle.len().max(1)).any(|w| w == needle.as_bytes()) {
                 drop(_raw);
+                finish(&mut m);
                 report(&m);
                 std::process::exit(0);
             }
@@ -119,6 +153,7 @@ fn main() {
                 eprintln!("\r\nsubimago: guest requested reboot");
                 break 0;
             }
+            Stop::Fetch => die("guest filesystem needs chunks the store does not have"),
             Stop::Budget | Stop::Idle | Stop::Sleep(_) => {}
         }
         // Deliver input. When the guest is idle, wait for it (or its next timer) instead of spinning.
@@ -161,6 +196,25 @@ fn main() {
         }
     };
     drop(_raw);
+    finish(&mut m);
     report(&m);
     std::process::exit(code);
+}
+
+fn layer_build(mut args: impl Iterator<Item = String>) {
+    let dir = args.next().unwrap_or_else(|| die(USAGE));
+    let (mut store, mut exclude) = (None, Vec::new());
+    while let Some(a) = args.next() {
+        let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
+        match a.as_str() {
+            "--store" => store = Some(val()),
+            "--exclude" => exclude.push(val()),
+            _ => die(USAGE),
+        }
+    }
+    let store = DirStore(store.unwrap_or_else(|| die("--store needed")).into());
+    match layer::build(&store, std::path::Path::new(&dir), &exclude) {
+        Ok(d) => println!("{d}"),
+        Err(e) => die(&format!("{dir}: {e}")),
+    }
 }

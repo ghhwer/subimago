@@ -86,6 +86,8 @@ pub struct DtbConfig<'a> {
     pub cmdline: &'a str,
     pub initrd: Option<(u64, u64)>,
     pub timebase_hz: u32,
+    /// Add the virtio-mmio node for the 9p filesystem device.
+    pub virtio_9p: bool,
 }
 
 fn hi(v: u64) -> u32 { (v >> 32) as u32 }
@@ -161,6 +163,15 @@ pub fn build(c: &DtbConfig) -> Vec<u8> {
     f.cells("interrupts", &[UART_IRQ as u32]);
     f.end();
 
+    if c.virtio_9p {
+        f.begin("virtio_mmio@10001000");
+        f.str("compatible", "virtio,mmio");
+        f.cells("reg", &[0, VIRTIO_BASE as u32, 0, VIRTIO_SIZE as u32]);
+        f.cells("interrupt-parent", &[PLIC]);
+        f.cells("interrupts", &[VIRTIO_IRQ as u32]);
+        f.end();
+    }
+
     f.end(); // soc
     f.end(); // root
     f.finish()
@@ -211,7 +222,7 @@ mod tests {
 
     #[test]
     fn device_tree_roundtrips() {
-        let dtb = build(&DtbConfig { ram_size: 256 << 20, cmdline: "console=ttyS0", initrd: Some((0x8800_0000, 0x8810_0000)), timebase_hz: 10_000_000 });
+        let dtb = build(&DtbConfig { ram_size: 256 << 20, cmdline: "console=ttyS0", initrd: Some((0x8800_0000, 0x8810_0000)), timebase_hz: 10_000_000, virtio_9p: true });
         assert_eq!(be(&dtb, 0), 0xd00d_feed);
         assert_eq!(be(&dtb, 4) as usize, dtb.len(), "totalsize matches");
         let p = props(&dtb);
@@ -219,6 +230,8 @@ mod tests {
         assert_eq!(find(&p, "/memory@80000000", "reg"), [0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0]);
         assert_eq!(find(&p, "/cpus", "timebase-frequency"), 10_000_000u32.to_be_bytes());
         assert_eq!(find(&p, "/soc/serial@10000000", "interrupts"), 10u32.to_be_bytes());
+        assert_eq!(find(&p, "/soc/virtio_mmio@10001000", "compatible"), b"virtio,mmio\0");
+        assert_eq!(find(&p, "/soc/virtio_mmio@10001000", "interrupts"), 1u32.to_be_bytes());
         assert_eq!(find(&p, "/chosen", "linux,initrd-end"), [0, 0, 0, 0, 0x88, 0x10, 0, 0]);
     }
 }

@@ -1,6 +1,6 @@
 //! The physical address map (QEMU `virt`-like) and the bus the CPU sees.
 
-use crate::{clint::Clint, plic::Plic, uart::Uart};
+use crate::{clint::Clint, plic::Plic, uart::Uart, virtio::Virtio9p};
 use subimago_core::{Bus, BusError};
 
 pub const RAM_BASE: u64 = 0x8000_0000;
@@ -12,23 +12,35 @@ pub const PLIC_SIZE: u64 = 0x400_0000;
 pub const UART_BASE: u64 = 0x1000_0000;
 pub const UART_SIZE: u64 = 0x100;
 pub const UART_IRQ: usize = 10;
+pub const VIRTIO_BASE: u64 = 0x1000_1000;
+pub const VIRTIO_SIZE: u64 = 0x1000;
+pub const VIRTIO_IRQ: usize = 1;
 
 pub struct Soc {
     pub ram: Vec<u8>,
     pub clint: Clint,
     pub plic: Plic,
     pub uart: Uart,
+    /// The guest filesystem device, if one is attached.
+    pub virtio: Option<Virtio9p>,
     /// Set when the guest writes the test-finisher (bare-metal tests).
     pub exit: Option<i32>,
 }
 
 impl Soc {
     pub fn new(ram_bytes: usize) -> Self {
-        Self { ram: vec![0; ram_bytes], clint: Clint::default(), plic: Plic::default(), uart: Uart::default(), exit: None }
+        Self { ram: vec![0; ram_bytes], clint: Clint::default(), plic: Plic::default(), uart: Uart::default(), virtio: None, exit: None }
     }
 
     pub fn ram_end(&self) -> u64 {
         RAM_BASE + self.ram.len() as u64
+    }
+
+    /// Let the virtio device process whatever the guest queued (needs RAM access).
+    pub fn service_virtio(&mut self, now_secs: u64) {
+        if let Some(v) = self.virtio.as_mut() {
+            v.service(&mut self.ram, RAM_BASE, now_secs);
+        }
     }
 
     pub fn write_ram(&mut self, addr: u64, bytes: &[u8]) {
@@ -57,6 +69,8 @@ impl Bus for Soc {
             Ok(self.plic.read(o))
         } else if let Some(o) = within(addr, UART_BASE, UART_SIZE) {
             Ok(self.uart.read(o))
+        } else if let Some(o) = within(addr, VIRTIO_BASE, VIRTIO_SIZE) {
+            Ok(self.virtio.as_mut().map_or(0, |v| v.read(o, size)))
         } else if within(addr, FINISHER_BASE, 0x1000).is_some() {
             Ok(0)
         } else {
@@ -78,6 +92,10 @@ impl Bus for Soc {
             self.plic.write(o, v);
         } else if let Some(o) = within(addr, UART_BASE, UART_SIZE) {
             self.uart.write(o, v);
+        } else if let Some(o) = within(addr, VIRTIO_BASE, VIRTIO_SIZE) {
+            if let Some(dev) = self.virtio.as_mut() {
+                dev.write(o, size, v);
+            }
         } else if within(addr, FINISHER_BASE, 0x1000).is_some() {
             // sifive_test: 0x5555 pass, 0x3333 fail (code in the upper half)
             match v & 0xffff {

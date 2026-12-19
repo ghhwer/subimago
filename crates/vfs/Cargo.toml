@@ -1,0 +1,7 @@
+[package]
+name = "subimago-vfs"
+version = "0.0.1"
+edition.workspace = true
+description = "Layered, content-addressed guest filesystem and a 9P2000.L server for it. No dependencies; builds for wasm32."
+
+[dependencies]

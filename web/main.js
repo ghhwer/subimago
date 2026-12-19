@@ -7,6 +7,8 @@ fit.fit();
 addEventListener('resize', () => fit.fit());
 
 let worker = null;
+let known = []; // hex digests of blobs the page already holds (so a commit only returns new ones)
+let committed = []; // layers committed in this page, newest last
 const enc = new TextEncoder();
 
 function setStatus(text, err = false) {
@@ -17,6 +19,7 @@ function setStatus(text, err = false) {
 function setRunning(on) {
   $('boot').disabled = $('demo').disabled = on;
   $('stop').disabled = !on;
+  if (!on) $('commit').disabled = true;
 }
 
 async function fetchBytes(url) {
@@ -35,7 +38,16 @@ function spawn(first) {
     if (m.type === 'output') term.write(m.data);
     else if (m.type === 'status') {
       const mips = m.ms > 0 ? (m.instret / m.ms / 1000).toFixed(1) : '0';
-      setStatus(`${m.state} · ${(m.instret / 1e6).toFixed(1)}M instr · ${mips} MIPS`);
+      const net = m.fetchedBytes ? ` · ${(m.fetchedBytes / 1024).toFixed(0)} KiB streamed` : '';
+      setStatus(`${m.state} · ${(m.instret / 1e6).toFixed(1)}M instr · ${mips} MIPS${net}`);
+    } else if (m.type === 'commit') {
+      if (!m.digest) return setStatus('nothing changed since boot: no layer to commit');
+      known.push(...m.blobs.map((b) => b.digest));
+      committed.push({ digest: m.digest, blobs: m.blobs });
+      const kib = Math.round(m.blobs.reduce((n, b) => n + b.bytes.length, 0) / 1024);
+      setStatus(`committed layer ${m.digest.slice(0, 12)}… (${m.blobs.length} new blobs, ${kib} KiB)`);
+      term.writeln(`\r\n\x1b[36msubimago: committed layer ${m.digest}\x1b[0m`);
+      console.log('committed layer', m.digest, committed.at(-1));
     } else if (m.type === 'exit') {
       setStatus(m.reboot ? 'guest rebooted' : `guest exited (${m.code})`);
       setRunning(false);
@@ -56,18 +68,32 @@ function stop() {
   setRunning(false);
 }
 
+const HEX = /[0-9a-f]{64}/g;
+
+/** Fetch the layer manifests only. File data is streamed later, chunk by chunk, as the guest touches it.
+ *  The module re-hashes whatever arrives, so a wrong blob is never accepted for a digest. */
+const fetchManifests = (digests) => Promise.all(digests.map((d) => fetchBytes(`guest/store/${d}`)));
+
 $('boot').onclick = async () => {
   try {
     setStatus('loading…');
+    // A layered root exists when `make layer` has produced a base digest and the user didn't pick their own initramfs.
+    const own = await fileBytes($('initrd'));
+    const baseText = own ? null : await fetch('guest/base.digest').then((r) => (r.ok ? r.text() : null)).catch(() => null);
+    const base = baseText?.match(HEX)?.[0];
+    const layers = ($('layers').value.match(HEX) ?? []);
+    const fs = base ? { base, layers, blobs: await fetchManifests([base, ...layers]), storeUrl: 'guest/store/' } : null;
+    known = [];
     const [wasm, kernel, initrd] = await Promise.all([
       fetchBytes('subimago.wasm'),
       (await fileBytes($('kernel'))) ?? fetchBytes('guest/Image'),
-      (await fileBytes($('initrd'))) ?? fetchBytes('guest/initramfs.cpio.gz').catch(() => null),
+      own ?? fetchBytes(fs ? 'guest/initramfs-9p.cpio.gz' : 'guest/initramfs.cpio.gz').catch(() => null),
     ]);
     spawn({
-      msg: { type: 'start', wasm, kernel, initrd, cmdline: $('cmdline').value, ramMib: 256 },
+      msg: { type: 'start', wasm, kernel, initrd, cmdline: $('cmdline').value, ramMib: 256, fs },
       transfer: [wasm, kernel, ...(initrd ? [initrd] : [])],
     });
+    $('commit').disabled = !fs;
     setStatus('booting…');
   } catch (e) {
     setStatus(`${e.message}. Run \`make linux\` or choose files.`, true);
@@ -82,6 +108,8 @@ $('demo').onclick = async () => {
     setStatus(`${e.message}. Run \`make baremetal\` first.`, true);
   }
 };
+
+$('commit').onclick = () => worker?.postMessage({ type: 'commit', known });
 
 $('stop').onclick = () => { stop(); setStatus('stopped'); };
 
