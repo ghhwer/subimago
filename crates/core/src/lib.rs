@@ -5,6 +5,7 @@
 //! network) lives outside this crate so the core stays small and testable.
 
 pub mod bus;
+mod block;
 pub mod cpu;
 pub mod csr;
 mod fpu;

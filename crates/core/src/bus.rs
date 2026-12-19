@@ -8,6 +8,13 @@ pub struct BusError;
 pub trait Bus {
     fn load(&mut self, addr: u64, size: u8) -> Result<u64, BusError>;
     fn store(&mut self, addr: u64, size: u8, value: u64) -> Result<(), BusError>;
+
+    /// The main RAM as `(bytes, base address)`, if it is one flat region.
+    /// Lets the CPU skip the generic `load`/`store` for ordinary memory.
+    #[inline(always)]
+    fn ram(&mut self) -> Option<(&mut [u8], u64)> {
+        None
+    }
 }
 
 /// Flat RAM mapped at `base`.
@@ -35,6 +42,11 @@ impl Ram {
 }
 
 impl Bus for Ram {
+    #[inline(always)]
+    fn ram(&mut self) -> Option<(&mut [u8], u64)> {
+        Some((&mut self.data, self.base))
+    }
+
     fn load(&mut self, addr: u64, size: u8) -> Result<u64, BusError> {
         let r = self.range(addr, size).ok_or(BusError)?;
         let mut buf = [0u8; 8];

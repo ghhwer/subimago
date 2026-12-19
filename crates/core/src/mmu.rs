@@ -1,4 +1,4 @@
-//! Sv39 address translation. No TLB yet: every access walks the page table.
+//! Sv39 address translation with a small direct-mapped TLB.
 
 use crate::bus::Bus;
 use crate::cpu::{Access, Cpu, Exception, Prv, CAUSE_FETCH_ACCESS, CAUSE_FETCH_PAGE, CAUSE_LOAD_ACCESS, CAUSE_LOAD_PAGE, CAUSE_STORE_ACCESS, CAUSE_STORE_PAGE};
@@ -32,14 +32,18 @@ impl TlbEntry {
 /// readable but not yet dirty must still take the slow path on its first store.
 pub(crate) struct Tlb {
     sets: [[TlbEntry; TLB_SIZE]; 3],
+    /// Last code page: `vpn << 2 | prv` and its physical page base. Reset with the TLB.
+    pub(crate) fetch_tag: u64,
+    pub(crate) fetch_page: u64,
 }
 
 impl Tlb {
     pub(crate) fn new() -> Box<Self> {
-        Box::new(Self { sets: [[TlbEntry::INVALID; TLB_SIZE]; 3] })
+        Box::new(Self { sets: [[TlbEntry::INVALID; TLB_SIZE]; 3], fetch_tag: u64::MAX, fetch_page: 0 })
     }
     pub(crate) fn flush(&mut self) {
         self.sets = [[TlbEntry::INVALID; TLB_SIZE]; 3];
+        self.fetch_tag = u64::MAX;
     }
 }
 
@@ -80,6 +84,7 @@ impl<B: Bus> Cpu<B> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn translate(&mut self, va: u64, a: Access) -> Result<u64, Exception> {
         let prv = self.effective_prv(a);
         let satp = self.csr.satp;
@@ -95,6 +100,13 @@ impl<B: Bus> Cpu<B> {
         if e.tag == tag {
             return Ok(e.ppn << 12 | (va & 0xfff));
         }
+        self.walk(va, a, prv, tag, slot)
+    }
+
+    #[inline(never)]
+    fn walk(&mut self, va: u64, a: Access, prv: Prv, tag: u64, slot: usize) -> Result<u64, Exception> {
+        let satp = self.csr.satp;
+        let st = self.csr.mstatus;
         let pf = Exception { cause: page_fault(a), tval: va };
         if (((va as i64) << 25) >> 25) as u64 != va {
             return Err(pf);

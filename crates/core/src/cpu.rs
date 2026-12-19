@@ -60,6 +60,7 @@ pub struct Cpu<B: Bus> {
     pub bus: B,
     pub(crate) reservation: Option<u64>,
     pub(crate) tlb: Box<crate::mmu::Tlb>,
+    pub(crate) blocks: crate::block::BlockCache,
     /// When set, `ecall` from S-mode does not trap: it sets `host_call` and
     /// retires, so the embedder can act as the M-mode firmware (SBI).
     pub sbi_intercept: bool,
@@ -78,12 +79,13 @@ fn sext32(v: u32) -> u64 {
 
 impl<B: Bus> Cpu<B> {
     pub fn new(bus: B, pc: u64) -> Self {
-        Self { regs: [0; 32], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
+        Self { regs: [0; 32], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
     }
 
     /// Drop all cached translations (an embedder acting as firmware needs this for SBI fences).
     pub fn flush_tlb(&mut self) {
         self.tlb.flush();
+        self.blocks.flush(); // SBI fences include remote fence.i
     }
 
     fn set(&mut self, rd: usize, v: u64) {
@@ -97,6 +99,41 @@ impl<B: Bus> Cpu<B> {
     fn fetch16(&mut self, va: u64) -> R<u16> {
         let pa = self.translate(va, Access::Fetch)?;
         self.bus.load(pa, 2).map(|v| v as u16).map_err(|_| Exception::new(CAUSE_FETCH_ACCESS, va))
+    }
+
+    /// Aligned load with the TLB hit and the RAM access inline; anything
+    /// unusual (misaligned, TLB miss, MMIO) takes the general path.
+    #[inline(always)]
+    pub(crate) fn load_fast<const N: usize>(&mut self, va: u64) -> R<u64> {
+        if va & (N as u64 - 1) == 0 {
+            let pa = self.translate(va, Access::Load)?;
+            if let Some((ram, base)) = self.bus.ram() {
+                let off = pa.wrapping_sub(base) as usize;
+                if let Some(s) = ram.get(off..off.wrapping_add(N)) {
+                    let mut b = [0u8; 8];
+                    b[..N].copy_from_slice(s);
+                    return Ok(u64::from_le_bytes(b));
+                }
+            }
+            return self.bus.load(pa, N as u8).map_err(|_| Exception::new(CAUSE_LOAD_ACCESS, va));
+        }
+        self.mem_read(va, N as u8)
+    }
+
+    #[inline(always)]
+    pub(crate) fn store_fast<const N: usize>(&mut self, va: u64, val: u64) -> R<()> {
+        if va & (N as u64 - 1) == 0 {
+            let pa = self.translate(va, Access::Store)?;
+            if let Some((ram, base)) = self.bus.ram() {
+                let off = pa.wrapping_sub(base) as usize;
+                if let Some(s) = ram.get_mut(off..off.wrapping_add(N)) {
+                    s.copy_from_slice(&val.to_le_bytes()[..N]);
+                    return Ok(());
+                }
+            }
+            return self.bus.store(pa, N as u8, val).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, va));
+        }
+        self.mem_write(va, N as u8, val)
     }
 
     pub(crate) fn mem_read(&mut self, va: u64, size: u8) -> R<u64> {
@@ -142,6 +179,11 @@ impl<B: Bus> Cpu<B> {
             self.take_trap(cause, 0, true);
             return;
         }
+        self.step_exec();
+    }
+
+    /// Execute one instruction (interrupts already considered) and deliver any exception.
+    pub(crate) fn step_exec(&mut self) {
         match self.exec_one() {
             Ok(()) if std::mem::take(&mut self.instret_written) => {}
             Ok(()) => self.csr.instret = self.csr.instret.wrapping_add(1),
@@ -154,6 +196,24 @@ impl<B: Bus> Cpu<B> {
 
     fn exec_one(&mut self) -> R<()> {
         let pc = self.pc;
+        let off = pc & 0xfff;
+        // Fast path: same code page as last time and the whole instruction is inside it.
+        let tag = (pc >> 12) << 2 | self.prv as u64;
+        if tag == self.tlb.fetch_tag && off <= 0xffc {
+            let pa = self.tlb.fetch_page | off;
+            if let Ok(w) = self.bus.load(pa, 4) {
+                let lo = w as u16;
+                return if lo & 3 != 3 {
+                    let inst = rvc::expand(lo).ok_or(Exception::illegal(lo as u32))?;
+                    self.execute(inst, lo as u32, 2)
+                } else {
+                    self.execute(w as u32, w as u32, 4)
+                };
+            }
+        }
+        let pa = self.translate(pc, Access::Fetch)?;
+        self.tlb.fetch_tag = tag;
+        self.tlb.fetch_page = pa & !0xfff;
         let lo = self.fetch16(pc)?;
         let (raw, len, inst) = if lo & 3 != 3 {
             (lo as u32, 2u64, rvc::expand(lo).ok_or(Exception::illegal(lo as u32))?)
@@ -165,7 +225,7 @@ impl<B: Bus> Cpu<B> {
         self.execute(inst, raw, len)
     }
 
-    fn execute(&mut self, inst: u32, raw: u32, len: u64) -> R<()> {
+    pub(crate) fn execute(&mut self, inst: u32, raw: u32, len: u64) -> R<()> {
         let pc = self.pc;
         let illegal = Exception::illegal(raw);
         let rd = ((inst >> 7) & 31) as usize;
@@ -323,7 +383,12 @@ impl<B: Bus> Cpu<B> {
             }
             0x2f => self.atomic(inst, raw, f3, rd, a, b)?,
             0x07 | 0x27 | 0x43 | 0x47 | 0x4b | 0x4f | 0x53 => self.exec_fp(inst, raw)?,
-            0x0f => {} // FENCE / FENCE.I: no-ops (no instruction cache, single hart)
+            0x0f => {
+                // FENCE is a no-op (single hart); FENCE.I drops the decoded blocks.
+                if f3 == 1 {
+                    self.blocks.flush();
+                }
+            }
             0x73 => {
                 if f3 == 0 {
                     match inst >> 20 {

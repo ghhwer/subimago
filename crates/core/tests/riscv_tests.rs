@@ -44,13 +44,13 @@ fn load(elf: &[u8], ram: &mut Ram) -> (u64, u64) {
     (entry, tohost.expect("no tohost symbol"))
 }
 
-fn run_one(path: &PathBuf) -> Result<(), String> {
+fn run_one(path: &PathBuf, blocks: bool) -> Result<(), String> {
     let elf = fs::read(path).unwrap();
     let mut ram = Ram::new(BASE, RAM_SIZE);
     let (entry, tohost) = load(&elf, &mut ram);
     let mut cpu = Cpu::new(ram, entry);
     for step in 0..MAX_STEPS {
-        cpu.step();
+        if blocks { cpu.step_block(1 << 20); } else { cpu.step(); }
         // Cheap enough: one aligned RAM read per instruction.
         let v = cpu.bus.load(tohost, 8).unwrap();
         if v != 0 {
@@ -75,9 +75,11 @@ fn official_isa_tests() {
     for f in files {
         let name = f.file_name().unwrap().to_string_lossy().to_string();
         if !name.starts_with("rv64") || name.contains('.') || skip(&name) { continue; }
-        match run_one(&f) {
-            Ok(()) => pass += 1,
-            Err(e) => failures.push(format!("{name}: {e}")),
+        for blocks in [false, true] {
+            match run_one(&f, blocks) {
+                Ok(()) => pass += 1,
+                Err(e) => failures.push(format!("{name} (blocks={blocks}): {e}")),
+            }
         }
     }
     eprintln!("riscv-tests: {pass} passed, {} failed", failures.len());

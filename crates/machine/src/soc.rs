@@ -54,14 +54,23 @@ fn within(addr: u64, base: u64, size: u64) -> Option<u64> {
 }
 
 impl Bus for Soc {
+    #[inline(always)]
+    fn ram(&mut self) -> Option<(&mut [u8], u64)> {
+        Some((&mut self.ram, RAM_BASE))
+    }
+
     #[inline]
     fn load(&mut self, addr: u64, size: u8) -> Result<u64, BusError> {
         if addr >= RAM_BASE {
             let o = (addr - RAM_BASE) as usize;
-            let s = self.ram.get(o..o + size as usize).ok_or(BusError)?;
-            let mut b = [0u8; 8];
-            b[..size as usize].copy_from_slice(s);
-            return Ok(u64::from_le_bytes(b));
+            let r = &self.ram;
+            return match size {
+                4 => r.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()) as u64),
+                8 => r.get(o..o + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap())),
+                1 => r.get(o).map(|&b| b as u64),
+                _ => r.get(o..o + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap()) as u64),
+            }
+            .ok_or(BusError);
         }
         if let Some(o) = within(addr, CLINT_BASE, CLINT_SIZE) {
             Ok(self.clint.read(o, size))
@@ -82,9 +91,14 @@ impl Bus for Soc {
     fn store(&mut self, addr: u64, size: u8, v: u64) -> Result<(), BusError> {
         if addr >= RAM_BASE {
             let o = (addr - RAM_BASE) as usize;
-            let s = self.ram.get_mut(o..o + size as usize).ok_or(BusError)?;
-            s.copy_from_slice(&v.to_le_bytes()[..size as usize]);
-            return Ok(());
+            let r = &mut self.ram;
+            let ok = match size {
+                4 => r.get_mut(o..o + 4).map(|s| s.copy_from_slice(&(v as u32).to_le_bytes())),
+                8 => r.get_mut(o..o + 8).map(|s| s.copy_from_slice(&v.to_le_bytes())),
+                1 => r.get_mut(o).map(|b| *b = v as u8),
+                _ => r.get_mut(o..o + 2).map(|s| s.copy_from_slice(&(v as u16).to_le_bytes())),
+            };
+            return ok.ok_or(BusError);
         }
         if let Some(o) = within(addr, CLINT_BASE, CLINT_SIZE) {
             self.clint.write(o, size, v);

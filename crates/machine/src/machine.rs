@@ -243,8 +243,7 @@ impl Machine {
             let chunk = left.min(POLL_INTERVAL);
             let mut done = 0;
             while done < chunk {
-                self.cpu.step();
-                done += 1;
+                done += self.cpu.step_block(chunk - done);
                 if self.cpu.host_call {
                     self.cpu.host_call = false;
                     self.handle_sbi();
