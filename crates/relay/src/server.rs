@@ -11,13 +11,16 @@ use axum::{
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    sync::{mpsc, Notify},
+    net::{TcpStream, UdpSocket},
+    sync::{mpsc, Notify, Semaphore},
     task::{AbortHandle, JoinSet},
 };
 use tower_http::cors::{Any, CorsLayer};
@@ -27,6 +30,9 @@ const MAX_INBOX_BYTES: usize = 1 << 20;
 /// One exchange response carries at most about this much.
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_WAIT_MS: u64 = 30_000;
+const MAX_LOOKUPS_PER_SESSION: usize = 64;
+const MAX_PINGS_PER_SESSION: usize = 8;
+const UDP_IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct Config {
@@ -36,6 +42,8 @@ pub struct Config {
     pub max_sessions: usize,
     pub max_streams_per_session: usize,
     pub idle_timeout: Duration,
+    /// Carry UDP flows, and `PING` frames (runs the system's `ping`).
+    pub allow_udp: bool,
 }
 
 impl Default for Config {
@@ -46,6 +54,7 @@ impl Default for Config {
             max_sessions: 1024,
             max_streams_per_session: 256,
             idle_timeout: Duration::from_secs(120),
+            allow_udp: true,
         }
     }
 }
@@ -54,6 +63,10 @@ struct StreamEntry {
     /// `None` once the client half-closed.
     tx: Option<mpsc::Sender<Vec<u8>>>,
     abort: AbortHandle,
+    /// DATA bytes the client will still take; `WINDOW` frames add to it.
+    window: Arc<Semaphore>,
+    /// A UDP flow: each DATA frame is a datagram, dropped rather than waited for.
+    datagrams: bool,
 }
 
 #[derive(Default)]
@@ -70,6 +83,10 @@ struct Session {
     notify: Notify,
     streams: Mutex<HashMap<u32, StreamEntry>>,
     last_seen: Mutex<Instant>,
+    /// Name lookups in progress.
+    lookups: AtomicUsize,
+    /// Pings in progress.
+    pings: AtomicUsize,
 }
 
 impl Session {
@@ -79,6 +96,8 @@ impl Session {
             notify: Notify::new(),
             streams: Mutex::default(),
             last_seen: Mutex::new(Instant::now()),
+            lookups: AtomicUsize::new(0),
+            pings: AtomicUsize::new(0),
         }
     }
 
@@ -112,6 +131,17 @@ impl Session {
                 }
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Queue a datagram, unless the client is so far behind that it is better lost.
+    fn push_datagram(&self, f: Frame) {
+        let mut ib = self.inbox.lock().unwrap();
+        if ib.bytes < MAX_INBOX_BYTES {
+            ib.bytes += f.payload.len();
+            ib.q.push_back(f);
+            drop(ib);
+            self.notify.notify_one();
         }
     }
 
@@ -204,14 +234,16 @@ impl Relay {
                             Err(_) => Err("bad target"),
                             Ok(target) => {
                                 let (tx, rx) = mpsc::channel(64);
+                                let window = Arc::new(Semaphore::new(proto::INITIAL_WINDOW));
                                 let h = tokio::spawn(stream_task(
                                     sess.clone(),
                                     f.stream,
                                     target,
                                     self.cfg.policy.clone(),
                                     rx,
+                                    window.clone(),
                                 ));
-                                streams.insert(f.stream, StreamEntry { tx: Some(tx), abort: h.abort_handle() });
+                                streams.insert(f.stream, StreamEntry { tx: Some(tx), abort: h.abort_handle(), window, datagrams: false });
                                 Ok(())
                             }
                         }
@@ -222,9 +254,32 @@ impl Relay {
                 }
             }
             proto::DATA => {
-                let tx = sess.streams.lock().unwrap().get(&f.stream).and_then(|e| e.tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.send(f.payload).await;
+                let tx = sess.streams.lock().unwrap().get(&f.stream).and_then(|e| e.tx.clone().map(|t| (t, e.datagrams)));
+                match tx {
+                    Some((tx, true)) => drop(tx.try_send(f.payload)),
+                    Some((tx, false)) => drop(tx.send(f.payload).await),
+                    None => {}
+                }
+            }
+            proto::UDP => {
+                let result = {
+                    let mut streams = sess.streams.lock().unwrap();
+                    if !self.cfg.allow_udp {
+                        Err("UDP and ping are not allowed by this relay")
+                    } else if streams.contains_key(&f.stream) {
+                        Err("stream id in use")
+                    } else if streams.len() >= self.cfg.max_streams_per_session {
+                        Err("too many streams")
+                    } else {
+                        let (tx, rx) = mpsc::channel(64);
+                        let target = String::from_utf8_lossy(&f.payload).into_owned();
+                        let h = tokio::spawn(udp_task(sess.clone(), f.stream, target, self.cfg.policy.clone(), rx));
+                        streams.insert(f.stream, StreamEntry { tx: Some(tx), abort: h.abort_handle(), window: Arc::new(Semaphore::new(0)), datagrams: true });
+                        Ok(())
+                    }
+                };
+                if let Err(e) = result {
+                    sess.push(Frame::new(proto::ERROR, f.stream, e)).await;
                 }
             }
             proto::CLOSE => {
@@ -237,9 +292,80 @@ impl Relay {
                     e.abort.abort();
                 }
             }
+            proto::WINDOW => {
+                let Ok(n) = <[u8; 4]>::try_from(f.payload.as_slice()) else { return };
+                if let Some(e) = sess.streams.lock().unwrap().get(&f.stream) {
+                    let room = proto::INITIAL_WINDOW.saturating_sub(e.window.available_permits());
+                    e.window.add_permits((u32::from_be_bytes(n) as usize).min(room));
+                }
+            }
+            proto::RESOLVE => {
+                if sess.lookups.fetch_add(1, Ordering::SeqCst) >= MAX_LOOKUPS_PER_SESSION {
+                    sess.lookups.fetch_sub(1, Ordering::SeqCst);
+                    return sess.push(Frame::new(proto::ERROR, f.stream, "too many lookups")).await;
+                }
+                let (sess, policy) = (sess.clone(), self.cfg.policy.clone());
+                tokio::spawn(async move {
+                    let reply = match resolve(&f.payload, &policy).await {
+                        Ok(a) => Frame::new(proto::RESOLVE, f.stream, a),
+                        Err(e) => Frame::new(proto::ERROR, f.stream, e),
+                    };
+                    sess.lookups.fetch_sub(1, Ordering::SeqCst);
+                    sess.push(reply).await;
+                });
+            }
+            proto::PING => {
+                if !self.cfg.allow_udp {
+                    return sess.push(Frame::new(proto::ERROR, f.stream, "UDP and ping are not allowed by this relay")).await;
+                }
+                if sess.pings.fetch_add(1, Ordering::SeqCst) >= MAX_PINGS_PER_SESSION {
+                    sess.pings.fetch_sub(1, Ordering::SeqCst);
+                    return sess.push(Frame::new(proto::ERROR, f.stream, "too many pings")).await;
+                }
+                let (sess, policy) = (sess.clone(), self.cfg.policy.clone());
+                tokio::spawn(async move {
+                    let reply = match ping(&f.payload, &policy).await {
+                        Ok(()) => Frame::new(proto::PING, f.stream, Vec::new()),
+                        Err(e) => Frame::new(proto::ERROR, f.stream, e),
+                    };
+                    sess.pings.fetch_sub(1, Ordering::SeqCst);
+                    sess.push(reply).await;
+                });
+            }
             _ => {}
         }
     }
+}
+
+/// One echo request, through the system's `ping`: raw sockets need privileges that the
+/// relay should not have. The only argument that comes from the client is a parsed address.
+async fn ping(target: &[u8], policy: &Policy) -> Result<(), String> {
+    let ip: std::net::Ipv4Addr = std::str::from_utf8(target).ok().and_then(|t| t.parse().ok()).ok_or("bad address")?;
+    if !policy.ip_ok(ip.into()) {
+        return Err("destination blocked by policy".into());
+    }
+    let mut cmd = tokio::process::Command::new("ping");
+    cmd.args(["-n", "-c", "1", "-W", "3"]).arg(ip.to_string()).kill_on_drop(true);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match tokio::time::timeout(Duration::from_secs(5), cmd.status()).await {
+        Ok(Ok(s)) if s.success() => Ok(()),
+        Ok(Ok(_)) | Err(_) => Err("no reply".into()),
+        Ok(Err(e)) => Err(format!("cannot run ping: {e}")),
+    }
+}
+
+/// The addresses of a host name that the policy would let the client connect to, one per line.
+async fn resolve(name: &[u8], policy: &Policy) -> Result<String, String> {
+    let name = std::str::from_utf8(name).map_err(|_| "bad name")?;
+    let addrs = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((name, 0)))
+        .await
+        .map_err(|_| "dns timeout")?
+        .map_err(|e| format!("dns: {e}"))?;
+    let allowed: Vec<String> = addrs.map(|a| a.ip()).filter(|ip| policy.ip_ok(*ip)).map(|ip| ip.to_string()).collect();
+    if allowed.is_empty() {
+        return Err("no address allowed by policy".into());
+    }
+    Ok(allowed.join("\n"))
 }
 
 async fn connect(target: &str, policy: &Policy) -> Result<TcpStream, String> {
@@ -274,7 +400,7 @@ async fn connect(target: &str, policy: &Policy) -> Result<TcpStream, String> {
     Err(last)
 }
 
-async fn stream_task(sess: Arc<Session>, id: u32, target: String, policy: Policy, mut rx: mpsc::Receiver<Vec<u8>>) {
+async fn stream_task(sess: Arc<Session>, id: u32, target: String, policy: Policy, mut rx: mpsc::Receiver<Vec<u8>>, window: Arc<Semaphore>) {
     let sock = match connect(&target, &policy).await {
         Ok(s) => s,
         Err(e) => {
@@ -294,7 +420,12 @@ async fn stream_task(sess: Arc<Session>, id: u32, target: String, policy: Policy
         loop {
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => s2.push(Frame::new(proto::DATA, id, &buf[..n])).await,
+                Ok(n) => {
+                    // Wait until the client has room: a slow reader slows the remote, not everyone.
+                    let Ok(permit) = window.acquire_many(n as u32).await else { break };
+                    permit.forget();
+                    s2.push(Frame::new(proto::DATA, id, &buf[..n])).await
+                }
             }
         }
     });
@@ -307,6 +438,47 @@ async fn stream_task(sess: Arc<Session>, id: u32, target: String, policy: Policy
                 None => { let _ = wr.shutdown().await; writing = false; }
             },
             _ = set.join_next() => break,
+        }
+    }
+    sess.streams.lock().unwrap().remove(&id);
+    sess.push(Frame::new(proto::CLOSE, id, Vec::new())).await;
+}
+
+async fn udp_socket(target: &str, policy: &Policy) -> Result<UdpSocket, String> {
+    let addr: SocketAddr = target.parse().map_err(|_| "expected ip:port")?;
+    if !policy.port_ok(addr.port()) || !policy.ip_ok(addr.ip()) {
+        return Err("destination blocked by policy".into());
+    }
+    let any: SocketAddr = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().unwrap();
+    let sock = UdpSocket::bind(any).await.map_err(|e| e.to_string())?;
+    // Connected, so only the destination's datagrams come back.
+    sock.connect(addr).await.map_err(|e| e.to_string())?;
+    Ok(sock)
+}
+
+async fn udp_task(sess: Arc<Session>, id: u32, target: String, policy: Policy, mut rx: mpsc::Receiver<Vec<u8>>) {
+    let sock = match udp_socket(&target, &policy).await {
+        Ok(s) => s,
+        Err(e) => {
+            sess.streams.lock().unwrap().remove(&id);
+            sess.push(Frame::new(proto::ERROR, id, e)).await;
+            return;
+        }
+    };
+    sess.push(Frame::new(proto::OPEN, id, Vec::new())).await;
+    let mut buf = vec![0u8; proto::MAX_PAYLOAD];
+    loop {
+        tokio::select! {
+            d = rx.recv() => match d {
+                // Send errors (an ICMP unreachable, say) lose the datagram, not the flow.
+                Some(d) => drop(sock.send(&d).await),
+                None => break,
+            },
+            r = sock.recv(&mut buf) => match r {
+                Ok(n) => sess.push_datagram(Frame::new(proto::DATA, id, &buf[..n])),
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            },
+            _ = tokio::time::sleep(UDP_IDLE) => break,
         }
     }
     sess.streams.lock().unwrap().remove(&id);

@@ -96,6 +96,9 @@ class Telemetry extends HTMLElement {
       read: d('p9ReadBytes') / dt,
       write: d('p9WriteBytes') / dt,
       net: (s.fetches.bytes - p.fetches.bytes) / dt,
+      netDown: s.net ? (s.net.received - (p.net?.received ?? 0)) / dt : 0,
+      netUp: s.net ? (s.net.sent - (p.net?.sent ?? 0)) / dt : 0,
+      relayRequests: s.net ? (s.net.requests - (p.net?.requests ?? 0)) / dt : 0,
       time,
     });
     if (this.history.length > HISTORY) this.history.shift();
@@ -271,6 +274,16 @@ class Telemetry extends HTMLElement {
     });
     this.body.append(u.canvas);
 
+    this.heading('Network relay');
+    u.relay = this.note();
+    u.sparks.push(
+      this.spark('received by the guest / s', 'netDown', bytes),
+      this.spark('sent by the guest / s', 'netUp', bytes),
+      this.spark('requests to the relay / s', 'relayRequests', rate),
+    );
+    u.connections = el('table');
+    this.body.append(el('p', { textContent: 'Latest activity, newest first' }), u.connections);
+
     this.heading('Disk streaming');
     u.disk = this.note();
     u.streamed = this.bar([['got', 'downloaded', '#00a888'], ['left', 'not downloaded', '#30363d']]);
@@ -310,6 +323,14 @@ class Telemetry extends HTMLElement {
       u.ramnote(`Guest RAM map, low addresses first: ${bytes(s.ram.usedBytes)} of ${bytes(ramBytes)} holds non-zero data`);
       this.paint(u.canvas, s.ram.cells);
     }
+
+    const n = s.net;
+    u.relay(n
+      ? `${n.open} open of ${count(n.connections)} connections (${count(n.failed)} failed) · ${count(n.udp)} UDP flows · ${count(n.lookups)} lookups · ${count(n.pings)} pings (${count(n.unanswered)} unanswered) · ${bytes(n.received)} in, ${bytes(n.sent)} out · ${count(n.requests)} relay requests${n.latency ? `, ${n.latency.toFixed(0)} ms round trip` : ''}`
+      : 'No network: this machine was booted without a relay.');
+    u.connections.replaceChildren(...(n?.recent ?? []).map((r) => el('tr', {},
+      el('td', { textContent: r.what }),
+      el('td', { textContent: r.sent || r.received ? `${r.state} · ↑${bytes(r.sent)} ↓${bytes(r.received)}` : r.state }))));
 
     const f = s.fetches;
     const stack = this.stackBytes;

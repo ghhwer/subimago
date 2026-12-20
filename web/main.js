@@ -67,6 +67,7 @@ async function wasmBytes() {
 
 // ---- feature strip: what this page is actually running ----
 let lazyFs = false;
+let relayName = null; // relay of the running guest
 const feat = { runtime: null, jit: null }; // runtime: sent by the worker once the machine exists
 function chip(name, value, state = '', title = '') {
   const el = document.createElement('span');
@@ -91,6 +92,7 @@ function renderFeatures() {
     chips.push(chip('JIT', r.jit ? (j ? `on · ${j.blocks} blocks · ${(j.bytes / 1024).toFixed(0)} KiB` : 'on') : r.jitWhy ?? 'off', r.jit ? 'on' : 'off', 'hot blocks compiled to wasm'));
     chips.push(chip('SBI', r.sbi ? 'built-in' : 'guest-provided', 'on', r.sbi ? 'the emulator answers supervisor calls (timer, shutdown)' : 'bare-metal: no firmware'));
     chips.push(chip('root', r.fs ? 'layered 9p' : 'initramfs', r.fs ? 'on' : '', r.fs ? 'layered content-addressed filesystem over virtio-9p' : 'root filesystem is the cpio initramfs'));
+    chips.push(chip('network', relayName ? 'relay' : 'none', relayName ? 'on' : '', relayName ? `TCP and DNS through ${relayName}` : 'no network card: the guest cannot reach anything'));
     if (r.fs) chips.push(chip('layer data', r.lazy ? 'streamed lazily' : 'preloaded', r.lazy ? 'on' : ''));
   } else {
     chips.push(chip('build', build.file ?? (m64 && !params.has('wasm32') ? 'subimago64.wasm' : 'subimago.wasm'), '', build.why));
@@ -100,6 +102,61 @@ function renderFeatures() {
   $('features').replaceChildren(...chips);
 }
 renderFeatures();
+
+// ---- the network: off unless a relay is named ----
+const RELAY = 'subimago.relay';
+$('relay').value = localStorage.getItem(RELAY) ?? '';
+// `make serve` forwards relay/ to a relay of its own: use that when nothing else was chosen.
+const builtIn = new URL('relay', location.href).href;
+const relayFound = fetch(`${builtIn}/v1/health`).then((r) => r.ok, () => false).then((ok) => {
+  if (ok && !$('relay').value) $('relay').value = builtIn;
+  checkRelay();
+});
+
+// Whether the relay in the field is there, shown next to it and re-checked while the page is open.
+let relayOk = ''; // the URL and token last accepted: a session is only tried when they are new
+let relayChecks = 0;
+async function checkRelay() {
+  const url = $('relay').value.trim().replace(/\/$/, '');
+  const token = $('relaytoken').value;
+  const mine = ++relayChecks;
+  const show = (text, state, title) => {
+    if (mine !== relayChecks) return; // the field changed while we were asking
+    const el = $('relaystate');
+    el.className = `chip ${state}`;
+    el.textContent = text;
+    el.title = title;
+  };
+  if (!url) return show('network off', '', 'no relay: the guest will have no network card');
+  try {
+    if (!(await fetch(`${url}/v1/health`)).ok) throw new Error('unhealthy');
+    if (relayOk !== `${url} ${token}`) {
+      // Health needs no token, so open a session once to see that we are let in.
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      const r = await fetch(`${url}/v1/session`, { method: 'POST', headers });
+      if (!r.ok) return show(r.status === 401 ? 'relay: token refused' : `relay: error ${r.status}`, 'bad', url);
+      fetch(`${url}/v1/session/${(await r.json()).id}`, { method: 'DELETE', headers }).catch(() => {});
+      relayOk = `${url} ${token}`;
+    }
+    show('relay up', 'on', `${url} answers: a guest booted now gets a network`);
+  } catch {
+    relayOk = '';
+    show('relay unreachable', 'bad', `nothing answers at ${url}`);
+  }
+}
+$('relay').onchange = $('relaytoken').onchange = checkRelay;
+setInterval(checkRelay, 5000);
+
+/** What the worker needs to give the guest a network, or null to leave it without one. */
+function netConfig() {
+  const relayUrl = $('relay').value.trim();
+  // The server's own relay is not remembered: it may be gone next time.
+  localStorage.setItem(RELAY, relayUrl === builtIn ? '' : relayUrl);
+  if (!relayUrl) return null;
+  // ?netprivate: let the guest ask for LAN addresses too (the relay needs --allow-private as well).
+  const token = $('relaytoken').value || undefined;
+  return { relayUrl, token, allowPrivate: new URLSearchParams(location.search).has('netprivate') };
+}
 
 const fileBytes = async (input) => (input.files[0] ? input.files[0].arrayBuffer() : null);
 
@@ -309,6 +366,7 @@ function spawn(first) {
   };
   worker.onerror = (e) => { setStatus(e.message || 'worker failed', true); setRunning(false); };
   worker.postMessage(first.msg, first.transfer);
+  relayName = first.msg.net?.relayUrl ?? null;
   hasFs = !!first.msg.fs; // after stop(), which clears these
   lazyFs = !!first.msg.fs?.storeUrl;
   booted = hasFs ? [first.msg.fs.base, ...first.msg.fs.layers] : [];
@@ -348,8 +406,12 @@ $('boot').onclick = async () => {
       (await fileBytes($('kernel'))) ?? fetchBytes('guest/Image'),
       own ?? fetchBytes(fs ? 'guest/initramfs-9p.cpio.gz' : 'guest/initramfs.cpio.gz').catch(() => null),
     ]);
+    await relayFound;
+    const net = netConfig();
+    // The guest has no clock of its own; certificates need a plausible date.
+    const cmdline = $('cmdline').value + (net ? ` subimago.epoch=${Math.floor(Date.now() / 1000)}` : '');
     spawn({
-      msg: { type: 'start', wasm, kernel, initrd, cmdline: $('cmdline').value, ramMib: 256, fs, nojit: new URLSearchParams(location.search).has('nojit') },
+      msg: { type: 'start', wasm, kernel, initrd, net, cmdline, ramMib: 256, fs, nojit: new URLSearchParams(location.search).has('nojit') },
       transfer: [wasm, kernel, ...(initrd ? [initrd] : [])],
     });
     $('commit').disabled = !fs;

@@ -56,12 +56,42 @@ before(async () => {
   globalThis.Terminal = class { loadAddon() {} open() {} reset() {} write() {} writeln() {} onData() {} focus() {} };
   globalThis.FitAddon = { FitAddon: class { fit() {} } };
   globalThis.addEventListener = () => {};
+  globalThis.setInterval = () => 0; // the page re-checks the relay forever, which would keep node running
   $ = (id) => w.document.getElementById(id);
   await import('../web/main.js');
   panel = $('layers');
 });
 
 after(() => server?.kill());
+
+test('the page says whether there is a relay', async (t) => {
+  if (!ready) return t.skip('needs jsdom, `make layer` and a built web/subimago.wasm');
+  const state = () => $('relaystate').textContent;
+  await wait(() => state() === 'network off', () => `no relay behind this server: ${state()}`);
+  const set = (url) => { $('relay').value = url; $('relay').onchange(); };
+  set('http://127.0.0.1:1');
+  await wait(() => state() === 'relay unreachable', () => state());
+  set('');
+  await wait(() => state() === 'network off', () => state());
+});
+
+test('the Machine panel shows what goes through the relay', async (t) => {
+  if (!ready) return t.skip('needs jsdom, `make layer` and a built web/subimago.wasm');
+  const machine = $('machine');
+  const names = ['jitEntries', 'jitInstr', 'decodes', 'flushes', 'tlbMisses', 'exceptions', 'interrupts', 'blocksLive', 'blocksCompiled', 'blockCacheBytes', 'p9Requests', 'p9ReadBytes', 'p9WriteBytes', 'p9Waits', 'storeBlobs', 'storeBytes'];
+  const sample = (at, received, net = true) => ({ at, instret: at, wasmBytes: 1 << 20, ram: null, jit: null, time: { run: at, compile: 0, fetch: 0, idle: 0, other: 0 }, stats: Object.fromEntries(names.map((k) => [k, 0])), fetches: { chunks: 0, bytes: 0, ms: 0, recent: [] },
+    net: net ? { udp: 2, connections: 3, failed: 1, lookups: 2, pings: 4, unanswered: 1, sent: 100, received, requests: 9, open: 1, latency: 12, recent: [{ what: 'example.com:443', state: 'open', sent: 100, received }] } : null });
+  machine.push(sample(0, 0));
+  machine.push(sample(500, 4096));
+  const text = () => machine.shadowRoot.textContent;
+  assert.match(text(), /1 open of 3 connections \(1 failed\).*4 pings.*12 ms round trip/);
+  assert.match(text(), /example\.com:443.*4\.0 KiB/);
+  machine.reset();
+  machine.push(sample(0, 0, false));
+  machine.push(sample(500, 0, false));
+  assert.match(text(), /booted without a relay/);
+  machine.reset();
+});
 
 test('the stack is validated and shown before anything boots', async (t) => {
   if (!ready) return t.skip('needs jsdom, `make layer` and a built web/subimago.wasm');

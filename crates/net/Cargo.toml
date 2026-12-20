@@ -1,0 +1,10 @@
+[package]
+name = "subimago-net"
+version = "0.0.1"
+edition.workspace = true
+description = "The guest's network: a userspace gateway (DHCP, DNS, TCP termination) and the relay wire format."
+
+[dependencies]
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "auto-icmp-echo-reply"] }
+
+[dev-dependencies]

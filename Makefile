@@ -20,9 +20,11 @@ test: test-rust test-relay test-web ## Everything: unit tests, relay e2e, plus o
 test-rust: ## Rust unit + integration tests
 	$(CARGO) test --workspace
 
-test-relay: ## Relay end-to-end tests (real relay binary, real sockets, JS client)
+test-relay: ## Relay end-to-end tests (real relay binary, real sockets, JS client), and Linux networking when the guest is built
 	$(CARGO) build -p subimago-relay
+	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
 	$(NODE) --test tests/relay-e2e.test.mjs
+	$(NODE) --test tests/net.test.mjs
 
 fetch-isa: ## Download RISC-V GCC (~430 MB) and build the official riscv-tests into image/cache/isa
 	scripts/fetch-riscv-tests.sh
@@ -51,8 +53,8 @@ web: ## Build the wasm modules for the web UI: web/subimago.wasm (32-bit memory)
 	cp target/wasm32-unknown-unknown/release/subimago_web.wasm web/subimago.wasm
 	@$(WASM64) && cp target/wasm64-unknown-unknown/release/subimago_web.wasm web/subimago64.wasm || echo "note: skipped the wasm64 build (needs the rust-src component); the page will use the 32-bit module"
 
-serve: web ## Serve the web UI at http://127.0.0.1:8000 (guest images come from `make linux` / `make baremetal`)
-	python3 scripts/serve.py
+serve: ## The web UI at http://127.0.0.1:8000 with networking: build what is missing, then run the page and a relay
+	scripts/serve.sh
 
 test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), layer explorer, store server; page test needs `npm i --no-save jsdom`, layered-root tests need `make layer`
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release

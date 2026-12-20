@@ -7,19 +7,28 @@
 //! skips idle time instead of waiting for it in real time; `--stats` prints instructions and wall time.
 
 mod layer;
+mod net;
 
 use std::io::{Read, Write};
 use std::rc::Rc;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
 const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--append CMDLINE] | --bare BIN) [--mem MiB]
                      [--until TEXT] [--fast-forward] [--stats]
                      [--store DIR --base DIGEST [--layer DIGEST]... [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
+                     [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
        subimago layer build DIR --store DIR [--exclude PATH]...                     (print the digest of a new layer)";
+
+enum Event {
+    Input(Vec<u8>),
+    InputClosed,
+    Net(Vec<u8>),
+}
 
 /// Puts the terminal in raw mode for the session and restores it on drop.
 struct RawTerminal(Option<String>);
@@ -56,6 +65,7 @@ fn main() {
     let (mut kernel, mut initrd, mut bare, mut mem) = (None, None, None, 256usize);
     let (mut until, mut fast_forward, mut stats) = (None::<String>, false, false);
     let (mut store, mut base, mut layers, mut commit) = (None::<String>, None::<String>, Vec::<String>::new(), false);
+    let (mut networked, mut policy, mut allow_udp) = (false, Policy::default(), true);
     let mut cmdline = "console=ttyS0 earlycon=sbi panic=-1 rdinit=/init".to_string();
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
@@ -72,6 +82,13 @@ fn main() {
             "--base" => base = Some(val()),
             "--layer" => layers.push(val()),
             "--commit" => commit = true,
+            "--net" => networked = true,
+            "--net-allow-private" => (networked, policy.allow_private) = (true, true),
+            "--net-allow-udp" => (networked, allow_udp) = (true, val().parse().unwrap_or_else(|_| die("--net-allow-udp takes true or false"))),
+            "--net-allow-ports" => {
+                let ports: Result<Vec<u16>, _> = val().split(',').map(|p| p.trim().parse()).collect();
+                (networked, policy.allowed_ports) = (true, Some(ports.unwrap_or_else(|_| die("bad --net-allow-ports"))));
+            }
             _ => die(USAGE),
         }
     }
@@ -87,6 +104,20 @@ fn main() {
     } else if commit || store.is_some() || !layers.is_empty() {
         die("--store/--layer/--commit need --base");
     }
+    if networked {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        m.attach_net(NetConfig { policy, seed: since.as_nanos() as u64, ..Default::default() });
+        // The guest has no clock of its own; certificates need a plausible date.
+        cmdline += &format!(" subimago.epoch={}", since.as_secs());
+    }
+    // --fast-forward runs are meant to be reproducible, so they get no entropy (unless networked).
+    if !fast_forward || networked {
+        let mut seed = [0u8; 64];
+        match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)) {
+            Ok(()) => m.seed_rng(&seed),
+            Err(e) => eprintln!("subimago: no entropy for the guest: {e}"),
+        }
+    }
     match (&kernel, &bare) {
         (Some(k), None) => {
             let initrd = initrd.as_deref().map(read);
@@ -99,16 +130,21 @@ fn main() {
         _ => die(USAGE),
     }
 
-    // stdin on its own thread so the emulator never blocks on the terminal.
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    // stdin and sockets on their own threads so the emulator never blocks on them.
+    let (tx, rx) = mpsc::channel::<Event>();
+    let net_tx = tx.clone();
+    let mut sockets = net::Host::new(allow_udp, move |frames| {
+        let _ = net_tx.send(Event::Net(frames));
+    });
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
         let mut stdin = std::io::stdin();
         while let Ok(n) = stdin.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+            if n == 0 || tx.send(Event::Input(buf[..n].to_vec())).is_err() {
                 break;
             }
         }
+        let _ = tx.send(Event::InputClosed);
     });
 
     let _raw = RawTerminal::enter();
@@ -156,28 +192,26 @@ fn main() {
             Stop::Fetch => die("guest filesystem needs chunks the store does not have"),
             Stop::Budget | Stop::Idle | Stop::Sleep(_) => {}
         }
-        // Deliver input. When the guest is idle, wait for it (or its next timer) instead of spinning.
-        let mut got = Vec::new();
+        sockets.run(&m.net_commands());
+        // Deliver input. When the guest is idle, wait for it (or the network, or its next timer) instead of spinning.
+        let mut events = Vec::new();
         if let Stop::Sleep(ticks) = stop {
-            // 10 MHz timebase: 1 tick = 100 ns. Wake early on input; tell the guest how long it really slept.
+            // 10 MHz timebase: 1 tick = 100 ns. Wake early on an event; tell the guest how long it really slept.
             let began = Instant::now();
-            match rx.recv_timeout(Duration::from_nanos(ticks.saturating_mul(100))) {
-                Ok(b) => got.push(b),
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    input_open = false;
-                    std::thread::sleep(Duration::from_nanos(ticks.saturating_mul(100)).saturating_sub(began.elapsed()));
-                }
-                Err(_) => {}
-            }
+            events.extend(rx.recv_timeout(Duration::from_nanos(ticks.saturating_mul(100))).ok());
             m.skip_time((began.elapsed().as_nanos() as u64 / 100).min(ticks));
-        } else if stop == Stop::Idle && input_open {
-            match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(b) => got.push(b),
-                Err(mpsc::RecvTimeoutError::Disconnected) => input_open = false,
-                Err(_) => {}
+        } else if stop == Stop::Idle && (input_open || m.net_waiting()) {
+            events.extend(rx.recv_timeout(Duration::from_millis(250)).ok());
+        }
+        events.extend(rx.try_iter());
+        let mut got = Vec::new();
+        for e in events {
+            match e {
+                Event::Input(b) => got.push(b),
+                Event::InputClosed => input_open = false,
+                Event::Net(frames) => m.net_deliver(&frames).expect("frames from our own sockets"),
             }
         }
-        got.extend(rx.try_iter());
         for b in got.into_iter().flatten() {
             if escape {
                 escape = false;
@@ -191,7 +225,7 @@ fn main() {
             }
             m.push_input(&[b]);
         }
-        if stop == Stop::Idle && !input_open {
+        if stop == Stop::Idle && !input_open && !m.net_waiting() {
             break 0; // nothing can ever wake the guest
         }
     };

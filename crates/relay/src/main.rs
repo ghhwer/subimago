@@ -1,12 +1,13 @@
 use std::time::Duration;
 use subimago_relay::{router, Config, Policy, Relay};
 
-const USAGE: &str = "subimago-relay [--listen ADDR] [--token T] [--allow-private] [--allow-ports 80,443] [--idle-secs N]
+const USAGE: &str = "subimago-relay [--listen ADDR] [--token T] [--allow-private] [--allow-ports 80,443] [--allow-udp true|false] [--idle-secs N]
 
   --listen ADDR       default 127.0.0.1:8787 (use 0.0.0.0:PORT to serve other machines)
   --token T           require 'Authorization: Bearer T' (also: SUBIMAGO_RELAY_TOKEN)
   --allow-private     allow loopback / RFC1918 / link-local targets (dev only!)
   --allow-ports LIST  restrict destination ports
+  --allow-udp BOOL    UDP, and ping (runs this machine's `ping`); default true
   --idle-secs N       drop sessions idle this long (default 120)";
 
 #[tokio::main]
@@ -21,6 +22,7 @@ async fn main() {
             "--listen" => listen = val("--listen"),
             "--token" => cfg.token = Some(val("--token")),
             "--allow-private" => policy.allow_private = true,
+            "--allow-udp" => cfg.allow_udp = val("--allow-udp").parse().unwrap_or_else(|_| die("--allow-udp takes true or false")),
             "--allow-ports" => {
                 let ports: Result<Vec<u16>, _> = val("--allow-ports").split(',').map(|p| p.trim().parse()).collect();
                 policy.allowed_ports = Some(ports.unwrap_or_else(|_| die("bad --allow-ports")));

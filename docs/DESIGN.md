@@ -52,6 +52,23 @@ network" needs a relay somewhere. Decisions:
    `npm` and `curl` work against real HTTPS servers without us touching
    certificate handling. The rootfs ships a CA bundle.
 
+As built (phase 5):
+
+- The gateway is sans-I/O: it takes ethernet frames and emits relay-protocol frames, so
+  the wasm module still has no imports and the host is the `Transport`.
+- The guest's SYN is held until the outside connection succeeds, so `connect` reports the
+  real result. DHCP and DNS are answered by hand-written code; smoltcp does ARP, ICMP echo
+  (to the gateway) and TCP. UDP flows and pings to other hosts are passed to the host
+  (`UDP` and `PING` frames), which the relay allows unless `--allow-udp false`.
+- Both directions are windowed (512 KiB per connection), and there are limits on
+  connections (128) and, if set, total bytes. Rate limits are not implemented.
+- Lookups return A records only; the guest has no IPv6 route out.
+- A networked guest needs two things from the host: entropy (device tree `rng-seed`,
+  without which TLS hangs in `getrandom`) and the date (`subimago.epoch=` on the kernel
+  command line, without which certificates look not yet valid).
+- A networked run is not deterministic, and idle time is not skipped while a connection
+  or lookup is open.
+
 Why not a full virtual L2 bridge to the relay? It is simpler on the wire, but
 the relay would then see guest frames and have to enforce isolation per
 instance. Terminating in the gateway keeps the policy point inside the
@@ -76,7 +93,7 @@ store. See docs/STORAGE.md.
 | 3 | WASM build (~120 KB, no imports) + xterm.js page in a Worker (`crates/web`, `web/`, `make serve`). Linux boot + typed commands verified through the same wasm/JS wrapper in Node; the page itself (HTML/xterm/Worker) confirmed working in a real browser (no network, as expected before phase 5). **Milestone A minus fs/net** | done |
 | 4 | virtio-mmio + virtio-9p (`crates/machine/src/virtio.rs`) over a layered, content-addressed VFS with a 9P2000.L server (`crates/vfs`, docs/STORAGE.md). Linux boots a tiny initramfs, mounts the 9p root and `switch_root`s onto it; guest changes commit as a diff layer and restore from a digest list, natively (`make layer`, `subimago run --base/--layer/--commit`) and in wasm under Node and the page. Chunks stream lazily on demand (`Stop::Fetch`); only manifests are needed up front. **Milestone A** | done |
 | 4.5 | Relay service + fetch client, policy, e2e tests (`crates/relay`, `web/relay-client.js`) | done |
-| 5 | virtio-net + in-WASM gateway (smoltcp) wired to the relay client; `wget` from the page works | |
+| 5 | virtio-net + in-WASM gateway (`crates/net`, smoltcp) wired to the relay client (`web/net.js`) and to native sockets (`subimago run --net`). HTTPS, `apk add` and `curl` work natively; DHCP, DNS and `wget` through the relay work in wasm under Node (`tests/net.test.mjs`). Not yet checked in a real browser | done |
 | 5.5 | Speed: fetch cache, decoded-block cache with a predecoded fast path, inline RAM access (Linux boot 32 → 121 MIPS native, 26 → 88 in wasm/Node), then a wasm block JIT (below). Differential tests keep it honest (`tests/jit.test.mjs`, riscv-tests through both `step` and `step_block`) | done |
 | 6 | Snapshot/restore, CoW memory | |
 | 7 | Python, then Node (measure; extend the JIT if needed). **Milestone B** | |

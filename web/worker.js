@@ -1,11 +1,13 @@
 // Runs the machine off the main thread, in slices, so the page stays responsive.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, fs?: {base, layers, blobs}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'demo', wasm, program, supervisor} | {type:'input', data}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, fs?: {base, layers, blobs}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'demo', wasm, program, supervisor} | {type:'input', data}
 // worker -> main: {type:'output', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './machine.js';
+import { NetBridge } from './net.js';
 
 const SLICE = 300_000; // instructions per slice; keeps each turn of the event loop short
 let sm = null;
+let net = null; // the guest's way out, when a relay was configured
 let baseline = new Set(); // blobs the store held at boot, plus every chunk fetched since: a commit never sends these back
 let storeUrl = '';
 let fetchedBytes = 0;
@@ -73,6 +75,7 @@ function sample() {
     wasmBytes: sm.raw.memory.buffer.byteLength,
     ram,
     fetches: { ...fetches, recent: fetches.recent.slice() },
+    net: net?.stats() ?? null,
   });
 }
 
@@ -108,6 +111,7 @@ async function loop() {
     const r = sm.run(SLICE);
     enter('other');
     flush();
+    net?.handle(sm.netTake());
     if (r === 'exit' || r === 'reboot') { enter('idle'); if (watching) sample(); watch(false); }
     if (r === 'exit') { status('exited', true); return postMessage({ type: 'exit', code: sm.exitCode }); }
     if (r === 'reboot') { status('reboot', true); return postMessage({ type: 'exit', code: 0, reboot: true }); }
@@ -189,6 +193,12 @@ onmessage = async (e) => {
           storeUrl = m.fs.storeUrl;
           sm.setLazy(true);
         }
+      }
+      if (m.type === 'start') sm.seedRng();
+      if (m.net) {
+        sm.attachNet({ allowPrivate: m.net.allowPrivate });
+        // Results arrive between run() slices; wake the loop if the guest was waiting for them.
+        net = new NetBridge({ ...m.net, deliver: (frames) => { sm.netDeliver(frames); wake?.(); } });
       }
       if (m.type === 'start') sm.bootLinux(new Uint8Array(m.kernel), m.initrd ? new Uint8Array(m.initrd) : null, m.cmdline);
       else sm.loadFlat(new Uint8Array(m.program), { supervisor: !!m.supervisor });

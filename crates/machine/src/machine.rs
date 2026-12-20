@@ -1,11 +1,14 @@
 use crate::fdt::{self, DtbConfig};
-use crate::soc::{Soc, RAM_BASE, UART_IRQ, VIRTIO_IRQ};
+use crate::soc::{Soc, NET_IRQ, RAM_BASE, UART_IRQ, VIRTIO_IRQ};
 use crate::virtio::Virtio9p;
+use crate::virtio_net::VirtioNet;
+use subimago_net::{Gateway, NetConfig, NetStats};
 use subimago_vfs::{self as vfs, P9Server, Vfs};
 use subimago_core::{Cpu, Prv};
 
 /// `time` ticks at this rate (matches QEMU virt).
 pub const TIMEBASE_HZ: u32 = 10_000_000;
+const TICKS_PER_US: u64 = TIMEBASE_HZ as u64 / 1_000_000;
 /// How often (in instructions) devices are polled for interrupt state.
 const POLL_INTERVAL: u64 = 128;
 
@@ -65,6 +68,7 @@ pub struct Machine {
     /// Time skipped while the guest was idle.
     skipped: u64,
     pub(crate) stop: Option<Stop>,
+    rng_seed: Vec<u8>,
 }
 
 impl Machine {
@@ -72,13 +76,47 @@ impl Machine {
         let soc = Soc::new(cfg.ram_mib.checked_mul(1 << 20).expect("guest RAM size does not fit this build's address space"));
         let mut cpu = Cpu::new(soc, RAM_BASE);
         cpu.sbi_intercept = cfg.sbi;
-        Self { cpu, cfg, stimecmp: u64::MAX, skipped: 0, stop: None }
+        Self { cpu, cfg, stimecmp: u64::MAX, skipped: 0, stop: None, rng_seed: Vec::new() }
     }
 
     /// Attach a guest filesystem, shown to Linux as a virtio-9p device with this mount
     /// tag (`mount -t 9p TAG /mnt`). Call before `boot_linux` (it is in the device tree).
     pub fn attach_fs(&mut self, tag: &str, vfs: Vfs) {
         self.cpu.bus.virtio = Some(Virtio9p::new(tag, P9Server::new(vfs)));
+    }
+
+    /// Seed the guest's random pool, via the device tree. The machine has no entropy of
+    /// its own (its time is deterministic), so without this `getrandom` blocks for good
+    /// and anything using TLS hangs. Pass at least 32 truly random bytes before `boot_linux`;
+    /// leave it out only when a reproducible run matters more.
+    pub fn seed_rng(&mut self, seed: &[u8]) {
+        self.rng_seed = seed.to_vec();
+    }
+
+    /// Give the guest a network card behind a gateway. Without this there is no card
+    /// and the guest cannot reach anything. The host carries out what
+    /// [`Machine::net_commands`] returns. Call before `boot_linux` (it is in the device tree).
+    pub fn attach_net(&mut self, cfg: NetConfig) {
+        self.cpu.bus.net = Some(VirtioNet::new(Gateway::new(cfg)));
+    }
+
+    /// What the guest's network needs from the host, as relay-protocol frames (drains them).
+    pub fn net_commands(&mut self) -> Vec<u8> {
+        self.cpu.bus.net.as_mut().map(|n| n.gateway.take_commands()).unwrap_or_default()
+    }
+
+    /// Connection results, data and names from the host, as relay-protocol frames.
+    pub fn net_deliver(&mut self, frames: &[u8]) -> Result<(), &'static str> {
+        self.cpu.bus.net.as_mut().ok_or("no network")?.gateway.deliver(frames)
+    }
+
+    /// A connection or lookup is open: the host may have something for the guest at any time.
+    pub fn net_waiting(&self) -> bool {
+        self.cpu.bus.net.as_ref().is_some_and(|n| n.gateway.waiting_on_host())
+    }
+
+    pub fn net_stats(&self) -> Option<NetStats> {
+        self.cpu.bus.net.as_ref().map(|n| n.gateway.stats)
     }
 
     /// Filesystem request totals, if a guest filesystem is attached.
@@ -149,6 +187,8 @@ impl Machine {
             initrd: initrd_range,
             timebase_hz: TIMEBASE_HZ,
             virtio_9p: self.cpu.bus.virtio.is_some(),
+            virtio_net: self.cpu.bus.net.is_some(),
+            rng_seed: &self.rng_seed,
         });
         self.cpu.bus.write_ram(dtb_addr, &dtb);
 
@@ -201,7 +241,9 @@ impl Machine {
         soc.clint.mtime = now;
         self.cpu.csr.time = now;
         soc.service_virtio(now / TIMEBASE_HZ as u64);
+        soc.service_net(now / TICKS_PER_US);
         soc.plic.set_irq(UART_IRQ, soc.uart.irq());
+        soc.plic.set_irq(NET_IRQ, soc.net.as_ref().is_some_and(|n| n.irq()));
         soc.plic.set_irq(VIRTIO_IRQ, soc.virtio.as_ref().is_some_and(|v| v.irq()));
         let mut hw = 0;
         if soc.clint.timer_pending() { hw |= MTIP }
@@ -222,6 +264,11 @@ impl Machine {
         let mut best = None;
         for (t, bit) in [(self.cpu.bus.clint.mtimecmp, MTIP), (self.stimecmp, STIP)] {
             if mie & bit != 0 && t != u64::MAX && t > now {
+                best = Some(best.map_or(t, |b: u64| b.min(t)));
+            }
+        }
+        if let Some(t) = self.cpu.bus.net.as_ref().and_then(|n| n.gateway.deadline()).map(|us| us * TICKS_PER_US) {
+            if t > now {
                 best = Some(best.map_or(t, |b: u64| b.min(t)));
             }
         }
@@ -266,7 +313,9 @@ impl Machine {
                     // Nothing can wake the hart right now: skip ahead to the next timer, or yield.
                     let now = self.now();
                     match self.next_wakeup(now) {
-                        Some(t) if self.cfg.fast_forward => self.skipped += t - now,
+                        // Time is not skipped while the outside world may still answer: guest
+                        // timeouts would expire before a real reply could arrive.
+                        Some(t) if self.cfg.fast_forward && !self.net_waiting() => self.skipped += t - now,
                         Some(t) => return Stop::Sleep(t - now),
                         None => return Stop::Idle,
                     }

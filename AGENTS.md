@@ -29,6 +29,7 @@ Check the skip count before saying something is tested.
 | `make fetch-isa` | official RISC-V ISA tests |
 | `make baremetal` | machine tests, JIT loop test |
 | `make linux` | Linux boot and JIT lock-step tests |
+| `make linux layer web` | guest networking test (`tests/net.test.mjs`) |
 | `make layer` | layered filesystem tests |
 | `npm i --no-save jsdom` | page tests (`tests/page.test.mjs`) |
 | `rustup component add rust-src` | wasm64 build and tests |

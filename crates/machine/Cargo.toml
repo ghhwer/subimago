@@ -6,4 +6,5 @@ description = "A RISC-V virt-style machine around the Subimago core: RAM, CLINT,
 
 [dependencies]
 subimago-core = { path = "../core" }
+subimago-net = { path = "../net" }
 subimago-vfs = { path = "../vfs" }

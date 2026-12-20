@@ -10,9 +10,9 @@
 //!
 //! Frame: `kind:u8, stream:u32 BE, len:u32 BE, payload`.
 
-pub mod policy;
-pub mod proto;
 mod server;
+
+pub use subimago_net::{policy, proto};
 
 pub use policy::Policy;
 pub use server::{router, Config, Relay};

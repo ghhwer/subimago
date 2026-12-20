@@ -5,6 +5,9 @@ HTTP requests into TCP streams. Reference server: `crates/relay`. Reference
 client: `web/relay-client.js`. In production the server is a service you point
 the page at; the dev instance is just `cargo run -p subimago-relay`.
 
+For local use, `make serve` puts the relay behind the dev web server, which forwards
+`/relay/` to it and adds the token, so the page talks to one origin only.
+
 ## Endpoints
 
 | | |
@@ -29,6 +32,40 @@ are chosen by the client.
 | 3 CLOSE | half-close (done writing) | remote finished; stream is gone |
 | 4 ERROR | | failed (message); stream is gone |
 | 5 RESET | abort now | |
+| 6 RESOLVE | payload: a host name | its addresses, textual, one per line (the id is from the same space as streams) |
+| 7 WINDOW | payload `u32 BE`: how many more DATA bytes the server may send on this stream | |
+| 8 PING | payload: an IPv4 address | empty: it answered. Otherwise `ERROR` |
+| 9 UDP | payload `ip:port`: open a datagram flow | |
+
+## UDP and ping
+
+On by default; `--allow-udp false` turns both off (`--net-allow-udp false` in the terminal).
+The address and port policy applies.
+
+A UDP flow is a stream opened with `UDP`: each `DATA` frame is one datagram, there is no
+window, and datagrams are dropped, not queued, when a side falls behind. The relay closes a
+flow after 60 seconds of silence. Since it all travels over HTTP, datagrams arrive late
+rather than lost, so protocols that measure timing suffer.
+
+For ping the relay runs its machine's `ping` once per request, so it needs no privileges of
+its own; a session has at most 8 in flight. The time the guest sees is the relay's ping plus
+the trip to the relay. There is no traceroute: the gateway ignores pings with a TTL under
+32, and does not report ICMP errors for UDP.
+
+## Flow control
+
+The server sends at most 512 KiB of DATA on a stream before it needs a `WINDOW`, so a
+slow reader slows its own remote instead of filling the page's memory. The reference
+client grants automatically after `onData` returns, unless `stream.autoGrant` is false.
+In the other direction the relay has no window: the client knows the server took the
+bytes when the exchange carrying them returns.
+
+## The gateway speaks it too
+
+The in-wasm gateway has no sockets. It emits these frames to its host and takes them
+back (`web/net.js` maps them onto the relay client; `crates/cli/src/net.rs` onto native
+sockets). There `WINDOW` also flows towards the gateway, as the host's acknowledgement
+of bytes written.
 
 ## Ordering rules
 
@@ -54,8 +91,10 @@ are chosen by the client.
 
 ## Known limits (v0)
 
-- TCP only. UDP and DNS-as-a-service (guest `getaddrinfo` currently has to be
-  answered by the in-WASM gateway, which needs a `RESOLVE` frame) come next.
+- No ICMP other than ping. Datagrams over 1472 bytes are dropped (no fragmentation).
+- A remote that finishes sending closes the whole stream: half-close works only from
+  the client's side.
+- A remote that reads slowly delays every client->server exchange of its session.
 - Every guest->remote write costs an HTTP round trip to the relay (no streaming
   request bodies; they need HTTP/2 and a Chromium-only `duplex: 'half'`).
   Writes issued while a send is in flight are coalesced into the next request.

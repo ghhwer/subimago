@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{Digest, Limits, MemStore, Quota, Store, Vfs};
 use subimago_machine::{Cpu, Machine, MachineConfig, Soc, Stop, RAM_BASE};
 
@@ -202,6 +203,60 @@ pub extern "C" fn sm_skip_time(ticks: u64) {
 #[no_mangle]
 pub extern "C" fn sm_instret() -> u64 {
     with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.csr.instret))
+}
+
+/// Seed the guest's random pool with host randomness (see `Machine::seed_rng`). Call before booting.
+///
+/// # Safety
+/// `ptr` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_seed_rng(ptr: u64, len: u64) {
+    let data = bytes(ptr, len);
+    with(|st| {
+        if let Some(m) = st.machine.as_mut() {
+            m.seed_rng(data);
+        }
+    })
+}
+
+// ---- network (see crates/net) ----
+//
+// The module has no sockets: after `sm_run`, JS takes the relay-protocol frames in
+// `sm_net_take`, carries them out, and hands the results to `sm_net_deliver`.
+
+/// Give the guest a network card. Call after `sm_create`, before booting. `allow_private`
+/// != 0 lets it ask for loopback and LAN addresses (the relay decides for itself too).
+#[no_mangle]
+pub extern "C" fn sm_net_attach(allow_private: u64, seed: u64) -> i64 {
+    with(|st| {
+        let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
+        let policy = Policy { allow_private: allow_private != 0, allowed_ports: None };
+        m.attach_net(NetConfig { policy, seed, ..Default::default() });
+        0
+    })
+}
+
+/// Move the pending network requests into the return buffer. Returns their length.
+#[no_mangle]
+pub extern "C" fn sm_net_take() -> u64 {
+    with(|st| {
+        st.ret = st.machine.as_mut().map(|m| m.net_commands()).unwrap_or_default();
+        st.ret.len() as u64
+    })
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_net_deliver(ptr: u64, len: u64) -> i64 {
+    let data = bytes(ptr, len);
+    with(|st| {
+        let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
+        match m.net_deliver(data) {
+            Ok(()) => 0,
+            Err(e) => fail(st, e),
+        }
+    })
 }
 
 // ---- JIT (see crates/core/src/jit.rs) ----
