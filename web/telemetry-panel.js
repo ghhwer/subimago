@@ -336,7 +336,7 @@ class Telemetry extends HTMLElement {
     const stack = this.stackBytes;
     u.disk(t.p9Requests
       ? `${count(f.chunks)} chunks, ${bytes(f.bytes)} downloaded${stack ? ` of ${bytes(stack)} in the layer stack` : ''}; average ${f.chunks ? (f.ms / f.chunks).toFixed(0) : 0} ms each · guest waited ${count(t.p9Waits)} times · ${count(t.storeBlobs)} blobs held`
-      : 'No layered filesystem activity (initramfs root, or the guest has not mounted it yet).');
+      : 'No layered filesystem activity: the guest has not mounted it yet.');
     u.streamed({ got: stack ? Math.min(f.bytes, stack) : 0, left: stack ? Math.max(0, stack - f.bytes) : 0 });
     u.recent.replaceChildren(...f.recent.map((r) => el('tr', {}, el('td', { textContent: r.digest }), el('td', { textContent: `${bytes(r.bytes)} · ${r.ms.toFixed(0)} ms` }))));
   }

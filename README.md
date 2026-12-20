@@ -30,7 +30,7 @@ Working:
 - **Speed**: a block-cached interpreter and a WebAssembly JIT. See
   [docs/DESIGN.md](docs/DESIGN.md#execution-engine) for measurements and limits.
 - **64-bit build** (memory64) for more than 4 GiB of guest RAM.
-- **Machine panel**: live CPU time, JIT, cache, memory and disk streaming figures.
+- **Side panels** while a machine runs (toggled from the right edge): what it has changed on disk, and live CPU time, JIT, cache, memory and disk streaming figures.
 - **Networking** (opt-in): DHCP, DNS, outbound TCP and UDP, and ping through a relay, so `apk`, `wget`
   and HTTPS work. See [networking](#networking).
 
@@ -55,9 +55,24 @@ make serve       # http://127.0.0.1:8000, with networking
 
 `make serve` builds whatever is missing (the first time it downloads about 600 MB and takes
 10+ minutes), then runs the page and a network relay together until Ctrl-C. There is one
-address to visit: the web server forwards `/relay/` to the relay. Press **Boot Linux**; the
-page finds the relay by itself and shows **relay up** next to the field. Clear the **relay**
-field to boot a guest with no network. `PORT` and `RELAY_ARGS` adjust it.
+address to visit: the web server forwards `/relay/` to the relay. On the **Machine** view,
+select what to boot (the Alpine userland, a busybox-only hello, or a state saved on one of them), then press
+**Boot Linux**. The page finds the relay by itself and shows **services ok**. Clear the **relay**
+field under **Boot options** to boot a guest with no network.
+
+Everything the page offers to boot comes from the server (`GET /catalog`): kernels (`Image*` in
+`image/cache/linux/`) and base layers. The page always boots them through
+`initramfs-9p.cpio.gz`, which only mounts the layers.
+
+### The standalone initramfs (testing and development)
+
+`make linux` also builds `image/cache/linux/initramfs.cpio.gz`: the whole Alpine userland in RAM,
+with no layers and no commit. It is left from before the layered filesystem, and the web page does
+not offer it. It is still used by:
+
+- `make boot`, to boot in your terminal;
+- `tests/web-wasm.test.mjs` and the JIT lock-step test (`tests/jit.test.mjs`), which boot Linux
+  without the filesystem involved, so a failure points at the CPU or the JIT. `PORT` and `RELAY_ARGS` adjust it.
 
 The guest builds can also be run on their own:
 
@@ -79,7 +94,7 @@ A guest has no network card unless you give it one. In the terminal, add `--net`
 `subimago run`; it uses this machine's sockets directly.
 
 A browser cannot open sockets, so the page needs a relay. `make serve` runs one for you.
-To use a relay somewhere else, put its URL in the page's **relay** field before booting
+To use a relay somewhere else, put its URL in the page's **relay** field (under **Boot options**) before booting
 (`make relay` runs one on its own, at http://127.0.0.1:8787).
 
 Both the guest's gateway and the relay refuse loopback and private addresses by default.
@@ -87,7 +102,7 @@ To reach your LAN while developing, run `make serve RELAY_ARGS=--allow-private` 
 page URL (`--net-allow-private` in the terminal). See [docs/RELAY.md](docs/RELAY.md).
 
 UDP and `ping` are on by default. The person running the relay can turn them off:
-`make serve RELAY_ARGS="--allow-udp false"`. The **Machine** panel shows what goes through the relay.
+`make serve RELAY_ARGS="--allow-udp false"`. The performance panel shows what goes through the relay.
 
 A guest image built before networking existed needs `make linux layer` again.
 

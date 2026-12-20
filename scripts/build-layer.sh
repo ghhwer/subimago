@@ -4,8 +4,9 @@
 #
 # Needs `make linux` first (it provides image/cache/linux/rootfs). Outputs, all
 # under image/cache/linux:
-#   store/            dev layer store: blobs named by sha256
-#   base.digest       the base layer's manifest digest
+#   store/            dev layer store: blobs named by sha256. Kept across rebuilds: it holds committed layers
+#   base.digest       manifest digest of the Alpine base layer
+#   demo.digest       manifest digest of the "hello" base: busybox only, greets and opens a shell
 #   initramfs-9p.cpio.gz   busybox + /init: mount 9p "root", tmpfs scratch, switch_root
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,9 +29,27 @@ chmod 755 "$L/rootfs/sbin/subimago-init"
 
 cargo build --release -p subimago-cli --manifest-path "$ROOT/Cargo.toml"
 CLI="$ROOT/target/release/subimago"
-rm -rf "$L/store" && mkdir -p "$L/store"
+mkdir -p "$L/store"
 "$CLI" layer build "$L/rootfs" --store "$L/store" --exclude init > "$L/base.digest"
 echo "base layer $(cat "$L/base.digest")"
+
+# --- the "hello" base: the smallest userland that boots to a shell ---
+D="$L/demofs"
+rm -rf "$D" && mkdir -p "$D"/{lib,sbin,etc,dev,proc,sys,tmp,run,root}
+cp -a "$L/rootfs/bin" "$D/bin"
+cp "$L/rootfs/lib/ld-musl-riscv64.so.1" "$D/lib/"
+ln -s ld-musl-riscv64.so.1 "$D/lib/libc.musl-riscv64.so.1"
+cat > "$D/sbin/subimago-init" <<'INIT'
+#!/bin/sh
+export PATH=/bin HOME=/root TERM=linux
+echo "hello from subimago"
+# Not exec: PID 1 must never exit.
+/bin/busybox setsid /bin/busybox cttyhack /bin/sh
+exec /bin/busybox poweroff -f
+INIT
+chmod 755 "$D/sbin/subimago-init"
+"$CLI" layer build "$D" --store "$L/store" > "$L/demo.digest"
+echo "hello base layer $(cat "$L/demo.digest")"
 
 # --- the boot initramfs: just enough to mount the layered root ---
 I="$L/initrd9p"

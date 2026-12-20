@@ -156,3 +156,34 @@ export function fmtMode(type, mode) {
   const bits = 'rwxrwxrwx';
   return t + Array.from(bits, (c, i) => (mode & (1 << (8 - i)) ? c : '-')).join('');
 }
+
+// ---- dependencies: which layers go together ----
+//
+// A store listing entry has `builtOn` (a hash of the stack it was committed on, or null) and `chain` (that
+// stack, base first, or null when it cannot be worked out). A layer with a `builtOn` fits on exactly that
+// stack. One without it records no dependency and fits anywhere.
+
+const same = (a, b) => !!a && a.length === b.length && a.every((d, i) => d === b[i]);
+
+export const fitsOn = (layer, stack) => !layer?.builtOn || same(layer.chain, stack);
+
+/** Whether every layer of [base, ...layers] sits on what it was built on. Layers the listing does not know pass. */
+export function compatibleStack(stack, listing) {
+  const by = new Map(listing.map((l) => [l.digest, l]));
+  return stack.every((d, i) => i === 0 || fitsOn(by.get(d), stack.slice(0, i)));
+}
+
+/** The layers that can go on top of this stack. */
+export const nextLayers = (stack, listing) => listing.filter((l) => !l.base && !l.corrupt && !stack.includes(l.digest) && fitsOn(l, stack));
+
+/** The listing as a forest: `roots` were built on nothing known, `children.get(d)` were built directly on d. */
+export function dependencyTree(listing) {
+  const children = new Map(), roots = [];
+  for (const l of [...listing].sort((a, b) => (a.mtime ?? 0) - (b.mtime ?? 0))) {
+    const parent = l.chain?.at(-1);
+    if (!parent) roots.push(l);
+    else if (children.has(parent)) children.get(parent).push(l);
+    else children.set(parent, [l]);
+  }
+  return { roots, children };
+}

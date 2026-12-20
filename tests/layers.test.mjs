@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes } from '../web/layers.js';
+import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree } from '../web/layers.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const D = (n) => n.repeat(64).slice(0, 64);
@@ -95,4 +95,19 @@ test('a single layer is shown as its diff: files under unlisted parents are reac
   assert.deepEqual(gone.map((e) => [e.name, e.entry.type]), [['motd', 'whiteout']], 'deletions are listed, not applied');
   assert.ok([...map.values()].every((v) => v.layer === 3));
   assert.deepEqual(search(map, 'note').map((e) => e.path), ['opt/demo/note.txt']);
+});
+
+test('dependencies decide which layers go together', () => {
+  const l = (digest, chain, more) => ({ digest, chain, builtOn: chain ? 'x' : null, ...more });
+  const listing = [l('base', null, { base: true }), l('a', ['base']), l('b', ['base', 'a']), l('c', ['base']), l('loose', null), { digest: 'lost', chain: null, builtOn: 'x' }];
+  const next = (stack) => nextLayers(stack, listing).map((x) => x.digest);
+  assert.deepEqual(next(['base']), ['a', 'c', 'loose']);
+  assert.deepEqual(next(['base', 'a']), ['b', 'loose']);
+  assert.ok(compatibleStack(['base', 'a', 'b'], listing));
+  assert.ok(!compatibleStack(['base', 'b'], listing), 'without what it was built on');
+  assert.ok(!compatibleStack(['base', 'a', 'c'], listing), 'built beside it, not on it');
+  const { roots, children } = dependencyTree(listing);
+  assert.deepEqual(roots.map((x) => x.digest), ['base', 'loose', 'lost']);
+  assert.deepEqual(children.get('base').map((x) => x.digest), ['a', 'c']);
+  assert.deepEqual(children.get('a').map((x) => x.digest), ['b']);
 });

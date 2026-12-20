@@ -1,4 +1,4 @@
-// Drives the real page code (web/main.js + <subimago-layers>) against the real dev store server, in jsdom.
+// Drives the real page code (web/main.js + its panels) against the real dev store server, in jsdom.
 // Optional: needs `npm i jsdom` somewhere resolvable and `make layer`; skips otherwise. The worker and xterm
 // are stubbed; everything else (wasm validator, fetch, hashing, DOM) is real.
 import { test, before, after } from 'node:test';
@@ -25,11 +25,14 @@ let JSDOM = null;
 try { ({ JSDOM } = await import('jsdom')); } catch { /* optional */ }
 const ready = JSDOM && existsSync(`${linux}base.digest`) && existsSync(`${root}web/subimago.wasm`);
 
-let server, storeDir, base, panel, $, workers;
-const rows = () => [...panel.shadowRoot.querySelectorAll('tr.item')].map((r) => r.querySelector('td.name').textContent);
+let server, storeDir, base, panel, catalog, $, workers;
+const rows = () => [...catalog.shadowRoot.querySelectorAll('tr.item')].map((r) => r.querySelector('td.name').textContent);
 const click = (el) => el.dispatchEvent(new panel.ownerDocument.defaultView.MouseEvent('click', { bubbles: true }));
-const tab = (name) => click([...panel.shadowRoot.querySelectorAll('nav button')].find((b) => b.textContent === name));
-const cards = () => [...panel.shadowRoot.querySelectorAll('.card')];
+const tab = (name) => click([...catalog.shadowRoot.querySelectorAll('nav button')].find((b) => b.textContent === name));
+const active = (id) => $(id).classList.contains('active');
+const cards = () => [...panel.shadowRoot.querySelectorAll('.card.in-stack')];
+const card = (el, d) => el.shadowRoot.querySelector(`.card[data-digest="${d}"]`);
+const button = (el, label) => [...el.querySelectorAll('button')].find((b) => b.textContent === label);
 const put = (data) => fetch(`${base}/blob/${sha(data)}`, { method: 'PUT', body: data }).then((r) => assert.ok(r.ok, String(r.status))).then(() => sha(data));
 const manifest = (...lines) => `subimago-layer 1\nbuilt_on -\nsealed 0\n${lines.join('\n')}\n`;
 const add = (d) => panel.dispatchEvent(new CustomEvent('layer-add', { detail: { digest: d }, bubbles: true }));
@@ -56,10 +59,12 @@ before(async () => {
   globalThis.Terminal = class { loadAddon() {} open() {} reset() {} write() {} writeln() {} onData() {} focus() {} };
   globalThis.FitAddon = { FitAddon: class { fit() {} } };
   globalThis.addEventListener = () => {};
+  globalThis.confirm = () => true;
   globalThis.setInterval = () => 0; // the page re-checks the relay forever, which would keep node running
   $ = (id) => w.document.getElementById(id);
   await import('../web/main.js');
-  panel = $('layers');
+  panel = $('layers'); // the stack being put together; its events are what the tests send
+  catalog = $('catalog');
 });
 
 after(() => server?.kill());
@@ -75,7 +80,7 @@ test('the page says whether there is a relay', async (t) => {
   await wait(() => state() === 'network off', () => state());
 });
 
-test('the Machine panel shows what goes through the relay', async (t) => {
+test('the performance sidebar shows what goes through the relay', async (t) => {
   if (!ready) return t.skip('needs jsdom, `make layer` and a built web/subimago.wasm');
   const machine = $('machine');
   const names = ['jitEntries', 'jitInstr', 'decodes', 'flushes', 'tlbMisses', 'exceptions', 'interrupts', 'blocksLive', 'blocksCompiled', 'blockCacheBytes', 'p9Requests', 'p9ReadBytes', 'p9WriteBytes', 'p9Waits', 'storeBlobs', 'storeBytes'];
@@ -100,22 +105,26 @@ test('the stack is validated and shown before anything boots', async (t) => {
   assert.deepEqual([b.role, b.usable, b.status], ['base', true, 'ok']);
   assert.ok(b.entries > 100 && b.bytes > 1_000_000);
   assert.equal(cards().length, 1);
-  assert.match(panel.shadowRoot.textContent, /Every layer is intact/);
+  await wait(() => cards().length === 1, 'the base in the tree');
+  assert.match(cards()[0].textContent, /base · protected.*selected/);
 });
 
 test('browse: directories, search, and a verified file preview', async (t) => {
   if (!ready) return t.skip();
-  tab('Browse');
+  click($('tab-catalog'));
+  tab('Layers');
+  await wait(() => card(catalog, panel.stack[0].digest), 'listed');
+  click(button(card(catalog, panel.stack[0].digest), 'browse stack'));
   await wait(() => rows().includes('bin'), 'root listing');
   assert.ok(rows().indexOf('bin') < rows().indexOf('init') || !rows().includes('init'), 'directories sort first');
-  click([...panel.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent === 'etc'));
+  click([...catalog.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent === 'etc'));
   await wait(() => rows().includes('alpine-release'), 'etc listing');
-  click([...panel.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent === 'alpine-release'));
-  await wait(() => /^\d+\.\d+/.test(panel.shadowRoot.querySelector('pre')?.textContent ?? ''), 'preview text');
-  assert.match(panel.shadowRoot.textContent, /from layer 0/);
-  const q = panel.shadowRoot.querySelector('input[placeholder="find a path…"]');
+  click([...catalog.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent === 'alpine-release'));
+  await wait(() => /^\d+\.\d+/.test(catalog.shadowRoot.querySelector('pre')?.textContent ?? ''), 'preview text');
+  assert.match(catalog.shadowRoot.textContent, /from layer 0/);
+  const q = catalog.shadowRoot.querySelector('input[placeholder="find a path…"]');
   q.value = 'busybox';
-  q.dispatchEvent(new (panel.ownerDocument.defaultView.Event)('input'));
+  q.dispatchEvent(new (catalog.ownerDocument.defaultView.Event)('input'));
   assert.ok(rows().some((r) => r === 'bin/busybox'), `search finds full paths: ${rows().slice(0, 5)}`);
 });
 
@@ -130,12 +139,7 @@ test('a damaged layer is flagged and blocks every layer above it; removing it he
   add(good);
   await settled(3);
   assert.deepEqual(panel.stack.map((l) => l.status), ['ok', 'corrupt', 'blocked']);
-  tab('Stack');
   assert.match(panel.shadowRoot.textContent, /Nothing above it can be used/);
-  // the merged browse view must not show anything from or above the bad layer
-  tab('Browse');
-  await wait(() => rows().length > 0, 'rows');
-  assert.ok(!rows().includes('zz-hacked') && !rows().includes('zz-good'), 'nothing from a bad layer or above it is listed');
   // and the machine must not boot on it
   click($('boot'));
   await wait(() => /not valid: layer 1 is corrupt/.test($('status').textContent), 'boot refusal');
@@ -162,20 +166,121 @@ test('"browse this layer" shows the layer\'s own diff, including files under unl
   const l = await put(manifest('W etc/motd', 'D opt/zzsub 755 0 0 0', 'F opt/zzsub/f 644 0 0 0 0 -'));
   add(l);
   await settled(3);
-  tab('Stack');
-  const card = cards()[0]; // top of the stack
-  click([...card.querySelectorAll('button')].find((b) => b.textContent === 'browse this layer'));
+  click($('tab-catalog'));
+  tab('Layers');
+  await wait(() => card(catalog, l), 'listed in the catalog');
+  assert.equal(button(card(catalog, l), 'use'), undefined, 'the catalog does not set up machines');
+  assert.doesNotMatch(catalog.shadowRoot.querySelector('section').textContent, /in stack|running|selected/);
+  click(button(card(catalog, l), 'browse stack'));
+  assert.equal(catalog.shadowRoot.querySelector('#merged').disabled, true, 'nothing recorded under it to merge');
   const names = () => rows().map((r) => r.replace(/ \((context|deleted)\)$/, ''));
-  await wait(() => names().includes('opt'), () => 'diff root listing: rows=' + JSON.stringify(rows()) + ' stack=' + JSON.stringify(panel.stack.map((x) => [x.status, x.detail])) + ' text=' + panel.shadowRoot.textContent.replace(/\s+/g, ' ').slice(-200));
+  await wait(() => names().includes('opt'), () => 'diff root listing: rows=' + JSON.stringify(rows()) + ' stack=' + JSON.stringify(panel.stack.map((x) => [x.status, x.detail])) + ' text=' + catalog.shadowRoot.textContent.replace(/\s+/g, ' ').slice(-200));
   assert.deepEqual(names().sort(), ['etc', 'opt'], 'only what this layer touches, not the whole base');
-  click([...panel.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('etc')));
-  await wait(() => /motd/.test(panel.shadowRoot.textContent) && /deleted/.test(panel.shadowRoot.textContent), 'whiteout listed');
-  click([...panel.shadowRoot.querySelectorAll('.crumbs span')][0]);
-  click([...panel.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('opt')));
+  click([...catalog.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('etc')));
+  await wait(() => /motd/.test(catalog.shadowRoot.textContent) && /deleted/.test(catalog.shadowRoot.textContent), 'whiteout listed');
+  click([...catalog.shadowRoot.querySelectorAll('.crumbs span')][0]);
+  click([...catalog.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('opt')));
   await wait(() => rows().some((r) => r.startsWith('zzsub')), 'file under an unlisted parent');
   panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: l }, bubbles: true }));
   await settled(2);
-  tab('Browse');
+  click($('tab-machine'));
+});
+
+test('the catalog deletes unused layers and protects the base', async (t) => {
+  if (!ready) return t.skip();
+  const a = await put(manifest('D zz-a 755 0 0 0'));
+  const b = await put(manifest('D zz-b 755 0 0 0'));
+  add(a);
+  await settled(3);
+  tab('Layers');
+  const del = (d) => button(card(catalog, d), 'delete');
+  await wait(() => card(catalog, b), 'store listing');
+  const baseDigest = panel.stack[0].digest;
+  assert.match(card(catalog, baseDigest).textContent, /base · protected/);
+  assert.equal(del(baseDigest), undefined, 'no delete button on the base');
+  assert.equal(del(a).disabled, false, 'what is picked for the next machine does not tie the catalog down');
+  click(del(b));
+  await wait(() => !existsSync(`${storeDir}/${b}`) && !card(catalog, b), 'deleted');
+  panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: a }, bubbles: true }));
+  await settled(2);
+});
+
+test('a base is picked from the tree, and no base goes on top of another', async (t) => {
+  if (!ready || !existsSync(`${linux}demo.digest`)) return t.skip('needs `make layer`');
+  const alpine = panel.stack.map((l) => l.digest);
+  const hello = readFileSync(`${linux}demo.digest`, 'utf8').trim();
+  click(button(card(panel, hello), 'select'));
+  await wait(() => panel.stack[0]?.digest === hello, 'hello base');
+  assert.deepEqual([panel.stack.length, panel.stack[0].usable], [1, true]);
+  add(alpine[0]);
+  await wait(() => /pick it as the base/.test($('status').textContent), 'a base does not go on top of another');
+  assert.equal((await fetch(`${base}/layers/${hello}`, { method: 'DELETE' })).status, 403);
+  click(button(card(panel, alpine[0]), 'select'));
+  await wait(() => panel.stack[0]?.digest === alpine[0], 'back to alpine');
+  for (const d of alpine.slice(1)) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
+});
+
+test('one health indicator, and saved states that bring their dependencies with them', async (t) => {
+  if (!ready) return t.skip();
+  await wait(() => $('healthsummary').textContent === 'services ok', () => $('healthsummary').textContent);
+  $('relay').value = 'http://127.0.0.1:1';
+  $('relay').onchange();
+  await wait(() => $('healthsummary').textContent === 'degraded: relay', () => $('healthsummary').textContent);
+  $('relay').value = '';
+  $('relay').onchange();
+  await wait(() => $('healthsummary').textContent === 'services ok', 'healthy again');
+
+  const root = panel.stack[0].digest, saved = panel.stack.slice(1).map((l) => l.digest);
+  const clear = async () => { for (const l of panel.stack.slice(1).reverse()) panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: l.digest }, bubbles: true })); await settled(1); };
+  await clear();
+  const on = (...stack) => sha(`subimago-stack 1\n${stack.map((d) => `${d}\n`).join('')}`);
+  const layer = (stack, name) => put(manifest(`D ${name} 755 0 0 0`).replace('built_on -', `built_on ${on(...stack)}`));
+  const a = await layer([root], 'zz-first');
+  const b = await layer([root, a], 'zz-second');
+  add(b);
+  await wait(() => /built on a different stack/.test($('status').textContent), 'b alone is refused');
+  assert.equal(panel.stack.length, 1);
+  const state = (d) => card(panel, d);
+  await wait(() => state(b), 'the tree');
+  assert.ok(state(a).nextElementSibling.contains(state(b)), 'b is nested under a');
+  assert.equal(state(root).parentElement.className, 'content', 'the tree sits in one column, so only nesting indents it');
+  tab('Layers');
+  assert.deepEqual([...catalog.shadowRoot.querySelectorAll('nav button[aria-selected=true]')].map((x) => x.textContent), ['Layers'], 'the current tab is marked');
+  click([...state(b).querySelectorAll('button')].find((x) => x.textContent === 'select'));
+  await wait(() => panel.stack.length === 3 && panel.stack.every((l) => l.usable && l.builtOn !== false), 'the whole chain');
+  assert.deepEqual(panel.stack.map((l) => l.digest), [root, a, b]);
+  assert.equal((await fetch(`${base}/layers/${a}`, { method: 'DELETE' })).status, 409);
+  click($('tab-catalog'));
+  tab('Layers');
+  await wait(() => card(catalog, b), 'listed');
+  click(button(card(catalog, b), 'browse stack'));
+  const q = (sel) => catalog.shadowRoot.querySelector(sel);
+  const change = (el) => el.dispatchEvent(new (catalog.ownerDocument.defaultView.Event)('change'));
+  const names = () => rows().map((r) => r.replace(/ \((context|deleted)\)$/, ''));
+  assert.equal(q('#level').options.length, 3, 'only the layers of this stack');
+  await wait(() => names().includes('zz-second') && names().includes('zz-first') && names().includes('bin'), 'merged');
+  q('#merged').checked = false;
+  change(q('#merged'));
+  await wait(() => names().join() === 'zz-second', 'only what the top layer changed');
+  q('#level').value = '1';
+  change(q('#level'));
+  await wait(() => names().join() === 'zz-first', 'only what the middle layer changed');
+  q('#merged').checked = true;
+  change(q('#merged'));
+  await wait(() => names().includes('bin') && names().includes('zz-first'), 'merged up to the middle layer');
+  assert.ok(!names().includes('zz-second'), 'nothing from above the chosen layer');
+  click($('tab-machine'));
+  panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: a }, bubbles: true }));
+  await settled(1); // b went with what it was built on
+  for (const d of saved) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
+});
+
+test('before boot the machine is being set up, and the side panels are locked', async (t) => {
+  if (!ready) return t.skip();
+  assert.ok(active('view-machine') && active('setup') && !active('console'));
+  for (const id of ['machinetoggle', 'changestoggle']) assert.equal($(id).disabled, true, id);
+  click($('machinetoggle'));
+  assert.equal($('machine').hidden, true);
 });
 
 test('boot passes only validated manifests; commit uploads chunks then the manifest, and the layer joins the stack', async (t) => {
@@ -190,6 +295,10 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.equal(start.fs.storeUrl, 'blob/');
   assert.equal($('commit').disabled, false);
   assert.ok(panel.stack.every((l) => l.running), 'both layers are marked as part of the running guest');
+  assert.ok(active('console') && !active('setup'), 'the stack builder gives way to the console');
+  assert.equal($('running').stack.length, 2, 'the running stack is shown beside it');
+  assert.deepEqual([...$('running').shadowRoot.querySelectorAll('button')].map((b) => b.textContent).filter((x) => x === '✕'), [], 'and cannot be edited');
+  for (const id of ['machinetoggle', 'changestoggle']) assert.equal($(id).disabled, false, id);
 
   // The feature strip shows what the worker says it is running.
   workers[0].onmessage({ data: { type: 'features', bits: 64, ramMib: 256, jit: true, jitWhy: null, sbi: true } });
@@ -209,11 +318,20 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.ok(existsSync(`${storeDir}/${sha(chunk)}`), 'chunk uploaded too');
   await wait(() => panel.stack.length === 3 && panel.stack[2].usable, 'layer in stack');
   assert.equal(panel.stack[2].role, 'session');
+  await wait(() => $('running').stack.length === 3, 'the committed layer shows in the running stack');
+  assert.equal($('left').hidden, true, 'the running stack starts collapsed');
+  click($('stacktoggle'));
+  assert.equal($('left').hidden, false);
+  assert.equal(localStorage.getItem('subimago.stackpane'), 'open');
+  click($('stacktoggle'));
+  assert.equal($('left').hidden, true);
   assert.ok(JSON.parse(localStorage.getItem('subimago.layers')).includes(digest), 'remembered across reloads');
 });
 
 test('the machine panel turns worker samples into rates, memory and disk figures', async (t) => {
   if (!ready) return t.skip();
+  assert.equal($('machine').hidden, true, 'the performance panel starts closed');
+  assert.ok(!workers[0].sent.some((m) => m.type === 'telemetry'), 'and nothing is sampled until it is opened');
   click($('machinetoggle'));
   assert.deepEqual(workers[0].sent.at(-1), { type: 'telemetry', on: true });
   const stats = (k) => ({ jitEntries: 100 * k, jitInstr: 800_000 * k, decodes: 10 * k, flushes: 0, tlbMisses: 50 * k, exceptions: 4 * k, interrupts: 2 * k, blocksLive: 9, blocksCompiled: 4, blockCacheBytes: 1 << 20, p9Requests: 3 * k, p9ReadBytes: 4096 * k, p9WriteBytes: 0, p9Waits: 1, storeBlobs: 2, storeBytes: 2048 });
@@ -247,14 +365,23 @@ test('a failed upload is reported with a retry, never silently dropped', async (
   assert.ok(!existsSync(`${storeDir}/${lie}`), 'the server refused the mismatched blob');
 });
 
-test('changes tab shows what a commit would capture', async (t) => {
+test('the changes panel shows what a commit would capture', async (t) => {
   if (!ready) return t.skip();
-  tab('Changes');
-  click([...panel.shadowRoot.querySelectorAll('button')].find((b) => b.textContent === 'Refresh'));
-  assert.ok(workers[0].sent.some((m) => m.type === 'changes'));
+  click($('changestoggle'));
+  assert.equal($('changes').hidden, false);
+  assert.equal(workers[0].sent.at(-1).type, 'changes', 'opening it asks for them');
   workers[0].onmessage({ data: { type: 'changes', changes: [{ kind: 'A', size: 20, path: 'opt/new' }, { kind: 'D', size: 0, path: 'etc/motd' }] } });
-  await wait(() => /opt\/new/.test(panel.shadowRoot.textContent), 'changes list');
-  assert.match(panel.shadowRoot.textContent, /2 change/);
+  const text = () => $('changes').shadowRoot.textContent;
+  await wait(() => /opt\/new/.test(text()), 'changes list');
+  assert.match(text(), /2 change/);
+});
+
+test('stopping locks the side panels again and goes back to setting up', async (t) => {
+  if (!ready) return t.skip();
+  click($('stop'));
+  assert.ok(active('setup') && !active('console'));
+  assert.equal($('changes').hidden, true);
+  for (const id of ['machinetoggle', 'changestoggle']) assert.equal($(id).disabled, true, id);
 });
 
 test('verify-all-data downloads and hashes every chunk, and catches a damaged one', async (t) => {

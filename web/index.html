@@ -23,43 +23,116 @@
   #status { margin-left: auto; color: var(--dim); font: 12px ui-monospace, monospace; }
   #status.err { color: #ff7b72; }
   main { flex: 1; min-height: 0; display: flex; }
-  #termwrap { flex: 1; min-width: 0; padding: .6rem; }
+  #views { flex: 1; min-width: 0; position: relative; }
+  /* Hidden views and screens keep their size, so the terminal can always measure itself. */
+  .view, .screen { position: absolute; inset: 0; display: flex; visibility: hidden; }
+  .view.active, .view.active .screen.active { visibility: visible; }
+  #stage { flex: 1; min-width: 0; position: relative; }
+  #setup { flex-direction: column; }
+  #setup > subimago-stack { flex: 1; --content: 56rem; }
+  #termwrap { flex: 1; min-width: 0; min-height: 0; padding: .6rem; }
   #term { height: 100%; }
-  #features { display: flex; flex-wrap: wrap; gap: .35rem; padding: .35rem 1rem; background: var(--bg); border-bottom: 1px solid var(--line); font: 11px ui-monospace, monospace; }
+  #left { width: 19rem; max-width: 30vw; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--panel); }
+  #left subimago-stack { flex: 1; }
+  #again { margin: .6rem; }
+  #again[hidden], #left[hidden] { display: none; }
+  subimago-catalog { flex: 1; --content: 60rem; }
+  nav#tabs { display: flex; gap: .2rem; }
+  nav#tabs button { background: none; color: var(--dim); border-radius: 0; border-bottom: 2px solid transparent; }
+  nav#tabs button[aria-selected=true] { color: var(--fg); border-bottom-color: var(--accent); }
+  #bootbar { border-top: 1px solid var(--line); background: var(--panel); padding: .6rem 1rem; display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; }
+  #bootbar details { flex: 1; min-width: 0; }
+  #bootbar details > div { display: flex; flex-wrap: wrap; gap: .6rem 1rem; padding-top: .6rem; }
+  select { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; font: 12px ui-monospace, monospace; }
+  #health { position: relative; }
+  #health summary { list-style: none; }
+  #health ul { position: absolute; right: 0; z-index: 10; margin: .3rem 0 0; padding: .5rem .7rem; list-style: none; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; white-space: nowrap; }
+  #health li { display: flex; justify-content: space-between; gap: 1rem; padding: .15rem 0; color: var(--dim); }
+  #healthsummary.on { border-color: #2ea04366; color: #3fb950; }
+  #healthsummary.off { border-color: #d2992266; color: #d29922; }
+  #healthsummary.bad { border-color: #f8514966; color: #ff7b72; }
+  summary { color: var(--dim); cursor: pointer; }
+  #features { display: flex; flex-wrap: wrap; gap: .35rem; padding: .35rem 1rem; background: var(--bg); border-top: 1px solid var(--line); font: 11px ui-monospace, monospace; }
   .chip { display: inline-flex; gap: .4rem; border: 1px solid var(--line); border-radius: 999px; padding: .1rem .55rem; color: var(--dim); }
   .chip b { color: var(--fg); font-weight: 600; }
   .chip.on { border-color: #2ea04366; } .chip.on b { color: #3fb950; }
   .chip.off { border-color: #d2992266; } .chip.off b { color: #d29922; }
   .chip.bad { border-color: #f8514966; } .chip.bad b { color: #ff7b72; }
-  subimago-layers { width: 26rem; max-width: 45vw; }
-  subimago-layers[hidden] { display: none; }
-  subimago-telemetry { width: 24rem; max-width: 40vw; }
-  subimago-telemetry[hidden] { display: none; }
+  .side { width: 24rem; max-width: 40vw; }
+  .side[hidden] { display: none; }
+  subimago-changes { border-left: 1px solid var(--line); }
+  /* The side panels' handles, at the window's edges. The right ones are greyed out while no machine is up. */
+  .rail { display: flex; flex-direction: column; background: var(--panel); }
+  #rail { border-left: 1px solid var(--line); }
+  #stackrail { border-right: 1px solid var(--line); }
+  .rail button { writing-mode: vertical-rl; background: none; color: var(--dim); border-radius: 0; border-left: 2px solid transparent; padding: .9rem .35rem; }
+  .rail button:hover:not(:disabled) { color: var(--fg); }
+  .rail button[aria-pressed=true] { color: var(--fg); border-left-color: var(--accent); }
+  .rail button:disabled { opacity: .35; }
 </style>
 </head>
 <body>
 <header>
   <h1>Subimago <small>RISC-V Linux in WebAssembly</small></h1>
-  <button id="boot">Boot Linux</button>
-  <button id="demo" class="secondary" title="A tiny bare-metal program that prints to the UART">Demo</button>
+  <nav id="tabs" role="tablist">
+    <button id="tab-machine" role="tab" aria-selected="true">Machine</button>
+    <button id="tab-catalog" role="tab" aria-selected="false">Catalog</button>
+  </nav>
   <button id="stop" class="secondary" disabled>Stop</button>
-  <button id="layerstoggle" class="secondary" title="Layer stack, file browser and pending changes">Layers</button>
-  <button id="machinetoggle" class="secondary" title="CPU time, memory, caches, JIT and disk streaming, live">Machine</button>
   <button id="commit" class="secondary" disabled title="Save what the guest changed on disk as a new layer">Commit layer</button>
-  <label>kernel <input id="kernel" type="file"></label>
-  <label>initramfs <input id="initrd" type="file"></label>
-  <label>cmdline <input id="cmdline" type="text" value="console=ttyS0 earlycon=sbi panic=-1 rdinit=/init"></label>
-  <label title="URL of a subimago relay (make relay). Empty: the guest has no network at all.">relay <input id="relay" type="text" placeholder="none: the guest is offline"></label>
-  <label title="Only if the relay was started with a token. Not saved.">token <input id="relaytoken" type="password" autocomplete="off"></label>
-  <span id="relaystate" class="chip" role="status">network off</span>
+  <details id="health">
+    <summary class="chip" id="healthsummary" role="status">checking services</summary>
+    <ul>
+      <li>catalog <span id="catalogstate" class="chip">checking</span></li>
+      <li title="serves the file system to the machine as it reads">layer store <span id="storestate" class="chip">checking</span></li>
+      <li title="gives the machine its network">relay <span id="relaystate" class="chip">network off</span></li>
+    </ul>
+  </details>
   <span id="status">idle</span>
 </header>
-<div id="features" aria-label="what this page is running"></div>
 <main>
-  <div id="termwrap"><div id="term"></div></div>
-  <subimago-layers id="layers"></subimago-layers>
-  <subimago-telemetry id="machine" hidden></subimago-telemetry>
+  <div id="views">
+    <div id="view-machine" class="view active">
+      <div id="stage">
+        <div id="setup" class="screen active">
+          <subimago-stack id="layers"></subimago-stack>
+          <div id="bootbar">
+            <button id="boot">Boot Linux</button>
+            <details>
+              <summary>Boot options: kernel, network, command line</summary>
+              <div>
+                <label title="URL of a subimago relay (make relay). Empty: the guest has no network at all.">relay <input id="relay" type="text" placeholder="none: the guest is offline"></label>
+                <label title="Only if the relay was started with a token. Not saved.">token <input id="relaytoken" type="password" autocomplete="off"></label>
+                <label>kernel <select id="kernel"></select></label>
+                <label>cmdline <input id="cmdline" type="text" value="console=ttyS0 earlycon=sbi panic=-1 rdinit=/init"></label>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div id="console" class="screen">
+          <div id="stackrail" class="rail">
+            <button id="stacktoggle" title="Show or hide the running stack" aria-controls="left" aria-pressed="false">Stack</button>
+          </div>
+          <aside id="left" hidden>
+            <subimago-stack id="running" readonly></subimago-stack>
+            <button id="again" class="secondary" hidden>Set up a new machine</button>
+          </aside>
+          <div id="termwrap"><div id="term"></div></div>
+        </div>
+      </div>
+      <subimago-telemetry id="machine" class="side" hidden></subimago-telemetry>
+      <subimago-changes id="changes" class="side" hidden></subimago-changes>
+      <div id="rail" class="rail">
+        <button id="machinetoggle" title="CPU, memory, caches and disk, live" aria-controls="machine" aria-pressed="false" disabled>Performance</button>
+        <button id="changestoggle" title="What a commit would save" aria-controls="changes" aria-pressed="false" disabled>Changes</button>
+      </div>
+    </div>
+    <div id="view-catalog" class="view">
+      <subimago-catalog id="catalog"></subimago-catalog>
+    </div>
+  </div>
 </main>
+<div id="features" aria-label="what this page is running"></div>
 <script src="vendor/xterm/xterm.js"></script>
 <script src="vendor/xterm/addon-fit.js"></script>
 <script type="module" src="main.js"></script>

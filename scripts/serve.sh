@@ -18,11 +18,10 @@ if [ ! -s $L/Image ] || [ ! -s $L/initramfs.cpio.gz ]; then
   [ -x image/cache/toolchain/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-gcc ] || $MAKE fetch-isa
   $MAKE linux
 fi
-# Only when missing: rebuilding the layer empties the store, committed layers included.
-if [ ! -s $L/base.digest ] || [ ! -s $L/initramfs-9p.cpio.gz ]; then
+if [ ! -s $L/base.digest ] || [ ! -s $L/demo.digest ] || [ ! -s $L/initramfs-9p.cpio.gz ]; then
   $MAKE layer
 fi
-[ -x $L/rootfs/sbin/subimago-net ] || echo "note: this guest image predates networking; run 'make linux layer' to get it (that empties the layer store)"
+[ -x $L/rootfs/sbin/subimago-net ] || echo "note: this guest image predates networking; run 'make linux layer' to get it (committed layers are kept)"
 
 $MAKE web
 cargo build --release -p subimago-relay

@@ -1,6 +1,6 @@
 // Runs the machine off the main thread, in slices, so the page stays responsive.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, fs?: {base, layers, blobs}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'demo', wasm, program, supervisor} | {type:'input', data}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, fs?: {base, layers, blobs}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
 // worker -> main: {type:'output', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './machine.js';
 import { NetBridge } from './net.js';
@@ -170,8 +170,8 @@ async function loop() {
 onmessage = async (e) => {
   const m = e.data;
   try {
-    if (m.type === 'start' || m.type === 'demo') {
-      sm = (await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, sbi: m.type === 'start' || !!m.supervisor, fastForward: false });
+    if (m.type === 'start') {
+      sm = (await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, sbi: true, fastForward: false });
       // Compile hot blocks to wasm (see crates/core/src/jit.rs). `?nojit` on the page URL turns it off.
       let jitWhy = m.nojit ? 'off (?nojit)' : null;
       if (!m.nojit) {
@@ -183,7 +183,6 @@ onmessage = async (e) => {
         ramMib: m.ramMib ?? 256,
         jit: !!sm.jit,
         jitWhy,
-        sbi: m.type === 'start' || !!m.supervisor,
       });
       if (m.fs) {
         for (const b of m.fs.blobs) sm.putBlob(new Uint8Array(b));
@@ -194,14 +193,13 @@ onmessage = async (e) => {
           sm.setLazy(true);
         }
       }
-      if (m.type === 'start') sm.seedRng();
+      sm.seedRng();
       if (m.net) {
         sm.attachNet({ allowPrivate: m.net.allowPrivate });
         // Results arrive between run() slices; wake the loop if the guest was waiting for them.
         net = new NetBridge({ ...m.net, deliver: (frames) => { sm.netDeliver(frames); wake?.(); } });
       }
-      if (m.type === 'start') sm.bootLinux(new Uint8Array(m.kernel), m.initrd ? new Uint8Array(m.initrd) : null, m.cmdline);
-      else sm.loadFlat(new Uint8Array(m.program), { supervisor: !!m.supervisor });
+      sm.bootLinux(new Uint8Array(m.kernel), m.initrd ? new Uint8Array(m.initrd) : null, m.cmdline);
       loop().catch((err) => postMessage({ type: 'error', message: String(err) }));
     } else if (m.type === 'telemetry') {
       watch(m.on);
