@@ -131,7 +131,7 @@ each other; to get both, put the first one's digest on the second recipe's `FROM
 
 | URL parameter | Effect |
 |---|---|
-| `?wasm32` | use the 32-bit module even if the browser supports memory64 |
+| `?wasm64` | use the 64-bit-memory module (guest RAM beyond 4 GiB) when the browser supports memory64; the default 32-bit one is 12-20% faster |
 | `?nojit` | interpret everything |
 | `?netprivate` | let the guest ask the relay for private addresses |
 

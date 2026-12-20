@@ -1,6 +1,6 @@
 // Time guest workloads in the wasm build, the way the page runs them.
 //
-//   node scripts/bench.mjs [--build NAME=FILE.wasm]... [--only SUBSTRING] [--runs N] [--nojit] [--stats]
+//   node scripts/bench.mjs [--build NAME=FILE.wasm]... [--only SUBSTRING[,SUBSTRING]] [--runs N] [--threshold HITS] [--nojit] [--stats]
 //
 // Give several --build options to compare them: runs alternate between the builds, and the table
 // shows each case's median seconds. Without one it measures web/subimago.wasm (`make web`).
@@ -35,7 +35,7 @@ const SUITES = {
 
 const args = process.argv.slice(2);
 const builds = [];
-let only = '', runs = 1, jit = true, showStats = false;
+let only = '', runs = 1, jit = true, showStats = false, threshold = 0;
 while (args.length) {
   const a = args.shift();
   if (a === '--build') {
@@ -43,6 +43,7 @@ while (args.length) {
     builds.push({ name, file });
   } else if (a === '--only') only = args.shift();
   else if (a === '--runs') runs = +args.shift();
+  else if (a === '--threshold') threshold = +args.shift();
   else if (a === '--nojit') jit = false;
   else if (a === '--stats') showStats = true;
   else throw new Error(`unknown option ${a}`);
@@ -66,7 +67,10 @@ async function boot(wasm, layers) {
     sm.putBlob(blob);
     if (blob.subarray(0, 14).toString() === 'subimago-layer') for (const m of blob.toString().matchAll(/([0-9a-f]{64}):\d+/g)) need.push(m[1]);
   }
-  if (jit) sm.enableJit();
+  if (jit) {
+    sm.enableJit();
+    if (threshold) sm.x.sm_jit_threshold(threshold);
+  }
   sm.attachFs(base, layers);
   sm.seedRng(); // without entropy Node never starts
   sm.bootLinux(read(`${images}Image`), read(`${images}initramfs-9p.cpio.gz`), 'console=ttyS0 quiet');
@@ -101,7 +105,7 @@ async function boot(wasm, layers) {
 const results = new Map(); // case -> build -> [{secs, minstr, stats}]
 for (let run = 0; run < runs; run++) {
   for (const [suite, cases] of Object.entries(SUITES)) {
-    const wanted = cases.filter(([name]) => name.includes(only));
+    const wanted = cases.filter(([name]) => only.split(',').some((o) => name.includes(o)));
     if (!wanted.length) continue;
     if (!existsSync(digestFile(suite))) {
       console.error(`skipping ${suite}: no ${digestFile(suite)} (run \`make bench\`)`);

@@ -162,8 +162,8 @@ for tests). `Cpu::step_block` is what the machine runs:
   RAM exceed 4 GiB (`sm_create` refuses a size the build cannot address
   rather than wrapping). Every integer crossing the JS boundary is 64-bit in
   both builds, so JS sees one ABI (BigInt); `web/machine.js` adapts it to
-  numbers. The page loads `subimago64.wasm` when `hasMemory64()` and falls
-  back to `subimago.wasm` (`?wasm32` forces that). The tests run against both
+  numbers. The page loads `subimago.wasm` (the 32-bit build runs 12-20% faster:
+  the 64-bit one needs explicit bounds checks) and `subimago64.wasm` only for `?wasm64`. The tests run against both
   (`WASM_TARGET=wasm64-unknown-unknown`).
 
 Measured (Node 25, this machine, wasm32 / wasm64), interpreter → JIT: cold

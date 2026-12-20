@@ -97,21 +97,22 @@ async function fetchBytes(url) {
   return r.arrayBuffer();
 }
 
-// The 64-bit-memory build (guest RAM beyond 4 GiB) when the engine supports memory64, else the
-// 32-bit one. `?wasm32` forces the latter. Both expose the same ABI. `build` records what was
+// The 32-bit build, which is 12-20% faster than the 64-bit-memory one (explicit bounds checks) and
+// holds the 256 MiB the page gives the guest. `?wasm64` picks the 64-bit build (guest RAM beyond
+// 4 GiB) when the engine supports memory64. Both expose the same ABI. `build` records what was
 // chosen and why, for the feature strip.
 const build = { file: null, why: '' };
 async function wasmBytes() {
-  const forced = new URLSearchParams(location.search).has('wasm32');
-  if (!hasMemory64()) {
+  const wanted = new URLSearchParams(location.search).has('wasm64');
+  if (!wanted) {
+    build.why = 'faster; ?wasm64 for the 64-bit build';
+  } else if (!hasMemory64()) {
     build.why = 'this browser has no memory64';
-  } else if (forced) {
-    build.why = 'forced by ?wasm32';
   } else {
     try {
       const b = await fetchBytes('subimago64.wasm');
       build.file = 'subimago64.wasm';
-      build.why = '';
+      build.why = 'asked for by ?wasm64';
       return b;
     } catch {
       build.why = 'subimago64.wasm not built (make web)';
@@ -151,7 +152,7 @@ function renderFeatures() {
     chips.push(chip('network', relayName ? 'relay' : 'none', relayName ? 'on' : '', relayName ? `TCP and DNS through ${relayName}` : 'no network card: the guest cannot reach anything'));
     if (r.fs) chips.push(chip('layer data', r.lazy ? 'streamed lazily' : 'preloaded', r.lazy ? 'on' : ''));
   } else {
-    chips.push(chip('build', build.file ?? (m64 && !params.has('wasm32') ? 'subimago64.wasm' : 'subimago.wasm'), '', build.why));
+    chips.push(chip('build', build.file ?? (m64 && params.has('wasm64') ? 'subimago64.wasm' : 'subimago.wasm'), '', build.why));
     chips.push(chip('JIT', params.has('nojit') ? 'off (?nojit)' : 'on at boot', params.has('nojit') ? 'off' : 'on'));
   }
   if (build.why && !r) chips.push(chip('note', build.why, 'off'));
