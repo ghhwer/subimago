@@ -104,7 +104,6 @@ test('the stack is validated and shown before anything boots', async (t) => {
   const [b] = panel.stack;
   assert.deepEqual([b.role, b.usable, b.status], ['base', true, 'ok']);
   assert.ok(b.entries > 100 && b.bytes > 1_000_000);
-  assert.equal(cards().length, 1);
   await wait(() => cards().length === 1, 'the base in the tree');
   assert.match(cards()[0].textContent, /base · protected.*selected/);
 });

@@ -13,6 +13,7 @@ filesystem and the relay.
 | `make test` | everything |
 | `make test-rust` / `test-web` / `test-relay` | one part |
 | `make web` | rebuild the wasm modules the page serves |
+| `make bench` | time guest workloads in wasm (builds the Python and Node layers first) |
 
 - `cargo build` and `make test-web` do **not** update `web/*.wasm`. Run `make web`
   before trying a change in the browser.
@@ -69,7 +70,8 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 
 ## Measuring speed
 
-Measure before optimizing, and again after. Single runs vary by about 10% on the
+Measure before optimizing, and again after. `scripts/bench.mjs` compares several builds
+(`--build old=a.wasm --build new=b.wasm --runs 3`). Single runs vary by about 10% on the
 development machine, so compare several alternating runs of old and new builds.
 
 ## Commits

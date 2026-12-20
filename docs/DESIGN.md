@@ -112,8 +112,9 @@ for tests). `Cpu::step_block` is what the machine runs:
   page end, or at 32 ops; not-taken branches stay inside it. Integer ALU,
   loads/stores, branches and jumps take a tight fast path; everything else
   calls the full `execute`. Coherency follows the architecture: blocks drop on
-  `fence.i` and SBI fences, not on ordinary stores. Interrupts are checked
-  between blocks (at most 32 instructions late).
+  `fence.i` and SBI fences, not on ordinary stores. Blocks chain across plain
+  branches and jumps, and the machine polls devices every 4096 instructions, so a
+  device or timer interrupt arrives up to that much late.
 - **Wasm JIT** (`crates/core/src/jit.rs`, wasm only): WebAssembly cannot
   patch its own code, so the emulator *writes* a wasm module for a hot block
   (1000 hits) into an outbox, and the host compiles it between `run()` slices
@@ -153,6 +154,20 @@ and lost their hit counts and compiled code. Known limits: each block still
 returns to the dispatcher instead of linking to its successor inside wasm, the
 fast ops behind a slow op in a block are interpreted (about 9% of
 `sha256sum`), and each block is its own module.
+
+Guest workloads are measured with `make bench` (`scripts/bench.mjs`). Polling every
+4096 instructions instead of 128, and hashing the block cache's slots instead of
+XORing in the page number, made them 1.2 to 1.6 times as fast on wasm64 (Node 25, median
+of 3): a shell loop 56 → 82 MIPS, `sha256sum` 157 → 246, a Python integer loop 80 → 140,
+a Node one 119 → 157. The figures above predate both changes.
+
+Tried and dropped, because they made no measurable difference: a tight loop from one
+compiled block to the next, compiling blocks of one or two instructions, and doubling the
+block cache.
+
+Python is slow mostly because it executes many instructions: about 260 for one pass of an
+empty `for` loop. Alpine's build is already optimized (PGO, LTO, computed gotos). About a
+tenth of that loop is `__tls_get_addr`, a cost of libpython being a shared library.
 
 ## Seeing inside
 

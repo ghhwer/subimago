@@ -13,8 +13,8 @@
 //!
 //! Coherency follows the architecture: stores to code (or DMA into it) are
 //! not seen until `fence.i`, which drops every block. Interrupts are checked
-//! between blocks, so delivery can be up to `MAX_OPS` instructions later than
-//! with `step`, which the spec allows.
+//! when `step_block` is entered, not between the blocks it chains, so delivery
+//! can be up to `max` instructions later than with `step`, which the spec allows.
 
 use crate::bus::Bus;
 use crate::cpu::{Access, Cpu};
@@ -249,8 +249,10 @@ fn ends_block(inst: u32) -> bool {
     matches!(inst & 0x7f, 0x6f | 0x67 | 0x73 | 0x0f)
 }
 
+/// Multiplicative hashing: XORing the page number into the offset made blocks of different pages
+/// evict each other, losing their hit counts and compiled code.
 fn slot(pa: u64) -> usize {
-    ((pa >> 1) ^ (pa >> 12)) as usize & (BLOCKS - 1)
+    ((pa >> 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BLOCKS.trailing_zeros())) as usize
 }
 
 impl<B: Bus> Cpu<B> {

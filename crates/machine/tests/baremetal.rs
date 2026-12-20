@@ -39,7 +39,9 @@ fn machine_timer_interrupt_with_idle_fast_forward() {
     let (stop, out) = run_to_exit(&mut m);
     assert_eq!((stop, out.as_str()), (Stop::Exit(0), "T"));
     assert!(m.now() >= 50_000, "guest time reached the deadline");
-    assert!(m.cpu.csr.instret < 1000, "idle time was skipped, not executed (instret={})", m.cpu.csr.instret);
+    // Had it been executed, that would be some 500k instructions. The program spins after it exits,
+    // until the next device poll.
+    assert!(m.cpu.csr.instret < 10_000, "idle time was skipped, not executed (instret={})", m.cpu.csr.instret);
 }
 
 #[test]

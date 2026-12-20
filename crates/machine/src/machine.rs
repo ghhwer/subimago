@@ -9,8 +9,9 @@ use subimago_core::{Cpu, Prv};
 /// `time` ticks at this rate (matches QEMU virt).
 pub const TIMEBASE_HZ: u32 = 10_000_000;
 const TICKS_PER_US: u64 = TIMEBASE_HZ as u64 / 1_000_000;
-/// How often (in instructions) devices are polled for interrupt state.
-const POLL_INTERVAL: u64 = 128;
+/// How often (in instructions) devices are polled for interrupt state. It also bounds how long a
+/// chain of blocks, or a compiled loop, can run, so a short interval costs a lot of speed.
+const POLL_INTERVAL: u64 = 4096;
 
 // mip/mie bits
 const SSIP: u64 = 1 << 1;
