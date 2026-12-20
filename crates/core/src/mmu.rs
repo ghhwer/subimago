@@ -19,6 +19,7 @@ pub(crate) const TLB_SIZE: usize = 256;
 /// context it was checked in (effective privilege, SUM, MXR), so changing
 /// those never needs a flush; only satp writes and sfence.vma do.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub(crate) struct TlbEntry {
     tag: u64,
     ppn: u64,
@@ -30,6 +31,7 @@ impl TlbEntry {
 
 /// Separate direct-mapped arrays for fetch / load / store: a page that is
 /// readable but not yet dirty must still take the slow path on its first store.
+#[repr(C)] // compiled code (jit.rs) indexes `sets` directly: [kind][vpn & 255] of 16-byte entries
 pub(crate) struct Tlb {
     sets: [[TlbEntry; TLB_SIZE]; 3],
     /// Last code page: `vpn << 2 | prv` and its physical page base. Reset with the TLB.
@@ -71,7 +73,7 @@ fn access_fault(a: Access) -> u64 {
 }
 
 impl<B: Bus> Cpu<B> {
-    fn effective_prv(&self, a: Access) -> Prv {
+    pub(crate) fn effective_prv(&self, a: Access) -> Prv {
         let st = self.csr.mstatus;
         if a != Access::Fetch && st & MPRV != 0 {
             match (st & MPP) >> MPP_SHIFT {
@@ -82,6 +84,19 @@ impl<B: Bus> Cpu<B> {
         } else {
             self.prv
         }
+    }
+
+    /// The context bits a TLB tag carries (the low 4 bits): privilege, SUM, MXR.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))] // only the wasm JIT calls this
+    pub(crate) fn translation_ctx(&self, prv: Prv) -> u64 {
+        let st = self.csr.mstatus;
+        prv as u64 | (st & SUM != 0) as u64 * 4 | (st & MXR != 0) as u64 * 8
+    }
+
+    /// Address of the TLB arrays, for compiled code.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))] // only the wasm JIT calls this
+    pub(crate) fn tlb_addr(&self) -> u64 {
+        &*self.tlb as *const Tlb as usize as u64
     }
 
     #[inline(always)]
@@ -105,6 +120,7 @@ impl<B: Bus> Cpu<B> {
 
     #[inline(never)]
     fn walk(&mut self, va: u64, a: Access, prv: Prv, tag: u64, slot: usize) -> Result<u64, Exception> {
+        self.stats.tlb_misses += 1;
         let satp = self.csr.satp;
         let st = self.csr.mstatus;
         let pf = Exception { cause: page_fault(a), tval: va };

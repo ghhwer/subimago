@@ -1,5 +1,34 @@
 // JS wrapper around subimago.wasm's C ABI. Works in a page, a Worker, or Node.
 
+/**
+ * Whether this engine can run the 64-bit-memory build (wasm64 / memory64: >4 GiB of guest RAM).
+ * The module is a tiny one declaring a 64-bit memory.
+ */
+export const hasMemory64 = () => WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1]));
+
+// The module's ABI is 64-bit integers throughout (identical for the wasm32 and wasm64 builds), which
+// JS sees as BigInt. This presents plain numbers instead (a plain object: module exports are frozen); only values that really need 64 bits
+// (guest registers) stay BigInt.
+const RAW64 = new Set(['sm_pc', 'sm_reg']);
+function adapt(exports) {
+  const x = {};
+  for (const [k, v] of Object.entries(exports)) {
+    if (typeof v !== 'function' || !k.startsWith('sm_')) {
+      x[k] = v;
+      continue;
+    }
+    x[k] = (...a) => {
+      const r = v(...a.map((n) => (typeof n === 'number' ? BigInt(n) : n)));
+      return typeof r === 'bigint' && !RAW64.has(k) ? Number(r) : r;
+    };
+  }
+  return x;
+}
+
+// The order of the totals `sm_stats` returns (crates/web/src/lib.rs).
+const STAT_NAMES = ['jitEntries', 'jitInstr', 'decodes', 'flushes', 'tlbMisses', 'exceptions', 'interrupts',
+  'blocksLive', 'blocksCompiled', 'blockCacheBytes', 'p9Requests', 'p9ReadBytes', 'p9WriteBytes', 'p9Waits', 'storeBlobs', 'storeBytes'];
+
 const STOP = ['budget', 'idle', 'exit', 'reboot', 'sleep', 'fetch'];
 /** `time` ticks per millisecond (the guest's timebase is 10 MHz). */
 export const TICKS_PER_MS = 10_000;
@@ -18,22 +47,29 @@ export class Subimago {
     return new Subimago(instance.exports);
   }
 
-  constructor(x) {
-    this.x = x;
+  constructor(exports) {
+    this.raw = exports; // untouched exports (memory, the function table, helpers other modules import)
+    this.x = adapt(exports);
     this.jit = null;
   }
+
+  /** Pointer width of this build: 32 (wasm32) or 64 (wasm64). */
+  get bits() { return this.x.sm_ptr_bits(); }
 
   /**
    * Turn on the block JIT: hot blocks are compiled to wasm by the emulator and installed here
    * between run() slices. Returns false when the host cannot (no exported function table).
    */
   enableJit() {
-    const t = this.x.__indirect_function_table;
-    if (!t || !this.x.sm_jit_slots) return false;
-    const base = t.grow(this.x.sm_jit_slots());
+    const t = this.raw.__indirect_function_table;
+    if (!t || !this.raw.sm_jit_slots) return false;
+    // wasm64 builds have a 64-bit table (table64): its indices are BigInt in the JS API.
+    const wide = typeof t.length === 'bigint';
+    const ix = (n) => (wide ? BigInt(n) : n);
+    const base = Number(t.grow(ix(this.x.sm_jit_slots())));
     this._check(this.x.sm_jit_enable(base));
-    this.jit = { table: t, base, installed: 0, bytes: 0 };
-    this._env = { env: { memory: this.x.memory, ld: this.x.sm_jit_ld, st: this.x.sm_jit_st } };
+    this.jit = { table: t, base, ix, installed: 0, bytes: 0, installMs: 0 };
+    this._env = { env: { memory: this.raw.memory, ld: this.raw.sm_jit_ld, st: this.raw.sm_jit_st } };
     return true;
   }
 
@@ -48,7 +84,7 @@ export class Subimago {
       const len = dv.getUint32(o + 4, true);
       const mod = new WebAssembly.Module(box.subarray(o + 8, o + 8 + len));
       const inst = new WebAssembly.Instance(mod, this._env);
-      this.jit.table.set(this.jit.base + idx, inst.exports.f);
+      this.jit.table.set(this.jit.ix(this.jit.base + idx), inst.exports.f);
       this.jit.installed++;
       this.jit.bytes += len;
       o += 8 + len;
@@ -107,8 +143,26 @@ export class Subimago {
   /** Run up to `budget` instructions: 'budget' | 'idle' | 'exit' | 'reboot'. */
   run(budget) {
     const r = STOP[this._check(this.x.sm_run(budget))];
-    if (this.jit) this._jitInstall();
+    if (this.jit) {
+      const t = performance.now();
+      this._jitInstall();
+      this.jit.installMs += performance.now() - t;
+    }
     return r;
+  }
+
+  /** Running totals from the emulator, by name (see STAT_NAMES). */
+  stats() {
+    const n = this.x.sm_stats();
+    if (!n) return null;
+    const v = new DataView(this.mem.buffer, this.mem.byteOffset + this.x.sm_ret_ptr(), n * 8);
+    return Object.fromEntries(STAT_NAMES.map((k, i) => [k, Number(v.getBigUint64(i * 8, true))]));
+  }
+
+  /** The guest's RAM as 32-bit words. Valid only until the module next runs (memory may grow). */
+  ramWords() {
+    const len = this.x.sm_ram_len();
+    return len ? new Uint32Array(this.raw.memory.buffer, this.x.sm_ram_ptr(), len / 4) : null;
   }
 
   pushInput(bytes) {
@@ -218,7 +272,7 @@ export class Subimago {
   state() {
     const r = [this.x.sm_pc()];
     for (let i = 0; i < 32; i++) r.push(this.x.sm_reg(i));
-    r.push(this.x.sm_instret());
+    r.push(BigInt(this.x.sm_instret()));
     return r;
   }
 

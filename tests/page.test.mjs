@@ -47,7 +47,7 @@ before(async () => {
   const html = readFileSync(`${root}web/index.html`, 'utf8');
   const dom = new JSDOM(html, { url: `${base}/`, pretendToBeVisual: true });
   const w = dom.window;
-  Object.assign(globalThis, { document: w.document, customElements: w.customElements, HTMLElement: w.HTMLElement, CustomEvent: w.CustomEvent, localStorage: w.localStorage, requestAnimationFrame: (f) => setTimeout(f, 0) });
+  Object.assign(globalThis, { document: w.document, customElements: w.customElements, HTMLElement: w.HTMLElement, CustomEvent: w.CustomEvent, localStorage: w.localStorage, location: w.location, requestAnimationFrame: (f) => setTimeout(f, 0) });
   Object.defineProperty(globalThis, 'navigator', { value: w.navigator, configurable: true });
   const realFetch = globalThis.fetch;
   globalThis.fetch = (u, o) => realFetch(new URL(u, `${base}/`), o);
@@ -161,6 +161,15 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.equal($('commit').disabled, false);
   assert.ok(panel.stack.every((l) => l.running), 'both layers are marked as part of the running guest');
 
+  // The feature strip shows what the worker says it is running.
+  workers[0].onmessage({ data: { type: 'features', bits: 64, ramMib: 256, jit: true, jitWhy: null, sbi: true } });
+  workers[0].onmessage({ data: { type: 'status', state: 'running', instret: 1e6, ms: 100, fetchedBytes: 0, jit: { blocks: 7, bytes: 2048 } } });
+  const strip = () => $('features').textContent;
+  assert.match(strip(), /guest memory 64-bit/);
+  assert.match(strip(), /JIT on · 7 blocks · 2 KiB/);
+  assert.match(strip(), /root layered 9p/);
+  assert.match(strip(), /layer data streamed lazily/);
+
   // The worker reports a commit: one chunk, one manifest.
   const chunk = Buffer.from('written by the guest');
   const m = manifest(`F guest.txt 644 0 0 0 ${chunk.length} ${sha(chunk)}:${chunk.length}`);
@@ -171,6 +180,30 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   await wait(() => panel.stack.length === 3 && panel.stack[2].usable, 'layer in stack');
   assert.equal(panel.stack[2].role, 'session');
   assert.ok(JSON.parse(localStorage.getItem('subimago.layers')).includes(digest), 'remembered across reloads');
+});
+
+test('the machine panel turns worker samples into rates, memory and disk figures', async (t) => {
+  if (!ready) return t.skip();
+  click($('machinetoggle'));
+  assert.deepEqual(workers[0].sent.at(-1), { type: 'telemetry', on: true });
+  const stats = (k) => ({ jitEntries: 100 * k, jitInstr: 800_000 * k, decodes: 10 * k, flushes: 0, tlbMisses: 50 * k, exceptions: 4 * k, interrupts: 2 * k, blocksLive: 9, blocksCompiled: 4, blockCacheBytes: 1 << 20, p9Requests: 3 * k, p9ReadBytes: 4096 * k, p9WriteBytes: 0, p9Waits: 1, storeBlobs: 2, storeBytes: 2048 });
+  const sample = (k) => ({ type: 'telemetry', at: 1000 * k, instret: 1e6 * k, stats: stats(k),
+    time: { run: 750 * k, compile: 0, fetch: 0, other: 0, idle: 250 * k }, jit: { modules: 4, bytes: 4096, installMs: 2 },
+    wasmBytes: 64 << 20, ram: { cells: new Float32Array(512).fill(0.5), usedBytes: 8 << 20, totalBytes: 32 << 20 },
+    fetches: { chunks: 1, bytes: 65536 * k, ms: 5, recent: [{ digest: 'abcdef012345', bytes: 65536, ms: 5 }] } });
+  workers[0].onmessage({ data: sample(1) });
+  workers[0].onmessage({ data: sample(2) });
+  const text = $('machine').shadowRoot.textContent;
+  assert.match(text, /speed1\.0 MIPS/);
+  assert.match(text, /compiled80%/);
+  assert.match(text, /running guest code75%/);
+  assert.match(text, /guest RAM32\.0 MiB/);
+  assert.match(text, /abcdef012345/);
+  // A nearly idle guest reads as idle, with its trickle of instructions not rounded to zero.
+  workers[0].onmessage({ data: { ...sample(3), instret: 2.3e6, time: { run: 1505, compile: 0, fetch: 0, other: 0, idle: 1495 } } });
+  assert.match($('machine').shadowRoot.textContent, /guest MIPS0\.30/);
+  click($('machinetoggle'));
+  assert.deepEqual(workers[0].sent.at(-1), { type: 'telemetry', on: false });
 });
 
 test('a failed upload is reported with a retry, never silently dropped', async (t) => {

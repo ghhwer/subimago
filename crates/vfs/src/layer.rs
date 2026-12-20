@@ -317,6 +317,10 @@ impl MemStore {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Total size of the blobs held.
+    pub fn bytes(&self) -> u64 {
+        self.0.borrow().values().map(|v| v.len() as u64).sum()
+    }
     /// Every digest held, in no particular order.
     pub fn digests(&self) -> Vec<Digest> {
         self.0.borrow().keys().copied().collect()

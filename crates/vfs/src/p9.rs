@@ -117,7 +117,19 @@ struct Fid {
     uid: u32,
 }
 
+/// Totals of what the guest asked of the filesystem.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct P9Stats {
+    pub requests: u64,
+    /// File data returned to / accepted from the guest.
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    /// Times a request had to wait for data that was not downloaded yet.
+    pub waits: u64,
+}
+
 pub struct P9Server {
+    pub stats: P9Stats,
     pub vfs: Vfs,
     fids: HashMap<u32, Fid>,
     msize: u32,
@@ -125,7 +137,7 @@ pub struct P9Server {
 
 impl P9Server {
     pub fn new(vfs: Vfs) -> Self {
-        Self { vfs, fids: HashMap::new(), msize: MAX_MSIZE }
+        Self { stats: P9Stats::default(), vfs, fids: HashMap::new(), msize: MAX_MSIZE }
     }
 
     fn qid(&self, w: &mut Wr, ino: u64) -> R<()> {
@@ -175,6 +187,20 @@ impl P9Server {
         } else {
             self.dispatch(ty, &mut Rd(&req[7..]), now)
         };
+        // A parked request is retried later: count it as a wait now, and as a request once.
+        if matches!(res, Err(e) if e == EAGAIN) && self.vfs.has_wanted() {
+            self.stats.waits += 1;
+        } else {
+            self.stats.requests += 1;
+        }
+        if let Ok((_, body)) = &res {
+            let count = || body.get(..4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as u64);
+            match ty {
+                116 => self.stats.read_bytes += count(),  // Tread -> Rread count
+                118 => self.stats.write_bytes += count(), // Twrite -> Rwrite count
+                _ => {}
+            }
+        }
         let (rty, body) = match res {
             Ok(r) => r,
             Err(e) => (RLERROR, Wr::default().u32(e as u32).0.clone()),

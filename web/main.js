@@ -1,6 +1,7 @@
-import { Subimago } from './machine.js';
+import { Subimago, hasMemory64 } from './machine.js';
 import { parseManifest, applyDataChecks, sha256hex } from './layers.js';
 import './layer-panel.js';
+import './telemetry-panel.js';
 
 const $ = (id) => document.getElementById(id);
 const term = new Terminal({ convertEol: false, cursorBlink: true, fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 14, theme: { background: '#0e1116' } });
@@ -40,6 +41,66 @@ async function fetchBytes(url) {
   return r.arrayBuffer();
 }
 
+// The 64-bit-memory build (guest RAM beyond 4 GiB) when the engine supports memory64, else the
+// 32-bit one. `?wasm32` forces the latter. Both expose the same ABI. `build` records what was
+// chosen and why, for the feature strip.
+const build = { file: null, why: '' };
+async function wasmBytes() {
+  const forced = new URLSearchParams(location.search).has('wasm32');
+  if (!hasMemory64()) {
+    build.why = 'this browser has no memory64';
+  } else if (forced) {
+    build.why = 'forced by ?wasm32';
+  } else {
+    try {
+      const b = await fetchBytes('subimago64.wasm');
+      build.file = 'subimago64.wasm';
+      build.why = '';
+      return b;
+    } catch {
+      build.why = 'subimago64.wasm not built (make web)';
+    }
+  }
+  build.file = 'subimago.wasm';
+  return fetchBytes('subimago.wasm');
+}
+
+// ---- feature strip: what this page is actually running ----
+let lazyFs = false;
+const feat = { runtime: null, jit: null }; // runtime: sent by the worker once the machine exists
+function chip(name, value, state = '', title = '') {
+  const el = document.createElement('span');
+  el.className = `chip ${state}`;
+  if (title) el.title = title;
+  el.append(name, ' ');
+  const b = document.createElement('b');
+  b.textContent = value;
+  el.append(b);
+  return el;
+}
+function renderFeatures() {
+  const params = new URLSearchParams(location.search);
+  const r = feat.runtime;
+  const chips = [];
+  const m64 = hasMemory64();
+  chips.push(chip('engine memory64', m64 ? 'yes' : 'no', m64 ? 'on' : 'off', 'whether this browser can run the 64-bit build'));
+  if (r) {
+    chips.push(chip('guest memory', `${r.bits}-bit`, r.bits === 64 ? 'on' : 'off', `${build.file}${build.why ? ` (${build.why})` : ''}: ${r.bits === 64 ? 'RAM can exceed 4 GiB' : 'RAM limited to under 4 GiB'}`));
+    chips.push(chip('RAM', r.ramMib >= 1024 ? `${(r.ramMib / 1024).toFixed(1)} GiB` : `${r.ramMib} MiB`));
+    const j = feat.jit;
+    chips.push(chip('JIT', r.jit ? (j ? `on · ${j.blocks} blocks · ${(j.bytes / 1024).toFixed(0)} KiB` : 'on') : r.jitWhy ?? 'off', r.jit ? 'on' : 'off', 'hot blocks compiled to wasm'));
+    chips.push(chip('SBI', r.sbi ? 'built-in' : 'guest-provided', 'on', r.sbi ? 'the emulator answers supervisor calls (timer, shutdown)' : 'bare-metal: no firmware'));
+    chips.push(chip('root', r.fs ? 'layered 9p' : 'initramfs', r.fs ? 'on' : '', r.fs ? 'layered content-addressed filesystem over virtio-9p' : 'root filesystem is the cpio initramfs'));
+    if (r.fs) chips.push(chip('layer data', r.lazy ? 'streamed lazily' : 'preloaded', r.lazy ? 'on' : ''));
+  } else {
+    chips.push(chip('build', build.file ?? (m64 && !params.has('wasm32') ? 'subimago64.wasm' : 'subimago.wasm'), '', build.why));
+    chips.push(chip('JIT', params.has('nojit') ? 'off (?nojit)' : 'on at boot', params.has('nojit') ? 'off' : 'on'));
+  }
+  if (build.why && !r) chips.push(chip('note', build.why, 'off'));
+  $('features').replaceChildren(...chips);
+}
+renderFeatures();
+
 const fileBytes = async (input) => (input.files[0] ? input.files[0].arrayBuffer() : null);
 
 // ---- the layer stack: what is in it, and whether it can be trusted ----
@@ -51,6 +112,7 @@ const SAVED = 'subimago.layers';
 let baseDigest = null;
 let extra = JSON.parse(localStorage.getItem(SAVED) ?? '[]').filter((d) => HEX.test(d));
 let committedHere = new Set(); // layers committed in this page (shown as such)
+let lastStatus = null; // previous status report from the worker, for the current speed
 let booted = [];       // [base, ...layers] the running guest has active
 let util = null;       // a wasm instance used only for validation (no machine)
 let info = null;       // { report, parsed, manifests }
@@ -85,7 +147,7 @@ async function doRefresh() {
   if (!baseDigest) { info = null; return renderPanel(); }
   const digests = [baseDigest, ...extra];
   const got = await Promise.all(digests.map(fetchVerified));
-  util ??= await Subimago.load(await fetchBytes('subimago.wasm'));
+  util ??= await Subimago.load(await wasmBytes());
   got.forEach((g) => g.bytes && util.putBlob(g.bytes));
   let report = util.checkStack(baseDigest, extra);
   // The wasm only sees "not there"; we know whether it was absent or damaged.
@@ -216,12 +278,21 @@ function spawn(first) {
   stop();
   term.reset();
   worker = new Worker('worker.js', { type: 'module' });
+  lastStatus = null;
   worker.onmessage = ({ data: m }) => {
     if (m.type === 'output') term.write(m.data);
-    else if (m.type === 'status') {
-      const mips = m.ms > 0 ? (m.instret / m.ms / 1000).toFixed(1) : '0';
+    else if (m.type === 'telemetry') $('machine').push(m);
+    else if (m.type === 'features') {
+      feat.runtime = { ...m, fs: hasFs, lazy: lazyFs };
+      renderFeatures();
+    } else if (m.type === 'status') {
+      if (m.jit && (feat.jit?.blocks !== m.jit.blocks)) { feat.jit = m.jit; renderFeatures(); }
+      // Speed since the last report, not since boot: an average over idle time says nothing.
+      const dt = m.ms - (lastStatus?.ms ?? 0);
+      const speed = m.state === 'running' && dt > 0 ? ` · ${((m.instret - (lastStatus?.instret ?? 0)) / dt / 1000).toFixed(1)} MIPS` : '';
+      lastStatus = m;
       const net = m.fetchedBytes ? ` · ${(m.fetchedBytes / 1024).toFixed(0)} KiB streamed` : '';
-      setStatus(`${m.state} · ${(m.instret / 1e6).toFixed(1)}M instr · ${mips} MIPS${net}`);
+      setStatus(`${m.state} · ${(m.instret / 1e6).toFixed(1)}M instr${speed}${net}`);
     } else if (m.type === 'commit') {
       if (!m.digest) return setStatus('nothing changed since boot: no layer to commit');
       finishCommit(m.digest, m.blobs);
@@ -239,13 +310,19 @@ function spawn(first) {
   worker.onerror = (e) => { setStatus(e.message || 'worker failed', true); setRunning(false); };
   worker.postMessage(first.msg, first.transfer);
   hasFs = !!first.msg.fs; // after stop(), which clears these
+  lazyFs = !!first.msg.fs?.storeUrl;
   booted = hasFs ? [first.msg.fs.base, ...first.msg.fs.layers] : [];
+  $('machine').reset();
+  $('machine').stackBytes = hasFs ? panel.stack.filter((l) => booted.includes(l.digest)).reduce((n, l) => n + (l.bytes || 0), 0) : 0;
+  if (!$('machine').hidden) worker.postMessage({ type: 'telemetry', on: true });
   setRunning(true);
 }
 
 function stop() {
   worker?.terminate();
   worker = null;
+  feat.runtime = feat.jit = null;
+  renderFeatures();
   setRunning(false);
 }
 
@@ -267,7 +344,7 @@ $('boot').onclick = async () => {
     }
     known = [];
     const [wasm, kernel, initrd] = await Promise.all([
-      fetchBytes('subimago.wasm'),
+      wasmBytes(),
       (await fileBytes($('kernel'))) ?? fetchBytes('guest/Image'),
       own ?? fetchBytes(fs ? 'guest/initramfs-9p.cpio.gz' : 'guest/initramfs.cpio.gz').catch(() => null),
     ]);
@@ -284,13 +361,19 @@ $('boot').onclick = async () => {
 
 $('demo').onclick = async () => {
   try {
-    const [wasm, program] = await Promise.all([fetchBytes('subimago.wasm'), fetchBytes('demo/hello.bin')]);
+    const [wasm, program] = await Promise.all([wasmBytes(), fetchBytes('demo/hello.bin')]);
     spawn({ msg: { type: 'demo', wasm, program, supervisor: false, ramMib: 16 }, transfer: [wasm, program] });
   } catch (e) {
     setStatus(`${e.message}. Run \`make baremetal\` first.`, true);
   }
 };
 
+$('machinetoggle').onclick = () => {
+  const m = $('machine');
+  m.hidden = !m.hidden;
+  worker?.postMessage({ type: 'telemetry', on: !m.hidden });
+  fit.fit();
+};
 $('commit').onclick = () => worker?.postMessage({ type: 'commit', known });
 
 $('stop').onclick = () => { stop(); setStatus('stopped'); };

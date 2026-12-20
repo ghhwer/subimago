@@ -2,5 +2,6 @@
 /image/build
 /image/cache
 web/subimago.wasm
+web/subimago64.wasm
 node_modules
 package-lock.json

@@ -69,7 +69,7 @@ pub struct Machine {
 
 impl Machine {
     pub fn new(cfg: MachineConfig) -> Self {
-        let soc = Soc::new(cfg.ram_mib << 20);
+        let soc = Soc::new(cfg.ram_mib.checked_mul(1 << 20).expect("guest RAM size does not fit this build's address space"));
         let mut cpu = Cpu::new(soc, RAM_BASE);
         cpu.sbi_intercept = cfg.sbi;
         Self { cpu, cfg, stimecmp: u64::MAX, skipped: 0, stop: None }
@@ -79,6 +79,11 @@ impl Machine {
     /// tag (`mount -t 9p TAG /mnt`). Call before `boot_linux` (it is in the device tree).
     pub fn attach_fs(&mut self, tag: &str, vfs: Vfs) {
         self.cpu.bus.virtio = Some(Virtio9p::new(tag, P9Server::new(vfs)));
+    }
+
+    /// Filesystem request totals, if a guest filesystem is attached.
+    pub fn fs_stats(&self) -> Option<vfs::p9::P9Stats> {
+        self.cpu.bus.virtio.as_ref().map(|v| v.server.stats)
     }
 
     /// Digests of the chunks the blocked guest request needs (drains the list).

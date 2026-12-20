@@ -42,16 +42,22 @@ baremetal: ## Build the bare-metal machine tests (needs fetch-isa's toolchain); 
 	  $(BM_TC)objcopy -O binary image/cache/baremetal/$$p.elf image/cache/baremetal/$$p.bin || exit 1; \
 	done; echo "built: $(BM_PROGS)"
 
-web: ## Build the wasm module for the web UI into web/subimago.wasm
+# wasm64 (memory64: guest RAM beyond 4 GiB) is a tier-3 Rust target: it needs the rust-src component
+# (`rustup component add rust-src`) and builds the standard library from source.
+WASM64 = RUSTC_BOOTSTRAP=1 $(CARGO) build -p subimago-web --target wasm64-unknown-unknown --release -Zbuild-std=std,panic_abort
+
+web: ## Build the wasm modules for the web UI: web/subimago.wasm (32-bit memory) and web/subimago64.wasm (64-bit, if the toolchain can)
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
 	cp target/wasm32-unknown-unknown/release/subimago_web.wasm web/subimago.wasm
+	@$(WASM64) && cp target/wasm64-unknown-unknown/release/subimago_web.wasm web/subimago64.wasm || echo "note: skipped the wasm64 build (needs the rust-src component); the page will use the 32-bit module"
 
 serve: web ## Serve the web UI at http://127.0.0.1:8000 (guest images come from `make linux` / `make baremetal`)
 	python3 scripts/serve.py
 
-test-web: ## JS wrapper, wasm ABI, JIT differential test, layer explorer, store server; page test needs `npm i --no-save jsdom`, layered-root tests need `make layer`
+test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), layer explorer, store server; page test needs `npm i --no-save jsdom`, layered-root tests need `make layer`
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
 	$(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
+	@if $(WASM64); then WASM_TARGET=wasm64-unknown-unknown $(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs; else echo "note: skipped the wasm64 tests (needs the rust-src component)"; fi
 
 linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initramfs (needs fetch-isa; ~150 MB download, ~10+ min)
 	scripts/build-rootfs.sh

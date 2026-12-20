@@ -7,7 +7,8 @@
 //! emulator picked. From then on `block_once` calls that slot with
 //! `call_indirect` (a plain function pointer on wasm32).
 //!
-//! A compiled function has the type `(cpu: i32, pc: i64) -> i32`. It works on
+//! A compiled function has the type `(cpu: i64, pc: i64) -> i32` (the cpu pointer is widened so the
+//! wasm32 and wasm64 builds share one signature). It works on
 //! the hart's register file in the shared linear memory, keeps registers in wasm
 //! locals while it runs, writes back on every exit, and returns how many ops it
 //! retired. Memory accesses call the emulator's own helpers (so the MMU, MMIO
@@ -48,11 +49,17 @@ pub(crate) struct Jit {
     pub pending: Vec<Pending>,
     /// Hits before a block is queued for compilation.
     pub threshold: u16,
+    /// Translation state handed to compiled code, refreshed before every call.
+    pub ctx: u64,
+    pub tlb: u64,
+    pub ram_ptr: u64,
+    pub ram_len: u64,
+    pub ram_base: u64,
 }
 
 impl Jit {
     pub(crate) fn new() -> Self {
-        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD }
+        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0 }
     }
 }
 
@@ -61,6 +68,12 @@ pub(crate) struct Offsets {
     pub regs: u32,
     pub pc: u32,
     pub fault: u32,
+    /// The per-call translation state (`Jit::run`): context, TLB, RAM.
+    pub ctx: u32,
+    pub tlb: u32,
+    pub ram_ptr: u32,
+    pub ram_len: u32,
+    pub ram_base: u32,
 }
 
 /// How many leading ops of `ops` can be compiled.
@@ -147,23 +160,54 @@ const I64_EXT8_S: u8 = 0xc2;
 const I64_EXT16_S: u8 = 0xc3;
 const I64_EXT32_S: u8 = 0xc4;
 
+// More opcodes.
+const LOOP: u8 = 0x03;
+const ELSE: u8 = 0x05;
+const BR_IF: u8 = 0x0d;
+const I64_LOAD8_U: u8 = 0x31;
+const I64_LOAD16_U: u8 = 0x33;
+const I64_LOAD32_U: u8 = 0x35;
+const I64_STORE8: u8 = 0x3c;
+const I64_STORE16: u8 = 0x3d;
+const I64_STORE32: u8 = 0x3e;
+const I32_EQZ: u8 = 0x45;
+const I32_LE_U: u8 = 0x4d;
+
 // Function indices: imports first.
 const F_LD: u32 = 0;
 const F_ST: u32 = 1;
 
+// Parameters of the compiled function: (cpu: i64, pc: i64, budget: i32) -> i32.
+const L_CPU: u32 = 0;
+const L_PC: u32 = 1;
+const L_MAX: u32 = 2;
+// i64 scratch locals follow the parameters.
+const L_NPC: u32 = 3; // where the block goes next
+const L_TMP: u32 = 4; // a loaded value
+const L_VA: u32 = 5; // guest virtual address of the access in flight
+const L_PA: u32 = 6; // ... its translation (and the TLB entry address on the way)
+const L_CTX: u32 = 7; // translation context for this call, -1: identity (see `Cpu::jit_run`)
+const L_TLB: u32 = 8; // address of the software TLB
+const L_RPTR: u32 = 9; // host address of guest RAM
+const L_RLEN: u32 = 10; // its length
+const L_RBASE: u32 = 11; // guest physical address it starts at
+const L_REG0: u32 = 12; // guest registers used by the block, in order
+
+/// Generator state. `nest` counts the constructs (block/loop/if) currently open *inside* the
+/// exit block, so a branch out of everything is `br nest`.
 struct Gen<'a> {
     c: Vec<u8>,
     off: &'a Offsets,
     /// wasm local index of each guest register, if the block uses it.
     local: [Option<u32>; 32],
     written: [bool; 32],
-    npc: u32,
-    tmp: u32,
     ret: u32,
+    retired: u32,
+    /// The host's linear memory is 64-bit (wasm64): addresses are i64, else i32.
+    mem64: bool,
+    nest: u32,
+    loop_nest: u32,
 }
-
-const L_CPU: u32 = 0;
-const L_PC: u32 = 1;
 
 impl Gen<'_> {
     fn op(&mut self, b: u8) {
@@ -189,6 +233,42 @@ impl Gen<'_> {
         self.c.push(opcode);
         uleb(&mut self.c, 0); // alignment hint
         uleb(&mut self.c, offset as u64);
+    }
+    /// Open a block/loop/if (empty result); returns its nest level, for `br_to`.
+    fn open(&mut self, op: u8) -> u32 {
+        self.op(op);
+        self.op(0x40);
+        self.nest += 1;
+        self.nest
+    }
+    fn close(&mut self) {
+        self.op(END);
+        self.nest -= 1;
+    }
+    /// Branch to the construct opened at `level` (its end, or its start for a loop).
+    fn br_to(&mut self, level: u32) {
+        self.op(BR);
+        uleb(&mut self.c, (self.nest - level) as u64);
+    }
+    fn br_if_to(&mut self, level: u32) {
+        self.op(BR_IF);
+        uleb(&mut self.c, (self.nest - level) as u64);
+    }
+    /// Leave the block entirely (to the epilogue).
+    fn br_exit(&mut self) {
+        self.op(BR);
+        uleb(&mut self.c, self.nest as u64);
+    }
+    /// The memory address form of the i64 on the stack.
+    fn host(&mut self) {
+        if !self.mem64 {
+            self.op(I32_WRAP);
+        }
+    }
+    /// The cpu pointer as a memory address.
+    fn cpu_addr(&mut self) {
+        self.get(L_CPU);
+        self.host();
     }
     fn reg(&mut self, r: u8) {
         if r == 0 {
@@ -216,32 +296,159 @@ impl Gen<'_> {
             self.op(I64_ADD);
         }
     }
-    /// npc = pc + at; ret = n
-    fn set_exit(&mut self, at: i64, n: usize) {
-        self.pc_plus(at);
-        self.set(self.npc);
+    /// ret = retired + n
+    fn set_ret(&mut self, n: usize) {
+        self.get(self.retired);
         self.i32c(n as i32);
+        self.op(I32_ADD);
         self.set(self.ret);
     }
-    /// After a helper call: leave the block if it reported a fault. We are `depth`
-    /// constructs deep inside the exit block (0 = directly in it).
-    fn fault_check(&mut self, at: i64, n: usize) {
-        self.get(L_CPU);
-        self.mem(I32_LOAD, self.off.fault);
-        self.op(IF);
-        self.op(0x40);
-        self.set_exit(at, n);
-        self.op(BR);
-        uleb(&mut self.c, 1);
-        self.op(END);
+    /// npc = pc + at; ret = retired + n
+    fn set_exit(&mut self, at: i64, n: usize) {
+        self.pc_plus(at);
+        self.set(L_NPC);
+        self.set_ret(n);
     }
-    /// Address operand: cpu, rs1 + imm.
-    fn addr(&mut self, rs1: u8, imm: i32) {
+    /// After a helper call: leave the block if it reported a fault.
+    fn fault_check(&mut self, at: i64, n: usize) {
+        self.cpu_addr();
+        self.mem(I32_LOAD, self.off.fault);
+        self.open(IF);
+        self.set_exit(at, n);
+        self.br_exit();
+        self.close();
+    }
+    /// va = rs1 + imm
+    fn set_va(&mut self, rs1: u8, imm: i32) {
         self.reg(rs1);
         if imm != 0 {
             self.i64c(imm as i64);
             self.op(I64_ADD);
         }
+        self.set(L_VA);
+    }
+
+    /// A guest load or store of `size` bytes at `va` (already in `L_VA`). Aligned accesses that hit
+    /// the software TLB and land in RAM are done inline; everything else (misaligned, TLB miss,
+    /// MMIO, any fault) calls the emulator's helper. A load leaves the zero-extended value in `L_TMP`.
+    fn mem_access(&mut self, store: Option<u8>, size: u32, at: i64, i: usize) {
+        let kind: u32 = if store.is_some() { 2 } else { 1 };
+        let done = self.open(BLOCK);
+        let slow = self.open(BLOCK);
+        // Misaligned: let the helper split it up.
+        if size > 1 {
+            self.get(L_VA);
+            self.i64c(size as i64 - 1);
+            self.op(I64_AND);
+            self.op(I32_WRAP);
+            self.br_if_to(slow);
+        }
+        // Translate: identity, or one probe of the direct-mapped TLB.
+        self.get(L_CTX);
+        self.i64c(-1);
+        self.op(I64_EQ);
+        self.open(IF);
+        self.get(L_VA);
+        self.set(L_PA);
+        self.op(ELSE);
+        // entry address = tlb + kind*4096 + ((va >> 12) & 255) * 16
+        self.get(L_VA);
+        self.i64c(12);
+        self.op(I64_SHR_U);
+        self.i64c(255);
+        self.op(I64_AND);
+        self.i64c(4);
+        self.op(I64_SHL);
+        self.get(L_TLB);
+        self.op(I64_ADD);
+        self.set(L_PA);
+        // entry.tag == (va >> 12) << 4 | ctx ?
+        self.get(L_PA);
+        self.host();
+        self.mem(I64_LOAD, kind * 4096);
+        self.get(L_VA);
+        self.i64c(12);
+        self.op(I64_SHR_U);
+        self.i64c(4);
+        self.op(I64_SHL);
+        self.get(L_CTX);
+        self.op(I64_OR);
+        self.op(I64_NE);
+        self.br_if_to(slow);
+        // pa = ppn << 12 | va & 0xfff
+        self.get(L_PA);
+        self.host();
+        self.mem(I64_LOAD, kind * 4096 + 8);
+        self.i64c(12);
+        self.op(I64_SHL);
+        self.get(L_VA);
+        self.i64c(0xfff);
+        self.op(I64_AND);
+        self.op(I64_OR);
+        self.set(L_PA);
+        self.close(); // if/else
+        // pa -> offset into RAM; must leave room for `size` bytes
+        self.get(L_PA);
+        self.get(L_RBASE);
+        self.op(I64_SUB);
+        self.set(L_PA);
+        self.get(L_PA);
+        self.get(L_RLEN);
+        self.i64c(size as i64 - 1);
+        self.op(I64_SUB);
+        self.op(I64_LT_U);
+        self.op(I32_EQZ);
+        self.br_if_to(slow);
+        // the access itself
+        self.get(L_RPTR);
+        self.get(L_PA);
+        self.op(I64_ADD);
+        self.host();
+        match store {
+            None => {
+                self.mem(
+                    match size {
+                        1 => I64_LOAD8_U,
+                        2 => I64_LOAD16_U,
+                        4 => I64_LOAD32_U,
+                        _ => I64_LOAD,
+                    },
+                    0,
+                );
+                self.set(L_TMP);
+            }
+            Some(rs2) => {
+                self.reg(rs2);
+                self.mem(
+                    match size {
+                        1 => I64_STORE8,
+                        2 => I64_STORE16,
+                        4 => I64_STORE32,
+                        _ => I64_STORE,
+                    },
+                    0,
+                );
+            }
+        }
+        self.br_to(done);
+        self.close(); // slow
+        // Slow path: the helper does the full translation, MMIO and fault handling.
+        self.get(L_CPU);
+        self.get(L_VA);
+        match store {
+            None => {
+                self.i32c(size as i32);
+                self.call(F_LD);
+                self.set(L_TMP);
+            }
+            Some(rs2) => {
+                self.reg(rs2);
+                self.i32c(size as i32);
+                self.call(F_ST);
+            }
+        }
+        self.fault_check(at, i);
+        self.close(); // done
     }
     fn call(&mut self, f: u32) {
         self.op(CALL);
@@ -255,8 +462,16 @@ fn reads_rs1(kind: u8) -> bool {
 fn reads_rs2(kind: u8) -> bool {
     matches!(kind, k::ADD..=k::MULW | k::SB..=k::SD | k::BEQ..=k::BGEU)
 }
+fn is_mem(kind: u8) -> bool {
+    matches!(kind, k::LB..=k::SD)
+}
 
-/// Compile `ops` (all non-slow) into a wasm module exporting `f: (i32, i64) -> i32`.
+/// Compile `ops` (all non-slow) into a wasm module exporting `f: (i64, i64, i32) -> i32`.
+///
+/// The function runs the block, keeping guest registers in locals, and returns how many ops it
+/// retired. If a conditional branch jumps back to the block's first op, that part becomes a wasm
+/// loop that keeps going while a whole further pass fits in the budget (the third argument), so
+/// instruction counts and interrupt timing stay those of the interpreter.
 pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     // Which registers does the block touch?
     let mut used = [false; 32];
@@ -270,32 +485,53 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
         used[o.rd as usize & 31] = true;
     }
     used[0] = false;
-    let mut g = Gen { c: Vec::new(), off, local: [None; 32], written: [false; 32], npc: 2, tmp: 3, ret: 0 };
-    let mut next_local = 4;
+    let mut g = Gen { c: Vec::new(), off, local: [None; 32], written: [false; 32], ret: 0, retired: 0, mem64: usize::BITS == 64, nest: 0, loop_nest: 0 };
+    let mut next_local = L_REG0;
     for r in 1..32 {
         if used[r] {
             g.local[r] = Some(next_local);
             next_local += 1;
         }
     }
-    g.ret = next_local; // the one i32 local, declared last
+    g.ret = next_local; // the i32 locals come last
+    g.retired = next_local + 1;
 
-    // Entry: bring the registers in.
+    // Byte offset of each op from the start of the block, and the loop's back edge, if any.
+    let mut ats = Vec::with_capacity(ops.len());
+    let mut at = 0i64;
+    for o in ops {
+        ats.push(at);
+        at += o.len as i64;
+    }
+    let total = at;
+    let back = ops.iter().enumerate().position(|(i, o)| matches!(o.kind, k::BEQ..=k::BGEU) && ats[i] + o.imm as i64 == 0);
+
+    // Entry: bring the registers (and, if there is memory traffic, the translation state) in.
     for r in 1..32 {
         if let Some(l) = g.local[r] {
-            g.get(L_CPU);
+            g.cpu_addr();
             g.mem(I64_LOAD, off.regs + 8 * r as u32);
             g.set(l);
         }
     }
-    g.op(BLOCK);
+    if ops.iter().any(|o| is_mem(o.kind)) {
+        for (local, field) in [(L_CTX, off.ctx), (L_TLB, off.tlb), (L_RPTR, off.ram_ptr), (L_RLEN, off.ram_len), (L_RBASE, off.ram_base)] {
+            g.cpu_addr();
+            g.mem(I64_LOAD, field);
+            g.set(local);
+        }
+    }
+    g.op(BLOCK); // the exit block: not counted in `nest`
     g.op(0x40);
 
-    let mut at = 0i64;
     let mut ended = false;
     for (i, o) in ops.iter().enumerate() {
         let imm = o.imm;
         let len = o.len as i64;
+        let at = ats[i];
+        if i == 0 && back.is_some() {
+            g.loop_nest = g.open(LOOP);
+        }
         match o.kind {
             k::ADDI | k::SLTI | k::SLTIU | k::XORI | k::ORI | k::ANDI | k::SLLI | k::SRLI | k::SRAI => {
                 g.reg(o.rs1);
@@ -390,13 +626,9 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
                     k::LW | k::LWU => 4,
                     _ => 8,
                 };
-                g.get(L_CPU);
-                g.addr(o.rs1, imm);
-                g.i32c(size);
-                g.call(F_LD);
-                g.set(g.tmp);
-                g.fault_check(at, i);
-                g.get(g.tmp);
+                g.set_va(o.rs1, imm);
+                g.mem_access(None, size, at, i);
+                g.get(L_TMP);
                 match o.kind {
                     k::LB => g.op(I64_EXT8_S),
                     k::LH => g.op(I64_EXT16_S),
@@ -412,12 +644,8 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
                     k::SW => 4,
                     _ => 8,
                 };
-                g.get(L_CPU);
-                g.addr(o.rs1, imm);
-                g.reg(o.rs2);
-                g.i32c(size);
-                g.call(F_ST);
-                g.fault_check(at, i);
+                g.set_va(o.rs1, imm);
+                g.mem_access(Some(o.rs2), size, at, i);
             }
             k::BEQ | k::BNE | k::BLT | k::BGE | k::BLTU | k::BGEU => {
                 g.reg(o.rs1);
@@ -430,12 +658,36 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
                     k::BLTU => I64_LT_U,
                     _ => I64_GE_U,
                 });
-                g.op(IF);
-                g.op(0x40);
-                g.set_exit(at + imm as i64, i + 1);
-                g.op(BR);
-                uleb(&mut g.c, 1);
-                g.op(END);
+                if back == Some(i) {
+                    // Back edge: go round again if a whole further pass fits in the budget.
+                    g.open(IF);
+                    g.get(g.retired);
+                    g.i32c(i as i32 + 1);
+                    g.op(I32_ADD);
+                    g.set(g.retired);
+                    g.get(g.retired);
+                    g.i32c(ops.len() as i32);
+                    g.op(I32_ADD);
+                    g.get(L_MAX);
+                    g.op(I32_LE_U);
+                    g.open(IF);
+                    g.br_to(g.loop_nest);
+                    g.close();
+                    // Out of budget: resume at the top of the loop.
+                    g.get(L_PC);
+                    g.set(L_NPC);
+                    g.get(g.retired);
+                    g.set(g.ret);
+                    g.br_exit();
+                    g.close();
+                    // Not taken: the loop is over.
+                    g.close(); // loop
+                } else {
+                    g.open(IF);
+                    g.set_exit(at + imm as i64, i + 1);
+                    g.br_exit();
+                    g.close();
+                }
             }
             k::JAL | k::JALR => {
                 if o.kind == k::JALR {
@@ -444,28 +696,29 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
                     g.op(I64_ADD);
                     g.i64c(-2);
                     g.op(I64_AND);
-                    g.set(g.npc);
+                    g.set(L_NPC);
                 } else {
                     g.pc_plus(at + imm as i64);
-                    g.set(g.npc);
+                    g.set(L_NPC);
                 }
                 if o.rd != 0 {
                     g.pc_plus(at + len);
                     g.put(o.rd);
                 }
-                g.i32c(i as i32 + 1);
-                g.set(g.ret);
-                g.op(BR);
-                uleb(&mut g.c, 0);
+                g.set_ret(i + 1);
+                g.br_exit();
                 ended = true;
                 break;
             }
             _ => unreachable!("slow op in a compiled block"),
         }
-        at += len;
+    }
+    if g.nest != 0 {
+        // The loop never closed (its back edge is not a conditional branch we compiled).
+        unreachable!("unbalanced nesting");
     }
     if !ended {
-        g.set_exit(at, ops.len());
+        g.set_exit(total, ops.len());
     }
     g.op(END); // exit block
 
@@ -473,13 +726,13 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     for r in 1..32 {
         if g.written[r] {
             let l = g.local[r].unwrap();
-            g.get(L_CPU);
+            g.cpu_addr();
             g.get(l);
             g.mem(I64_STORE, off.regs + 8 * r as u32);
         }
     }
-    g.get(L_CPU);
-    g.get(g.npc);
+    g.cpu_addr();
+    g.get(L_NPC);
     g.mem(I64_STORE, off.pc);
     g.get(g.ret);
     g.op(END); // function
@@ -488,19 +741,20 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     let nregs = g.local.iter().flatten().count() as u64;
     let mut body = Vec::new();
     uleb(&mut body, 2); // two local groups
-    uleb(&mut body, 2 + nregs); // npc, tmp, registers (i64)
+    uleb(&mut body, (L_REG0 - 3) as u64 + nregs); // i64: scratch + registers
     body.push(0x7e);
-    uleb(&mut body, 1); // ret (i32)
+    uleb(&mut body, 2); // i32: ret, retired
     body.push(0x7f);
     body.extend_from_slice(&g.c);
 
     let mut m = vec![0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
-    // types: 0 = (i32,i64)->i32, 1 = (i32,i64,i32)->i64, 2 = (i32,i64,i64,i32)->()
+    // types (the cpu pointer travels as i64 in every build):
+    // 0 = (i64,i64,i32)->i32, 1 = (i64,i64,i32)->i64, 2 = (i64,i64,i64,i32)->()
     let mut ty = Vec::new();
     uleb(&mut ty, 3);
-    ty.extend_from_slice(&[0x60, 2, 0x7f, 0x7e, 1, 0x7f]);
-    ty.extend_from_slice(&[0x60, 3, 0x7f, 0x7e, 0x7f, 1, 0x7e]);
-    ty.extend_from_slice(&[0x60, 4, 0x7f, 0x7e, 0x7e, 0x7f, 0]);
+    ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7f]);
+    ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7e]);
+    ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 0]);
     section(&mut m, 1, &ty);
     // imports: env.ld, env.st, env.memory
     let mut im = Vec::new();
@@ -513,7 +767,8 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     im.extend_from_slice(&[0x00, 2]);
     name(&mut im, "env");
     name(&mut im, "memory");
-    im.extend_from_slice(&[0x02, 0x00, 1]);
+    // memory limits: flag 0x04 = 64-bit memory, min 1 page
+    im.extend_from_slice(&[0x02, if g.mem64 { 0x04 } else { 0x00 }, 1]);
     section(&mut m, 2, &im);
     section(&mut m, 3, &[1, 0]); // one function of type 0
     let mut ex = Vec::new();
@@ -529,6 +784,7 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     m
 }
 
+
 // ---- the hart side ----
 
 use crate::bus::Bus;
@@ -536,9 +792,9 @@ use crate::cpu::Cpu;
 
 impl<B: Bus> Cpu<B> {
     /// Turn the JIT on. `base` is the first function-table slot the host reserved
-    /// for compiled blocks (`BLOCKS` of them). Only meaningful on wasm32.
+    /// for compiled blocks (`BLOCKS` of them). Only meaningful on wasm (32- or 64-bit).
     pub fn jit_enable(&mut self, base: usize) {
-        self.jit.enabled = cfg!(target_arch = "wasm32");
+        self.jit.enabled = cfg!(any(target_arch = "wasm32", target_arch = "wasm64"));
         self.jit.base = base;
         self.jit.outbox.clear();
         self.jit.pending.clear();
@@ -581,6 +837,11 @@ impl<B: Bus> Cpu<B> {
             regs: (&self.regs as *const _ as usize - self as *const Self as usize) as u32,
             pc: (&self.pc as *const _ as usize - self as *const Self as usize) as u32,
             fault: (&self.jit.fault as *const _ as usize - self as *const Self as usize) as u32,
+            ctx: (&self.jit.ctx as *const _ as usize - self as *const Self as usize) as u32,
+            tlb: (&self.jit.tlb as *const _ as usize - self as *const Self as usize) as u32,
+            ram_ptr: (&self.jit.ram_ptr as *const _ as usize - self as *const Self as usize) as u32,
+            ram_len: (&self.jit.ram_len as *const _ as usize - self as *const Self as usize) as u32,
+            ram_base: (&self.jit.ram_base as *const _ as usize - self as *const Self as usize) as u32,
         };
         let b = &mut self.blocks.blocks[idx];
         let n = compilable_prefix(&b.ops[..b.n as usize]);
@@ -603,16 +864,31 @@ impl<B: Bus> Cpu<B> {
         j.pending.push(Pending { idx, pa, gen, n: n as u8, bytes: bytes as u8 });
     }
 
-    /// Call the compiled code of block `idx` for a block starting at `pc`.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn jit_run(&mut self, idx: usize, pc: u64) -> u32 {
-        let f: extern "C" fn(*mut Self, u64) -> u32 = unsafe { std::mem::transmute(self.jit.base + idx) };
-        f(self as *mut Self, pc)
+    /// Call the compiled code of block `idx` for a block starting at `pc`, with room for `budget`
+    /// instructions. Returns how many it retired.
+    #[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
+    pub(crate) fn jit_run(&mut self, idx: usize, pc: u64, budget: u64) -> u32 {
+        // What the inline memory path needs. Nothing a compiled block does can change it:
+        // privilege, mstatus and satp only move on slow ops, which end the compiled part.
+        let prv = self.effective_prv(crate::cpu::Access::Load);
+        self.jit.ctx = if prv == crate::cpu::Prv::M || self.csr.satp >> 60 == 0 {
+            u64::MAX
+        } else {
+            self.translation_ctx(prv)
+        };
+        self.jit.tlb = self.tlb_addr();
+        if let Some((ram, base)) = self.bus.ram() {
+            self.jit.ram_ptr = ram.as_mut_ptr() as usize as u64;
+            self.jit.ram_len = ram.len() as u64;
+            self.jit.ram_base = base;
+        }
+        let f: extern "C" fn(u64, u64, u32) -> u32 = unsafe { std::mem::transmute(self.jit.base + idx) };
+        f(self as *mut Self as usize as u64, pc, budget.min(u32::MAX as u64) as u32)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn jit_run(&mut self, _idx: usize, _pc: u64) -> u32 {
-        unreachable!("the JIT is wasm32-only")
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
+    pub(crate) fn jit_run(&mut self, _idx: usize, _pc: u64, _budget: u64) -> u32 {
+        unreachable!("the JIT is wasm-only")
     }
 
     /// Memory helpers called from compiled code. A fault sets `jit.fault` and the

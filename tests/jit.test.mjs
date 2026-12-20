@@ -8,7 +8,8 @@ import { readFileSync, existsSync } from 'node:fs';
 import { Subimago } from '../web/machine.js';
 
 const root = new URL('..', import.meta.url).pathname;
-const wasm = readFileSync(`${root}target/wasm32-unknown-unknown/release/subimago_web.wasm`);
+const target = process.env.WASM_TARGET ?? 'wasm32-unknown-unknown'; // or wasm64-unknown-unknown
+const wasm = readFileSync(`${root}target/${target}/release/subimago_web.wasm`);
 const file = (p) => (existsSync(root + p) ? readFileSync(root + p) : null);
 const text = (b) => new TextDecoder().decode(b);
 
@@ -21,9 +22,10 @@ test('the module exports a growable function table and still needs no imports', 
   }
   const { instance } = await WebAssembly.instantiate(wasm, {});
   const t = instance.exports.__indirect_function_table;
-  const before = t.length;
-  t.grow(4);
-  assert.equal(t.length, before + 4, 'table can grow (needs --growable-table)');
+  const wide = typeof t.length === 'bigint'; // wasm64: table64, indices are BigInt
+  const before = BigInt(t.length);
+  t.grow(wide ? 4n : 4);
+  assert.equal(BigInt(t.length), before + 4n, 'table can grow (needs --growable-table)');
 });
 
 test('a hot bare-metal loop gives identical results with the JIT', async (t) => {

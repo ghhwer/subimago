@@ -202,6 +202,11 @@ impl<B: Bus> Cpu<B> {
     /// Deliver a synchronous exception or an interrupt. `pc` must still be the
     /// address of the faulting (or next, for interrupts) instruction.
     pub(crate) fn take_trap(&mut self, cause: u64, tval: u64, interrupt: bool) {
+        if interrupt {
+            self.stats.interrupts += 1;
+        } else {
+            self.stats.exceptions += 1;
+        }
         let full = if interrupt { cause | 1 << 63 } else { cause };
         let deleg = if interrupt { self.csr.mideleg } else { self.csr.medeleg };
         self.reservation = None;

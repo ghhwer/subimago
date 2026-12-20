@@ -7,7 +7,8 @@ import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { Subimago } from '../web/machine.js';
 
 const root = new URL('..', import.meta.url).pathname;
-const wasm = readFileSync(`${root}target/wasm32-unknown-unknown/release/subimago_web.wasm`);
+const target = process.env.WASM_TARGET ?? 'wasm32-unknown-unknown'; // or wasm64-unknown-unknown
+const wasm = readFileSync(`${root}target/${target}/release/subimago_web.wasm`);
 const prog = (n) => {
   const p = `${root}image/cache/baremetal/${n}.bin`;
   return existsSync(p) ? readFileSync(p) : null;
@@ -247,4 +248,26 @@ test('layer data streams lazily: boot needs only the chunks the guest touches', 
   };
   run2();
   assert.match(out, /rc-\d+-x/);
+});
+
+test('guest RAM beyond the build\'s address space is refused, not silently truncated', async () => {
+  const sm = await Subimago.load(wasm);
+  if (sm.bits === 32) {
+    assert.throws(() => sm.create({ ramMib: 5120 }), /64-bit module/);
+  } else {
+    assert.doesNotThrow(() => sm.create({ ramMib: 5120 })); // 5 GiB: only possible with memory64
+  }
+});
+
+test('telemetry totals count what the machine did', async () => {
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 16 });
+  sm.loadFlat(readFileSync(`${root}image/cache/baremetal/hello.bin`));
+  const before = sm.stats();
+  sm.run(1_000_000);
+  const after = sm.stats();
+  assert.equal(before.decodes, 0);
+  assert.ok(after.decodes > 0 && after.blocksLive > 0, JSON.stringify(after));
+  assert.ok(after.blockCacheBytes > 1 << 20);
+  assert.equal(after.jitEntries, 0, 'no JIT was enabled');
+  assert.ok(sm.ramWords().length === (16 << 20) / 4);
 });

@@ -49,8 +49,25 @@ impl Exception {
 
 type R<T> = Result<T, Exception>;
 
+/// Running totals since reset, for telemetry. Cheap to keep: all but the two `jit_` counters
+/// are on paths that are already slow.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Calls into compiled blocks, and the instructions they retired.
+    pub jit_entries: u64,
+    pub jit_instr: u64,
+    /// Blocks decoded (block-cache misses) and whole-cache flushes.
+    pub decodes: u64,
+    pub flushes: u64,
+    /// Page-table walks (software TLB misses).
+    pub tlb_misses: u64,
+    pub exceptions: u64,
+    pub interrupts: u64,
+}
+
 /// RV64IMAFDC hart with M/S/U privilege and Sv39.
 pub struct Cpu<B: Bus> {
+    pub stats: Stats,
     pub regs: [u64; 32],
     /// FP registers; singles are NaN-boxed in the low 32 bits.
     pub fregs: [u64; 32],
@@ -80,13 +97,19 @@ fn sext32(v: u32) -> u64 {
 
 impl<B: Bus> Cpu<B> {
     pub fn new(bus: B, pc: u64) -> Self {
-        Self { regs: [0; 32], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), jit: crate::jit::Jit::new(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
+        Self { regs: [0; 32], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), jit: crate::jit::Jit::new(), stats: Stats::default(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
+    }
+
+    /// Telemetry for an embedder. `blocks_valid`, `blocks_compiled` and `block_cache_bytes`.
+    pub fn block_cache_usage(&self) -> (usize, usize, usize) {
+        self.blocks.usage()
     }
 
     /// Drop all cached translations (an embedder acting as firmware needs this for SBI fences).
     pub fn flush_tlb(&mut self) {
         self.tlb.flush();
         self.blocks.flush(); // SBI fences include remote fence.i
+        self.stats.flushes += 1;
     }
 
     fn set(&mut self, rd: usize, v: u64) {
@@ -388,6 +411,7 @@ impl<B: Bus> Cpu<B> {
                 // FENCE is a no-op (single hart); FENCE.I drops the decoded blocks.
                 if f3 == 1 {
                     self.blocks.flush();
+                    self.stats.flushes += 1;
                 }
             }
             0x73 => {

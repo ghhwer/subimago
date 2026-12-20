@@ -21,7 +21,7 @@ use crate::cpu::{Access, Cpu};
 use crate::rvc;
 
 pub(crate) const MAX_OPS: usize = 32;
-pub(crate) const BLOCKS: usize = 8192;
+pub(crate) const BLOCKS: usize = 32768;
 
 /// Op kinds with a dedicated fast path; everything else is `SLOW` and goes
 /// through `Cpu::execute`. Branches and stores have `rd == 0` so the common
@@ -220,6 +220,15 @@ impl BlockCache {
         let empty = Block { gen: 0, pa: 0, n: 0, ops: [NOP; MAX_OPS], hot: 0, jit_n: 0, jit_bytes: 0, queued: false };
         Self { gen: 1, blocks: vec![empty; BLOCKS] }
     }
+    /// (live blocks, of which compiled, bytes the cache occupies)
+    pub(crate) fn usage(&self) -> (usize, usize, usize) {
+        let (mut live, mut compiled) = (0, 0);
+        for b in self.blocks.iter().filter(|b| b.gen == self.gen) {
+            live += 1;
+            compiled += (b.jit_n != 0) as usize;
+        }
+        (live, compiled, self.blocks.len() * core::mem::size_of::<Block>())
+    }
     /// Forget every block (O(1): the generation no longer matches).
     pub(crate) fn flush(&mut self) {
         self.gen = self.gen.wrapping_add(1);
@@ -313,8 +322,10 @@ impl<B: Bus> Cpu<B> {
                 // Only run compiled code for a whole prefix, so budgets behave as in the interpreter.
                 if max >= blk.jit_n as u64 {
                     let jn = blk.jit_n as usize;
-                    let ret = self.jit_run(idx, pc) as usize;
+                    let ret = self.jit_run(idx, pc, max) as usize;
                     self.csr.instret = self.csr.instret.wrapping_add(ret as u64);
+                    self.stats.jit_entries += 1;
+                    self.stats.jit_instr += ret as u64;
                     if self.jit.fault != 0 {
                         self.jit.fault = 0;
                         let e = self.jit.exc;
@@ -322,9 +333,9 @@ impl<B: Bus> Cpu<B> {
                         self.take_trap(e.cause, e.tval, false);
                         return (ret as u64 + 1, false);
                     }
-                    // `ret == jn` is also what a taken branch at the last compiled op returns, so
-                    // check where the pc ended up.
-                    if ret < jn || jn == n as usize || self.pc != pc.wrapping_add(self.blocks.blocks[idx].jit_bytes as u64) {
+                    // Carry on in the interpreter only if the compiled part ran exactly once, start to
+                    // end. A taken branch out of it, or a loop that went round, leaves it elsewhere.
+                    if ret != jn || jn == n as usize || self.pc != pc.wrapping_add(self.blocks.blocks[idx].jit_bytes as u64) {
                         return (ret as u64, true);
                     }
                     // Compiled prefix ran to its end: the interpreter carries on.
@@ -518,6 +529,7 @@ impl<B: Bus> Cpu<B> {
                 break;
             }
         }
+        self.stats.decodes += 1;
         let b = &mut self.blocks.blocks[idx];
         b.gen = self.blocks.gen;
         b.pa = pa;

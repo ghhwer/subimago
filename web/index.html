@@ -23,8 +23,16 @@
   main { flex: 1; min-height: 0; display: flex; }
   #termwrap { flex: 1; min-width: 0; padding: .6rem; }
   #term { height: 100%; }
+  #features { display: flex; flex-wrap: wrap; gap: .35rem; padding: .35rem 1rem; background: var(--bg); border-bottom: 1px solid var(--line); font: 11px ui-monospace, monospace; }
+  .chip { display: inline-flex; gap: .4rem; border: 1px solid var(--line); border-radius: 999px; padding: .1rem .55rem; color: var(--dim); }
+  .chip b { color: var(--fg); font-weight: 600; }
+  .chip.on { border-color: #2ea04366; } .chip.on b { color: #3fb950; }
+  .chip.off { border-color: #d2992266; } .chip.off b { color: #d29922; }
+  .chip.bad { border-color: #f8514966; } .chip.bad b { color: #ff7b72; }
   subimago-layers { width: 26rem; max-width: 45vw; }
   subimago-layers[hidden] { display: none; }
+  subimago-telemetry { width: 24rem; max-width: 40vw; }
+  subimago-telemetry[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -34,15 +42,18 @@
   <button id="demo" class="secondary" title="A tiny bare-metal program that prints to the UART">Demo</button>
   <button id="stop" class="secondary" disabled>Stop</button>
   <button id="layerstoggle" class="secondary" title="Layer stack, file browser and pending changes">Layers</button>
+  <button id="machinetoggle" class="secondary" title="CPU time, memory, caches, JIT and disk streaming, live">Machine</button>
   <button id="commit" class="secondary" disabled title="Save what the guest changed on disk as a new layer">Commit layer</button>
   <label>kernel <input id="kernel" type="file"></label>
   <label>initramfs <input id="initrd" type="file"></label>
   <label>cmdline <input id="cmdline" type="text" value="console=ttyS0 earlycon=sbi panic=-1 rdinit=/init"></label>
   <span id="status">idle</span>
 </header>
+<div id="features" aria-label="what this page is running"></div>
 <main>
   <div id="termwrap"><div id="term"></div></div>
   <subimago-layers id="layers"></subimago-layers>
+  <subimago-telemetry id="machine" hidden></subimago-telemetry>
 </main>
 <script src="vendor/xterm/xterm.js"></script>
 <script src="vendor/xterm/addon-fit.js"></script>

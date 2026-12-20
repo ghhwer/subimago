@@ -98,7 +98,7 @@ for tests). `Cpu::step_block` is what the machine runs:
   calls the full `execute`. Coherency follows the architecture: blocks drop on
   `fence.i` and SBI fences, not on ordinary stores. Interrupts are checked
   between blocks (at most 32 instructions late).
-- **Wasm JIT** (`crates/core/src/jit.rs`, wasm32 only): WebAssembly cannot
+- **Wasm JIT** (`crates/core/src/jit.rs`, wasm only): WebAssembly cannot
   patch its own code, so the emulator *writes* a wasm module for a hot block
   (1000 hits) into an outbox, and the host compiles it between `run()` slices
   and puts the function in the emulator's own exported function table
@@ -107,16 +107,45 @@ for tests). `Cpu::step_block` is what the machine runs:
   emulator's memory and two helpers (`sm_jit_ld`/`sm_jit_st`) so the MMU, MMIO
   and faults behave exactly as in the interpreter. Compiled blocks keep guest
   registers in wasm locals, write back on every exit and are position
-  independent (pc is an argument). Only the leading run of fast ops is
-  compiled; the interpreter carries on from the first slow op. JS enables it
-  with `Subimago.enableJit()` (the page does, `?nojit` turns it off).
+  independent (pc is an argument). Aligned loads and stores probe the
+  emulator's software TLB and touch RAM inline (the layout is `repr(C)` and
+  the per-call translation context is handed over in `Jit`); misaligned,
+  TLB-miss, MMIO and faulting accesses call the helpers. A block whose
+  conditional branch jumps back to its own first op becomes a wasm `loop`
+  that runs while a whole further pass fits in the instruction budget, so
+  counts and interrupt timing stay the interpreter's. Only the leading run of
+  fast ops is compiled; the interpreter carries on from the first slow op.
+  JS enables it with `Subimago.enableJit()` (the page does, `?nojit` turns it
+  off).
+- **32- and 64-bit builds.** The same source builds for `wasm32` and for
+  `wasm64` (memory64, tier-3 Rust target: `make web` needs the `rust-src`
+  component and skips it with a note otherwise). The wasm64 build lets guest
+  RAM exceed 4 GiB (`sm_create` refuses a size the build cannot address
+  rather than wrapping). Every integer crossing the JS boundary is 64-bit in
+  both builds, so JS sees one ABI (BigInt); `web/machine.js` adapts it to
+  numbers. The page loads `subimago64.wasm` when `hasMemory64()` and falls
+  back to `subimago.wasm` (`?wasm32` forces that). The tests run against both
+  (`WASM_TARGET=wasm64-unknown-unknown`).
 
-Measured (Node 25, this machine): cold Linux boot is about break-even, because
-boot is mostly cold code, MMIO and traps; a hot ALU loop goes 144 → 246 MIPS
-and a mixed kernel+userland `sha256sum` 109 → 130 MIPS. Known limits, in order
-of likely payoff: every load/store still calls a helper (no inline TLB), each
-block returns to the dispatcher instead of looping or linking inside wasm,
-and each block is its own module (instantiation is the main cost on cold code).
+Measured (Node 25, this machine, wasm32 / wasm64), interpreter → JIT: cold
+Linux boot 92 → 95 / 81 → 81 MIPS (mostly cold code, MMIO and traps); a hot ALU
+loop 147 → 836 / 125 → 694; a mixed kernel+userland `sha256sum` 118 → 193 /
+108 → 156. wasm64 runs about 15% slower than wasm32 (explicit bounds checks
+instead of guard pages), so it is the choice when you need the RAM, not for
+speed. The block cache is 32768 entries: at 8192, hot blocks evicted each other
+and lost their hit counts and compiled code. Known limits: each block still
+returns to the dispatcher instead of linking to its successor inside wasm, the
+fast ops behind a slow op in a block are interpreted (about 9% of
+`sha256sum`), and each block is its own module.
+
+## Seeing inside
+
+The page's Machine panel (`web/telemetry-panel.js`) shows the running totals the
+emulator keeps (`Cpu::stats`, `P9Stats`, `sm_stats`), how the worker's time
+splits between guest code, module installs, disk waits, idle and overhead, a
+map of which guest RAM pages hold data (scanned a slice at a time), and the
+layer downloads. The worker samples twice a second, only while the panel is
+open.
 
 ## Why our own core
 

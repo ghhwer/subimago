@@ -30,34 +30,50 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
-unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
-    if len == 0 { &[] } else { std::slice::from_raw_parts(ptr, len) }
+// Every integer crossing the boundary is 64-bit, whatever the build's pointer width, so the
+// wasm32 and wasm64 modules look identical to JS (which sees BigInts; web/machine.js adapts).
+
+fn ptr(p: u64) -> *const u8 {
+    p as usize as *const u8
 }
 
-fn fail(st: &mut State, msg: impl Into<String>) -> i32 {
+unsafe fn bytes<'a>(p: u64, len: u64) -> &'a [u8] {
+    if len == 0 { &[] } else { std::slice::from_raw_parts(ptr(p), len as usize) }
+}
+
+fn fail(st: &mut State, msg: impl Into<String>) -> i64 {
     st.err = msg.into();
     -1
 }
 
+/// Pointer width of this build in bits (32 or 64).
+#[no_mangle]
+pub extern "C" fn sm_ptr_bits() -> u64 {
+    usize::BITS as u64
+}
+
 /// Allocate `len` bytes in wasm memory for JS to fill.
 #[no_mangle]
-pub extern "C" fn sm_alloc(len: usize) -> *mut u8 {
-    Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8
+pub extern "C" fn sm_alloc(len: u64) -> u64 {
+    Box::into_raw(vec![0u8; len as usize].into_boxed_slice()) as *mut u8 as usize as u64
 }
 
 /// # Safety
 /// `ptr`/`len` must come from a matching `sm_alloc`.
 #[no_mangle]
-pub unsafe extern "C" fn sm_free(ptr: *mut u8, len: usize) {
-    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
+pub unsafe extern "C" fn sm_free(ptr: u64, len: u64) {
+    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr as usize as *mut u8, len as usize)));
 }
 
 /// Create (or replace) the machine. `sbi` != 0: act as firmware for an S-mode
 /// guest (Linux). `sbi` == 0: bare M-mode. `fast_forward` != 0: skip idle time
 /// instantly instead of reporting it via `sm_run` = 4.
 #[no_mangle]
-pub extern "C" fn sm_create(ram_mib: u32, sbi: u32, fast_forward: u32) -> i32 {
+pub extern "C" fn sm_create(ram_mib: u64, sbi: u64, fast_forward: u64) -> i64 {
     with(|st| {
+        if ram_mib.checked_mul(1 << 20).and_then(|b| usize::try_from(b).ok()).is_none() {
+            return fail(st, format!("{ram_mib} MiB of guest RAM does not fit this {}-bit build; use the 64-bit module", usize::BITS));
+        }
         st.machine = Some(Machine::new(MachineConfig {
             ram_mib: ram_mib as usize,
             sbi: sbi != 0,
@@ -75,7 +91,7 @@ pub extern "C" fn sm_create(ram_mib: u32, sbi: u32, fast_forward: u32) -> i32 {
 /// # Safety
 /// All pointers must be valid for their lengths.
 #[no_mangle]
-pub unsafe extern "C" fn sm_boot_linux(k: *const u8, klen: usize, i: *const u8, ilen: usize, c: *const u8, clen: usize) -> i32 {
+pub unsafe extern "C" fn sm_boot_linux(k: u64, klen: u64, i: u64, ilen: u64, c: u64, clen: u64) -> i64 {
     let (kernel, initrd, cmd) = (bytes(k, klen), bytes(i, ilen), String::from_utf8_lossy(bytes(c, clen)).into_owned());
     with(|st| {
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
@@ -92,7 +108,7 @@ pub unsafe extern "C" fn sm_boot_linux(k: *const u8, klen: usize, i: *const u8, 
 /// # Safety
 /// `ptr` must be valid for `len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn sm_load_flat(ptr: *const u8, len: usize, supervisor: u32) -> i32 {
+pub unsafe extern "C" fn sm_load_flat(ptr: u64, len: u64, supervisor: u64) -> i64 {
     let data = bytes(ptr, len);
     with(|st| {
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
@@ -111,7 +127,7 @@ pub unsafe extern "C" fn sm_load_flat(ptr: *const u8, len: usize, supervisor: u3
 /// 5 the guest filesystem needs chunks (`sm_fs_wanted`, then `sm_store_put`, then `sm_fs_resume`),
 /// -1 error.
 #[no_mangle]
-pub extern "C" fn sm_run(budget: u32) -> i32 {
+pub extern "C" fn sm_run(budget: u64) -> i64 {
     with(|st| {
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
         let stop = m.run(budget as u64);
@@ -136,7 +152,7 @@ pub extern "C" fn sm_run(budget: u32) -> i32 {
 /// # Safety
 /// `ptr` must be valid for `len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn sm_push_input(ptr: *const u8, len: usize) {
+pub unsafe extern "C" fn sm_push_input(ptr: u64, len: u64) {
     let data = bytes(ptr, len);
     with(|st| {
         if let Some(m) = st.machine.as_mut() {
@@ -147,13 +163,13 @@ pub unsafe extern "C" fn sm_push_input(ptr: *const u8, len: usize) {
 
 /// Length of pending console output; read it at `sm_output_ptr`, then `sm_output_clear`.
 #[no_mangle]
-pub extern "C" fn sm_output_len() -> usize {
-    with(|st| st.out.len())
+pub extern "C" fn sm_output_len() -> u64 {
+    with(|st| st.out.len() as u64)
 }
 
 #[no_mangle]
-pub extern "C" fn sm_output_ptr() -> *const u8 {
-    with(|st| st.out.as_ptr())
+pub extern "C" fn sm_output_ptr() -> u64 {
+    with(|st| st.out.as_ptr() as usize as u64)
 }
 
 #[no_mangle]
@@ -162,8 +178,8 @@ pub extern "C" fn sm_output_clear() {
 }
 
 #[no_mangle]
-pub extern "C" fn sm_exit_code() -> i32 {
-    with(|st| st.exit_code)
+pub extern "C" fn sm_exit_code() -> i64 {
+    with(|st| st.exit_code as i64)
 }
 
 /// Ticks (10 MHz) the guest wants to sleep, after `sm_run` returned 4.
@@ -196,12 +212,12 @@ pub extern "C" fn sm_instret() -> u64 {
 // The module it compiles imports `env.memory`, `env.ld` and `env.st` (the two helpers below).
 
 #[no_mangle]
-pub extern "C" fn sm_jit_slots() -> u32 {
-    Cpu::<Soc>::jit_slots() as u32
+pub extern "C" fn sm_jit_slots() -> u64 {
+    Cpu::<Soc>::jit_slots() as u64
 }
 
 #[no_mangle]
-pub extern "C" fn sm_jit_enable(base: u32) -> i32 {
+pub extern "C" fn sm_jit_enable(base: u64) -> i64 {
     with(|st| match st.machine.as_mut() {
         Some(m) => {
             m.cpu.jit_enable(base as usize);
@@ -212,13 +228,13 @@ pub extern "C" fn sm_jit_enable(base: u32) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn sm_jit_outbox_ptr() -> *const u8 {
-    with(|st| st.machine.as_ref().map_or(std::ptr::null(), |m| m.cpu.jit_outbox().as_ptr()))
+pub extern "C" fn sm_jit_outbox_ptr() -> u64 {
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.jit_outbox().as_ptr() as usize as u64))
 }
 
 #[no_mangle]
-pub extern "C" fn sm_jit_outbox_len() -> usize {
-    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.jit_outbox().len()))
+pub extern "C" fn sm_jit_outbox_len() -> u64 {
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.jit_outbox().len() as u64))
 }
 
 #[no_mangle]
@@ -235,20 +251,20 @@ pub extern "C" fn sm_jit_ack() {
 /// # Safety
 /// `cpu` is the hart pointer the emulator itself passed to the compiled function.
 #[no_mangle]
-pub unsafe extern "C" fn sm_jit_ld(cpu: *mut Cpu<Soc>, addr: u64, size: u32) -> u64 {
-    (*cpu).jit_load(addr, size)
+pub unsafe extern "C" fn sm_jit_ld(cpu: u64, addr: u64, size: u32) -> u64 {
+    (*(cpu as usize as *mut Cpu<Soc>)).jit_load(addr, size)
 }
 
 /// # Safety
 /// As for `sm_jit_ld`.
 #[no_mangle]
-pub unsafe extern "C" fn sm_jit_st(cpu: *mut Cpu<Soc>, addr: u64, val: u64, size: u32) {
-    (*cpu).jit_store(addr, val, size)
+pub unsafe extern "C" fn sm_jit_st(cpu: u64, addr: u64, val: u64, size: u32) {
+    (*(cpu as usize as *mut Cpu<Soc>)).jit_store(addr, val, size)
 }
 
 /// Hits before a block is compiled (tuning).
 #[no_mangle]
-pub extern "C" fn sm_jit_threshold(n: u32) {
+pub extern "C" fn sm_jit_threshold(n: u64) {
     with(|st| {
         if let Some(m) = st.machine.as_mut() {
             m.cpu.jit_set_threshold(n.min(65535) as u16);
@@ -258,13 +274,13 @@ pub extern "C" fn sm_jit_threshold(n: u32) {
 
 /// Where guest RAM lives in wasm memory, and how big it is (differential tests).
 #[no_mangle]
-pub extern "C" fn sm_ram_ptr() -> *const u8 {
-    with(|st| st.machine.as_ref().map_or(std::ptr::null(), |m| m.cpu.bus.ram.as_ptr()))
+pub extern "C" fn sm_ram_ptr() -> u64 {
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.bus.ram.as_ptr() as usize as u64))
 }
 
 #[no_mangle]
-pub extern "C" fn sm_ram_len() -> usize {
-    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.bus.ram.len()))
+pub extern "C" fn sm_ram_len() -> u64 {
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.bus.ram.len() as u64))
 }
 
 /// Program counter (debugging and differential tests).
@@ -275,18 +291,18 @@ pub extern "C" fn sm_pc() -> u64 {
 
 /// Integer register `i` (0..31); out of range reads as 0.
 #[no_mangle]
-pub extern "C" fn sm_reg(i: u32) -> u64 {
+pub extern "C" fn sm_reg(i: u64) -> u64 {
     with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.regs.get(i as usize).copied().unwrap_or(0)))
 }
 
 #[no_mangle]
-pub extern "C" fn sm_error_len() -> usize {
-    with(|st| st.err.len())
+pub extern "C" fn sm_error_len() -> u64 {
+    with(|st| st.err.len() as u64)
 }
 
 #[no_mangle]
-pub extern "C" fn sm_error_ptr() -> *const u8 {
-    with(|st| st.err.as_ptr())
+pub extern "C" fn sm_error_ptr() -> u64 {
+    with(|st| st.err.as_ptr() as usize as u64)
 }
 
 // ---- guest filesystem (layered, over virtio-9p) ----
@@ -295,8 +311,8 @@ pub extern "C" fn sm_error_ptr() -> *const u8 {
 // stack by digest, and after the guest has run can commit its changes as a new
 // layer and read the new blobs back out. Digests are always 32 raw bytes.
 
-unsafe fn digests(ptr: *const u8, n: usize) -> Vec<Digest> {
-    let b = bytes(ptr, n * 32);
+unsafe fn digests(p: u64, n: u64) -> Vec<Digest> {
+    let b = bytes(p, n * 32);
     b.chunks(32).map(|c| c.try_into().unwrap()).collect()
 }
 
@@ -306,7 +322,7 @@ unsafe fn digests(ptr: *const u8, n: usize) -> Vec<Digest> {
 /// # Safety
 /// `ptr` must be valid for `len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn sm_store_put(ptr: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn sm_store_put(ptr: u64, len: u64) -> i64 {
     let data = bytes(ptr, len);
     with(|st| {
         st.ret = st.store.put(data).to_vec();
@@ -319,7 +335,7 @@ pub unsafe extern "C" fn sm_store_put(ptr: *const u8, len: usize) -> i32 {
 /// # Safety
 /// `digest` must point at 32 bytes.
 #[no_mangle]
-pub unsafe extern "C" fn sm_store_get(digest: *const u8) -> i64 {
+pub unsafe extern "C" fn sm_store_get(digest: u64) -> i64 {
     let d = unsafe { digests(digest, 1)[0] };
     with(|st| match st.store.get(&d) {
         Some(b) => {
@@ -332,10 +348,10 @@ pub unsafe extern "C" fn sm_store_get(digest: *const u8) -> i64 {
 
 /// Put every digest in the store into the return buffer (32 bytes each).
 #[no_mangle]
-pub extern "C" fn sm_store_list() -> usize {
+pub extern "C" fn sm_store_list() -> u64 {
     with(|st| {
         st.ret = st.store.digests().concat();
-        st.ret.len() / 32
+        (st.ret.len() / 32) as u64
     })
 }
 
@@ -345,7 +361,7 @@ pub extern "C" fn sm_store_list() -> usize {
 /// # Safety
 /// `base` must point at 32 bytes and `layers` at `32 * n`.
 #[no_mangle]
-pub unsafe extern "C" fn sm_attach_fs(base: *const u8, layers: *const u8, n: usize) -> i32 {
+pub unsafe extern "C" fn sm_attach_fs(base: u64, layers: u64, n: u64) -> i64 {
     let (base, layers) = (digests(base, 1)[0], digests(layers, n));
     with(|st| {
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
@@ -362,10 +378,10 @@ pub unsafe extern "C" fn sm_attach_fs(base: *const u8, layers: *const u8, n: usi
 /// The guest is blocked on these chunks (digests, 32 bytes each, in the return buffer): fetch them
 /// from the layer store, `sm_store_put` each, then `sm_fs_resume`. Returns the count.
 #[no_mangle]
-pub extern "C" fn sm_fs_wanted() -> usize {
+pub extern "C" fn sm_fs_wanted() -> u64 {
     with(|st| {
         st.ret = st.machine.as_mut().map(|m| m.fs_wanted()).unwrap_or_default().concat();
-        st.ret.len() / 32
+        (st.ret.len() / 32) as u64
     })
 }
 
@@ -374,7 +390,7 @@ pub extern "C" fn sm_fs_wanted() -> usize {
 /// # Safety
 /// `digest` must point at 32 bytes.
 #[no_mangle]
-pub unsafe extern "C" fn sm_fs_fail(digest: *const u8) {
+pub unsafe extern "C" fn sm_fs_fail(digest: u64) {
     let d = digests(digest, 1)[0];
     with(|st| {
         if let Some(fs) = st.machine.as_mut().and_then(|m| m.fs_mut()) {
@@ -396,7 +412,7 @@ pub extern "C" fn sm_fs_resume() {
 /// Make the store lazy: missing chunks park the guest and are requested via `sm_fs_wanted`
 /// instead of failing. Manifests must still be present at `sm_attach_fs`.
 #[no_mangle]
-pub extern "C" fn sm_store_lazy(on: u32) {
+pub extern "C" fn sm_store_lazy(on: u64) {
     with(|st| st.store.set_lazy(on != 0))
 }
 
@@ -406,7 +422,7 @@ pub extern "C" fn sm_store_lazy(on: u32) {
 /// # Safety
 /// `base` must point at 32 bytes and `layers` at `32 * n`.
 #[no_mangle]
-pub unsafe extern "C" fn sm_check_stack(base: *const u8, layers: *const u8, n: usize) -> i32 {
+pub unsafe extern "C" fn sm_check_stack(base: u64, layers: u64, n: u64) -> i64 {
     let (base, layers) = (digests(base, 1)[0], digests(layers, n));
     with(|st| {
         st.ret = subimago_machine::vfs::check::check_stack(&*st.store, &base, &layers, &Limits::default()).to_text().into_bytes();
@@ -416,7 +432,7 @@ pub unsafe extern "C" fn sm_check_stack(base: *const u8, layers: *const u8, n: u
 
 /// What a commit would contain right now, without committing: lines `A|M|D <TAB> size <TAB> path`.
 #[no_mangle]
-pub extern "C" fn sm_fs_changes() -> i32 {
+pub extern "C" fn sm_fs_changes() -> i64 {
     with(|st| {
         let Some(fs) = st.machine.as_mut().and_then(|m| m.fs_mut()) else { return fail(st, "no filesystem attached") };
         let mut out = String::new();
@@ -431,7 +447,7 @@ pub extern "C" fn sm_fs_changes() -> i32 {
 /// Commit the guest's changes as a new layer. 1: done, digest in the return buffer;
 /// 0: nothing changed; -1: error.
 #[no_mangle]
-pub extern "C" fn sm_commit() -> i32 {
+pub extern "C" fn sm_commit() -> i64 {
     with(|st| {
         let Some(fs) = st.machine.as_mut().and_then(|m| m.fs_mut()) else { return fail(st, "no filesystem attached") };
         match fs.commit() {
@@ -446,11 +462,43 @@ pub extern "C" fn sm_commit() -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn sm_ret_ptr() -> *const u8 {
-    with(|st| st.ret.as_ptr())
+pub extern "C" fn sm_ret_ptr() -> u64 {
+    with(|st| st.ret.as_ptr() as usize as u64)
 }
 
 #[no_mangle]
-pub extern "C" fn sm_ret_len() -> usize {
-    with(|st| st.ret.len())
+pub extern "C" fn sm_ret_len() -> u64 {
+    with(|st| st.ret.len() as u64)
+}
+
+/// Telemetry: little-endian u64 totals in the return buffer (`sm_ret_ptr`), in the order of
+/// `STAT_NAMES` in web/machine.js. Returns how many.
+#[no_mangle]
+pub extern "C" fn sm_stats() -> u64 {
+    with(|st| {
+        let Some(m) = st.machine.as_ref() else { return 0 };
+        let s = m.cpu.stats;
+        let (live, compiled, cache_bytes) = m.cpu.block_cache_usage();
+        let p9 = m.fs_stats().unwrap_or_default();
+        let v = [
+            s.jit_entries,
+            s.jit_instr,
+            s.decodes,
+            s.flushes,
+            s.tlb_misses,
+            s.exceptions,
+            s.interrupts,
+            live as u64,
+            compiled as u64,
+            cache_bytes as u64,
+            p9.requests,
+            p9.read_bytes,
+            p9.write_bytes,
+            p9.waits,
+            st.store.len() as u64,
+            st.store.bytes(),
+        ];
+        st.ret = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        v.len() as u64
+    })
 }
