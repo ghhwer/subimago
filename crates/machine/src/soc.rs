@@ -1,6 +1,6 @@
 //! The physical address map (QEMU `virt`-like) and the bus the CPU sees.
 
-use crate::{clint::Clint, plic::Plic, uart::Uart, virtio::Virtio9p};
+use crate::{clint::Clint, plic::Plic, uart::Uart, virtio::Virtio9p, virtio_net::VirtioNet};
 use subimago_core::{Bus, BusError};
 
 pub const RAM_BASE: u64 = 0x8000_0000;
@@ -15,6 +15,8 @@ pub const UART_IRQ: usize = 10;
 pub const VIRTIO_BASE: u64 = 0x1000_1000;
 pub const VIRTIO_SIZE: u64 = 0x1000;
 pub const VIRTIO_IRQ: usize = 1;
+pub const NET_BASE: u64 = 0x1000_2000;
+pub const NET_IRQ: usize = 2;
 
 pub struct Soc {
     pub ram: Vec<u8>,
@@ -23,13 +25,15 @@ pub struct Soc {
     pub uart: Uart,
     /// The guest filesystem device, if one is attached.
     pub virtio: Option<Virtio9p>,
+    /// The network card, if the guest has one.
+    pub net: Option<VirtioNet>,
     /// Set when the guest writes the test-finisher (bare-metal tests).
     pub exit: Option<i32>,
 }
 
 impl Soc {
     pub fn new(ram_bytes: usize) -> Self {
-        Self { ram: vec![0; ram_bytes], clint: Clint::default(), plic: Plic::default(), uart: Uart::default(), virtio: None, exit: None }
+        Self { ram: vec![0; ram_bytes], clint: Clint::default(), plic: Plic::default(), uart: Uart::default(), virtio: None, net: None, exit: None }
     }
 
     pub fn ram_end(&self) -> u64 {
@@ -40,6 +44,13 @@ impl Soc {
     pub fn service_virtio(&mut self, now_secs: u64) {
         if let Some(v) = self.virtio.as_mut() {
             v.service(&mut self.ram, RAM_BASE, now_secs);
+        }
+    }
+
+    /// Move frames between the guest's network card and the gateway.
+    pub fn service_net(&mut self, now_us: u64) {
+        if let Some(n) = self.net.as_mut() {
+            n.service(&mut self.ram, RAM_BASE, now_us);
         }
     }
 
@@ -80,6 +91,8 @@ impl Bus for Soc {
             Ok(self.uart.read(o))
         } else if let Some(o) = within(addr, VIRTIO_BASE, VIRTIO_SIZE) {
             Ok(self.virtio.as_mut().map_or(0, |v| v.read(o, size)))
+        } else if let Some(o) = within(addr, NET_BASE, VIRTIO_SIZE) {
+            Ok(self.net.as_mut().map_or(0, |v| v.read(o, size)))
         } else if within(addr, FINISHER_BASE, 0x1000).is_some() {
             Ok(0)
         } else {
@@ -108,6 +121,10 @@ impl Bus for Soc {
             self.uart.write(o, v);
         } else if let Some(o) = within(addr, VIRTIO_BASE, VIRTIO_SIZE) {
             if let Some(dev) = self.virtio.as_mut() {
+                dev.write(o, size, v);
+            }
+        } else if let Some(o) = within(addr, NET_BASE, VIRTIO_SIZE) {
+            if let Some(dev) = self.net.as_mut() {
                 dev.write(o, size, v);
             }
         } else if within(addr, FINISHER_BASE, 0x1000).is_some() {

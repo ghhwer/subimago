@@ -88,6 +88,10 @@ pub struct DtbConfig<'a> {
     pub timebase_hz: u32,
     /// Add the virtio-mmio node for the 9p filesystem device.
     pub virtio_9p: bool,
+    /// Add the virtio-mmio node for the network card.
+    pub virtio_net: bool,
+    /// Randomness for the guest's pool, or empty.
+    pub rng_seed: &'a [u8],
 }
 
 fn hi(v: u64) -> u32 { (v >> 32) as u32 }
@@ -106,6 +110,9 @@ pub fn build(c: &DtbConfig) -> Vec<u8> {
     f.begin("chosen");
     f.str("bootargs", c.cmdline);
     f.str("stdout-path", "/soc/serial@10000000");
+    if !c.rng_seed.is_empty() {
+        f.prop("rng-seed", c.rng_seed);
+    }
     if let Some((s, e)) = c.initrd {
         f.cells("linux,initrd-start", &[hi(s), lo(s)]);
         f.cells("linux,initrd-end", &[hi(e), lo(e)]);
@@ -163,13 +170,15 @@ pub fn build(c: &DtbConfig) -> Vec<u8> {
     f.cells("interrupts", &[UART_IRQ as u32]);
     f.end();
 
-    if c.virtio_9p {
-        f.begin("virtio_mmio@10001000");
-        f.str("compatible", "virtio,mmio");
-        f.cells("reg", &[0, VIRTIO_BASE as u32, 0, VIRTIO_SIZE as u32]);
-        f.cells("interrupt-parent", &[PLIC]);
-        f.cells("interrupts", &[VIRTIO_IRQ as u32]);
-        f.end();
+    for (present, name, base, irq) in [(c.virtio_9p, "virtio_mmio@10001000", VIRTIO_BASE, VIRTIO_IRQ), (c.virtio_net, "virtio_mmio@10002000", NET_BASE, NET_IRQ)] {
+        if present {
+            f.begin(name);
+            f.str("compatible", "virtio,mmio");
+            f.cells("reg", &[0, base as u32, 0, VIRTIO_SIZE as u32]);
+            f.cells("interrupt-parent", &[PLIC]);
+            f.cells("interrupts", &[irq as u32]);
+            f.end();
+        }
     }
 
     f.end(); // soc
@@ -222,16 +231,18 @@ mod tests {
 
     #[test]
     fn device_tree_roundtrips() {
-        let dtb = build(&DtbConfig { ram_size: 256 << 20, cmdline: "console=ttyS0", initrd: Some((0x8800_0000, 0x8810_0000)), timebase_hz: 10_000_000, virtio_9p: true });
+        let dtb = build(&DtbConfig { ram_size: 256 << 20, cmdline: "console=ttyS0", initrd: Some((0x8800_0000, 0x8810_0000)), timebase_hz: 10_000_000, virtio_9p: true, virtio_net: true, rng_seed: &[7; 32] });
         assert_eq!(be(&dtb, 0), 0xd00d_feed);
         assert_eq!(be(&dtb, 4) as usize, dtb.len(), "totalsize matches");
         let p = props(&dtb);
         assert_eq!(find(&p, "/chosen", "bootargs"), b"console=ttyS0\0");
+        assert_eq!(find(&p, "/chosen", "rng-seed"), [7; 32]);
         assert_eq!(find(&p, "/memory@80000000", "reg"), [0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0]);
         assert_eq!(find(&p, "/cpus", "timebase-frequency"), 10_000_000u32.to_be_bytes());
         assert_eq!(find(&p, "/soc/serial@10000000", "interrupts"), 10u32.to_be_bytes());
         assert_eq!(find(&p, "/soc/virtio_mmio@10001000", "compatible"), b"virtio,mmio\0");
         assert_eq!(find(&p, "/soc/virtio_mmio@10001000", "interrupts"), 1u32.to_be_bytes());
+        assert_eq!(find(&p, "/soc/virtio_mmio@10002000", "interrupts"), 2u32.to_be_bytes());
         assert_eq!(find(&p, "/chosen", "linux,initrd-end"), [0, 0, 0, 0, 0x88, 0x10, 0, 0]);
     }
 }

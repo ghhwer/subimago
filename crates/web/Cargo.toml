@@ -2,6 +2,7 @@
 name = "subimago-web"
 version = "0.0.1"
 edition.workspace = true
+license.workspace = true
 description = "WebAssembly entry points for the Subimago machine (plain C ABI, no wasm-bindgen)."
 
 [lib]

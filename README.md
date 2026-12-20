@@ -31,12 +31,12 @@ Working:
   [docs/DESIGN.md](docs/DESIGN.md#execution-engine) for measurements and limits.
 - **64-bit build** (memory64) for more than 4 GiB of guest RAM.
 - **Machine panel**: live CPU time, JIT, cache, memory and disk streaming figures.
+- **Networking** (opt-in): DHCP, DNS, outbound TCP and UDP, and ping through a relay, so `apk`, `wget`
+  and HTTPS work. See [networking](#networking).
 
 Not yet:
 
-- **No networking in the guest.** The relay service and its JavaScript client exist
-  ([docs/RELAY.md](docs/RELAY.md)), but the guest has no network card yet. That is the
-  next phase.
+- No inbound connections and no traceroute.
 - No snapshot and restore of a running machine.
 - One CPU core. Python and Node inside the guest are still goals.
 - No machine size controls on the page: it always boots with 256 MiB and runs as fast as
@@ -51,17 +51,46 @@ You need Linux (the guest build scripts assume a Debian or Ubuntu host), Rust vi
 rustup target add wasm32-unknown-unknown
 rustup component add rust-src   # optional: enables the 64-bit wasm build
 
+make serve       # http://127.0.0.1:8000, with networking
+```
+
+`make serve` builds whatever is missing (the first time it downloads about 600 MB and takes
+10+ minutes), then runs the page and a network relay together until Ctrl-C. There is one
+address to visit: the web server forwards `/relay/` to the relay. Press **Boot Linux**; the
+page finds the relay by itself and shows **relay up** next to the field. Clear the **relay**
+field to boot a guest with no network. `PORT` and `RELAY_ARGS` adjust it.
+
+The guest builds can also be run on their own:
+
+```sh
 make fetch-isa   # RISC-V GCC (~430 MB) and the official ISA tests
 make linux       # kernel and Alpine userland (~150 MB download, 10+ minutes)
 make layer       # package the userland as a base layer
-make serve       # http://127.0.0.1:8000
 ```
 
-Then press **Boot Linux**. Downloads and build output go under `image/cache/`.
+Downloads and build output go under `image/cache/`.
 
 To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
 `make help` lists every target.
+
+### Networking
+
+A guest has no network card unless you give it one. In the terminal, add `--net` to
+`subimago run`; it uses this machine's sockets directly.
+
+A browser cannot open sockets, so the page needs a relay. `make serve` runs one for you.
+To use a relay somewhere else, put its URL in the page's **relay** field before booting
+(`make relay` runs one on its own, at http://127.0.0.1:8787).
+
+Both the guest's gateway and the relay refuse loopback and private addresses by default.
+To reach your LAN while developing, run `make serve RELAY_ARGS=--allow-private` and add `?netprivate` to the
+page URL (`--net-allow-private` in the terminal). See [docs/RELAY.md](docs/RELAY.md).
+
+UDP and `ping` are on by default. The person running the relay can turn them off:
+`make serve RELAY_ARGS="--allow-udp false"`. The **Machine** panel shows what goes through the relay.
+
+A guest image built before networking existed needs `make linux layer` again.
 
 ### Page options
 
@@ -69,6 +98,7 @@ To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 |---|---|
 | `?wasm32` | use the 32-bit module even if the browser supports memory64 |
 | `?nojit` | interpret everything |
+| `?netprivate` | let the guest ask the relay for private addresses |
 
 ## Tests
 
@@ -89,6 +119,7 @@ count. For full coverage run `make fetch-isa baremetal linux layer` first, and
 | `crates/vfs` | layered content-addressed filesystem and 9P server |
 | `crates/web` | the WebAssembly interface |
 | `crates/cli` | native runner and layer builder |
+| `crates/net` | the guest's gateway (DHCP, DNS, TCP) and the relay wire format |
 | `crates/relay` | network relay service |
 | `web/` | the page, its Worker and the JavaScript wrapper |
 | `scripts/` | guest image builds and the dev server |
@@ -117,4 +148,13 @@ count. For full coverage run `make fetch-isa baremetal linux layer` first, and
 
 ## License
 
-TBD.
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this project by you, as defined in the Apache-2.0 license, shall
+be dual licensed as above, without any additional terms or conditions.
+
+The vendored [xterm.js](web/vendor/xterm) is MIT licensed by its own authors. The
+guest images you build contain third-party software, such as the Linux kernel and
+BusyBox (both GPL-2.0), which keeps its own licenses.

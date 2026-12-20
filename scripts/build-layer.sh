@@ -17,6 +17,7 @@ L="$ROOT/image/cache/linux"
 cat > "$L/rootfs/sbin/subimago-init" <<'INIT'
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=linux
+/sbin/subimago-net
 echo "subimago: userspace is up on a layered 9p root (busybox $(/bin/busybox | head -1 | cut -d' ' -f2))"
 # Not exec: PID 1 must never exit (the kernel would panic). When the shell ends, power off.
 /bin/busybox setsid /bin/busybox cttyhack /bin/sh

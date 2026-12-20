@@ -13,11 +13,15 @@
                   their names; corrupt ones are flagged, not hidden)
   /have           POST          JSON list of digests -> JSON list of those the store lacks
 
+  /relay/*        the relay at $SUBIMAGO_RELAY_URL (set by scripts/serve.sh), so that the page needs one
+                  port only. $SUBIMAGO_RELAY_TOKEN is added here and never reaches the browser.
+                  404 without a relay
+
 The store is image/cache/linux/store, or $SUBIMAGO_STORE.
 
 Usage: serve.py [port]    (binds 127.0.0.1 only)
 """
-import hashlib, http.server, json, os, re, sys
+import hashlib, http.client, http.server, json, os, re, sys, urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MOUNTS = {"/guest/": "image/cache/linux", "/demo/": "image/cache/baremetal"}
@@ -107,6 +111,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         p = self.path.split("?", 1)[0]
         if p.startswith("/blob/"):
             return self._serve_blob(False)
+        if p.startswith("/relay/"):
+            return self._relay()
         if p == "/layers":
             return self._json(200, list_layers())
         super().do_GET()
@@ -115,6 +121,44 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/blob/"):
             return self._serve_blob(True)
         super().do_HEAD()
+
+    def _relay(self):
+        """Forward one relay request. Only for our own page, by a local name: this is a way onto the
+        network, so neither another site nor a name rebound to 127.0.0.1 may use it."""
+        upstream = os.environ.get("SUBIMAGO_RELAY_URL")
+        port = self.server.server_address[1]
+        if not upstream or self.headers.get("Host") not in ("127.0.0.1:%d" % port, "localhost:%d" % port):
+            return self.send_error(404)
+        if not self._same_origin():
+            return
+        n = int(self.headers.get("Content-Length") or 0)
+        if n < 0 or n > 4 << 20:
+            return self.send_error(413)
+        headers = {"Content-Type": "application/octet-stream"}
+        if os.environ.get("SUBIMAGO_RELAY_TOKEN"):
+            headers["Authorization"] = "Bearer " + os.environ["SUBIMAGO_RELAY_TOKEN"]
+        u = urllib.parse.urlsplit(upstream)
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=45)  # a long poll lasts up to 30 s
+        try:
+            conn.request(self.command, self.path[len("/relay"):], self.rfile.read(n), headers)
+            r = conn.getresponse()
+            body = r.read()
+        except OSError:
+            return self.send_error(502, "the relay is not answering")
+        finally:
+            conn.close()
+        self.send_response(r.status)
+        for name in ("Content-Type", "X-Seq"):
+            if r.getheader(name):
+                self.send_header(name, r.getheader(name))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_DELETE(self):
+        if not self.path.startswith("/relay/"):
+            return self.send_error(404)
+        self._relay()
 
     def _same_origin(self):
         """Writes only from our own page: another site must not be able to fill the store via the browser."""
@@ -146,6 +190,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self._json(200 if existed else 201, {"digest": d, "bytes": n})
 
     def do_POST(self):
+        if self.path.startswith("/relay/"):
+            return self._relay()
         if not self._same_origin():
             return
         if self.path != "/have":
@@ -166,6 +212,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def log_message(self, fmt, *args):
+        if getattr(self, "path", "").startswith("/relay/"):
+            return  # a networked guest makes several requests a second
         sys.stderr.write("%s\n" % (fmt % args))
 
 

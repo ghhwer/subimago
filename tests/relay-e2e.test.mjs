@@ -3,6 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import dgram from 'node:dgram';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { RelayClient, readAll } from '../web/relay-client.js';
@@ -106,4 +107,36 @@ test('real internet: plain HTTP GET through the relay (public-only policy)', asy
   assert.match(text, /^HTTP\/1\.[01] 200/);
   assert.match(text, /Example Domain/);
   await c.close();
+});
+
+test('UDP: datagrams keep their boundaries', async (t) => {
+  const echo = dgram.createSocket('udp4');
+  echo.on('message', (m, from) => echo.send(m, from.port, from.address));
+  await new Promise((res) => echo.bind(0, '127.0.0.1', res));
+  const c = await new RelayClient(await startRelay(['--allow-private'])).connect();
+  const s = c.openUdp('127.0.0.1', echo.address().port);
+  const got = [];
+  s.onData = (p) => got.push(Buffer.from(p).toString());
+  s.write(Buffer.from('one'));
+  s.write(Buffer.from('two'));
+  for (let i = 0; i < 100 && got.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(got.sort(), ['one', 'two']);
+  s.reset();
+  await c.close();
+  echo.close();
+});
+
+test('UDP and ping: on by default, within the policy, and can be turned off', async (t) => {
+  const off = await new RelayClient(await startRelay(['--allow-private', '--allow-udp', 'false'])).connect();
+  await assert.rejects(off.openUdp('127.0.0.1', 53).opened, /not allowed/);
+  await assert.rejects(off.ping('127.0.0.1'), /not allowed/);
+  await off.close();
+  const on = await new RelayClient(await startRelay([])).connect();
+  await assert.rejects(on.openUdp('127.0.0.1', 53).opened, /blocked by policy/);
+  await assert.rejects(on.ping('127.0.0.1'), /blocked by policy/);
+  await assert.rejects(on.ping('-f'), /bad address/);
+  await on.close();
+  const dev = await new RelayClient(await startRelay(['--allow-private'])).connect();
+  try { await dev.ping('127.0.0.1'); } catch (e) { t.skip(`no usable ping command here: ${e.message}`); }
+  await dev.close();
 });

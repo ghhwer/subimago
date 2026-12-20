@@ -128,6 +128,31 @@ export class Subimago {
     return this;
   }
 
+  /**
+   * Give the guest a network card (call after create, before bootLinux). What it asks of the outside
+   * world comes out of netTake() after each run(); web/net.js carries that out over a relay.
+   * `allowPrivate`: let the guest ask for loopback and LAN addresses.
+   */
+  attachNet({ allowPrivate = false } = {}) {
+    const seed = crypto.getRandomValues(new BigUint64Array(1))[0];
+    this._check(this.x.sm_net_attach(allowPrivate ? 1 : 0, seed));
+  }
+
+  /** Pending network requests as relay-protocol frames (empty if none). */
+  netTake() {
+    return this.x.sm_net_take() ? this._ret() : new Uint8Array(0);
+  }
+
+  /** Hand results back, as relay-protocol frames. */
+  netDeliver(frames) {
+    this._with(frames, (p, l) => this._check(this.x.sm_net_deliver(p, l)));
+  }
+
+  /** Seed the guest's random pool (call before bootLinux): without it anything using TLS hangs. */
+  seedRng(bytes = crypto.getRandomValues(new Uint8Array(64))) {
+    this._with(bytes, (p, l) => this.x.sm_seed_rng(p, l));
+  }
+
   /** Boot a Linux Image (+ optional initramfs). Throws with the machine's message on failure. */
   bootLinux(kernel, initrd, cmdline) {
     this._with(kernel, (kp, kl) =>
