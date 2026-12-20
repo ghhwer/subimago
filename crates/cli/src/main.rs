@@ -6,6 +6,7 @@
 //! Scripting: `--until TEXT` exits (status 0) once the guest has printed TEXT; `--fast-forward`
 //! skips idle time instead of waiting for it in real time; `--stats` prints instructions and wall time.
 
+mod build;
 mod layer;
 mod net;
 
@@ -22,6 +23,7 @@ const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--appe
                      [--until TEXT] [--fast-forward] [--stats]
                      [--store DIR --base DIGEST [--layer DIGEST]... [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
                      [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
+       subimago build RECIPE [--images DIR] [--store DIR] [--mem MiB] [--no-net] [--timeout SECONDS]   (a layer from FROM/COPY/RUN)
        subimago layer build DIR --store DIR [--exclude PATH]...                     (print the digest of a new layer)";
 
 enum Event {
@@ -59,6 +61,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("run") => {}
+        Some("build") => return recipe_build(args),
         Some("layer") if args.next().as_deref() == Some("build") => return layer_build(args),
         _ => die(USAGE),
     }
@@ -250,5 +253,34 @@ fn layer_build(mut args: impl Iterator<Item = String>) {
     match layer::build(&store, std::path::Path::new(&dir), &exclude) {
         Ok(d) => println!("{d}"),
         Err(e) => die(&format!("{dir}: {e}")),
+    }
+}
+
+fn recipe_build(mut args: impl Iterator<Item = String>) {
+    let mut o = build::Options {
+        recipe: args.next().unwrap_or_else(|| die(USAGE)).into(),
+        images: "image/cache/linux".into(),
+        store: Default::default(),
+        mem: 512,
+        network: true,
+        step_timeout: Duration::from_secs(1800),
+    };
+    let mut store = None;
+    while let Some(a) = args.next() {
+        let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
+        match a.as_str() {
+            "--images" => o.images = val().into(),
+            "--store" => store = Some(val().into()),
+            "--mem" => o.mem = val().parse().unwrap_or_else(|_| die("bad --mem")),
+            "--no-net" => o.network = false,
+            "--timeout" => o.step_timeout = Duration::from_secs(val().parse().unwrap_or_else(|_| die("bad --timeout"))),
+            _ => die(USAGE),
+        }
+    }
+    o.store = store.unwrap_or_else(|| o.images.join("store"));
+    match build::build(&o) {
+        Ok(Some(d)) => println!("{d}"),
+        Ok(None) => eprintln!("subimago: the recipe changed nothing"),
+        Err(e) => die(&e),
     }
 }
