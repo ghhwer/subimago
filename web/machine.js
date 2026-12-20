@@ -29,6 +29,15 @@ function adapt(exports) {
 const STAT_NAMES = ['jitEntries', 'jitInstr', 'decodes', 'flushes', 'tlbMisses', 'exceptions', 'interrupts',
   'blocksLive', 'blocksCompiled', 'blockCacheBytes', 'p9Requests', 'p9ReadBytes', 'p9WriteBytes', 'p9Waits', 'storeBlobs', 'storeBytes'];
 
+// Can this host run `return_call`? (A function that tail-calls itself, validated, never run.)
+const TAIL_CALLS = (() => {
+  try {
+    return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 0x12, 0, 0x0b]));
+  } catch {
+    return false;
+  }
+})();
+
 const STOP = ['budget', 'idle', 'exit', 'reboot', 'sleep', 'fetch'];
 /** `time` ticks per millisecond (the guest's timebase is 10 MHz). */
 export const TICKS_PER_MS = 10_000;
@@ -67,9 +76,11 @@ export class Subimago {
     const wide = typeof t.length === 'bigint';
     const ix = (n) => (wide ? BigInt(n) : n);
     const base = Number(t.grow(ix(this.x.sm_jit_slots())));
-    this._check(this.x.sm_jit_enable(base));
-    this.jit = { table: t, base, ix, installed: 0, bytes: 0, installMs: 0 };
-    this._env = { env: { memory: this.raw.memory, ld: this.raw.sm_jit_ld, st: this.raw.sm_jit_st } };
+    // Compiled blocks that tail-call each other need the host's tail-call support.
+    const chain = !!this.raw.sm_jit_lookup && TAIL_CALLS && !this._noChain;
+    this._check(this.x.sm_jit_enable(base, chain ? 1 : 0));
+    this.jit = { table: t, base, ix, installed: 0, bytes: 0, installMs: 0, chain };
+    this._env = { env: { memory: this.raw.memory, ld: this.raw.sm_jit_ld, st: this.raw.sm_jit_st, lookup: this.raw.sm_jit_lookup, table: t } };
     return true;
   }
 

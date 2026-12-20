@@ -120,7 +120,7 @@ impl<B: Bus> Cpu<B> {
 
     /// The physical address of `va` if it can be had without a page-table walk, for fetching
     /// (no side effects: a miss just says "not now").
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[allow(dead_code)] // the JITs use it
     pub(crate) fn probe_fetch(&self, va: u64) -> Option<u64> {
         let prv = self.prv;
         if prv == Prv::M || self.csr.satp >> 60 == 0 {

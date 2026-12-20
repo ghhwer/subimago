@@ -49,6 +49,8 @@ pub(crate) struct Jit {
     pub pending: Vec<Pending>,
     /// Hits before a block is queued for compilation.
     pub threshold: u16,
+    /// Compiled blocks tail-call each other (the host supports it: see `jit_set_chain`).
+    pub chain: bool,
     /// Translation state handed to compiled code, refreshed before every call.
     pub ctx: u64,
     pub tlb: u64,
@@ -65,7 +67,7 @@ pub(crate) struct Jit {
 
 impl Jit {
     pub(crate) fn new() -> Self {
-        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] arena: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] links: Default::default() }
+        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, chain: false, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] arena: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] links: Default::default() }
     }
 }
 
@@ -178,26 +180,32 @@ const I64_STORE16: u8 = 0x3d;
 const I64_STORE32: u8 = 0x3e;
 const I32_EQZ: u8 = 0x45;
 const I32_LE_U: u8 = 0x4d;
+const I32_GT_U: u8 = 0x4b;
+const RETURN: u8 = 0x0f;
+const RETURN_CALL_INDIRECT: u8 = 0x13;
 
 // Function indices: imports first.
 const F_LD: u32 = 0;
 const F_ST: u32 = 1;
+const F_LOOKUP: u32 = 2; // only when chaining
 
-// Parameters of the compiled function: (cpu: i64, pc: i64, budget: i32) -> i32.
+// Parameters of the compiled function: (cpu: i64, pc: i64, budget: i32, retired: i32) -> i32.
+// `retired` is what the blocks that tail-called this one already retired (0 from the interpreter).
 const L_CPU: u32 = 0;
 const L_PC: u32 = 1;
 const L_MAX: u32 = 2;
+const L_RET0: u32 = 3;
 // i64 scratch locals follow the parameters.
-const L_NPC: u32 = 3; // where the block goes next
-const L_TMP: u32 = 4; // a loaded value
-const L_VA: u32 = 5; // guest virtual address of the access in flight
-const L_PA: u32 = 6; // ... its translation (and the TLB entry address on the way)
-const L_CTX: u32 = 7; // translation context for this call, -1: identity (see `Cpu::jit_run`)
-const L_TLB: u32 = 8; // address of the software TLB
-const L_RPTR: u32 = 9; // host address of guest RAM
-const L_RLEN: u32 = 10; // its length
-const L_RBASE: u32 = 11; // guest physical address it starts at
-const L_REG0: u32 = 12; // guest registers used by the block, in order
+const L_NPC: u32 = 4; // where the block goes next
+const L_TMP: u32 = 5; // a loaded value
+const L_VA: u32 = 6; // guest virtual address of the access in flight
+const L_PA: u32 = 7; // ... its translation (and the TLB entry address on the way)
+const L_CTX: u32 = 8; // translation context for this call, -1: identity (see `Cpu::jit_run`)
+const L_TLB: u32 = 9; // address of the software TLB
+const L_RPTR: u32 = 10; // host address of guest RAM
+const L_RLEN: u32 = 11; // its length
+const L_RBASE: u32 = 12; // guest physical address it starts at
+const L_REG0: u32 = 13; // guest registers used by the block, in order
 
 /// Generator state. `nest` counts the constructs (block/loop/if) currently open *inside* the
 /// exit block, so a branch out of everything is `br nest`.
@@ -478,7 +486,7 @@ fn is_mem(kind: u8) -> bool {
 /// retired. If a conditional branch jumps back to the block's first op, that part becomes a wasm
 /// loop that keeps going while a whole further pass fits in the budget (the third argument), so
 /// instruction counts and interrupt timing stay those of the interpreter.
-pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
+pub(crate) fn compile(ops: &[Op], off: &Offsets, chain: bool) -> Vec<u8> {
     // Which registers does the block touch?
     let mut used = [false; 32];
     for o in ops {
@@ -512,6 +520,25 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     let total = at;
     let back = ops.iter().enumerate().position(|(i, o)| matches!(o.kind, k::BEQ..=k::BGEU) && ats[i] + o.imm as i64 == 0);
 
+    // A block entered by a tail call from another one must fit what is left of the budget, as it
+    // must when the interpreter chains; if not, hand the pc back and stop.
+    if chain {
+        g.get(L_RET0);
+        g.i32c(ops.len() as i32);
+        g.op(I32_ADD);
+        g.get(L_MAX);
+        g.op(I32_GT_U);
+        g.open(IF);
+        g.cpu_addr();
+        g.get(L_PC);
+        g.mem(I64_STORE, off.pc);
+        g.get(L_RET0);
+        g.op(RETURN);
+        g.close();
+    }
+    // Passes already made by the blocks that led here count towards the total.
+    g.get(L_RET0);
+    g.set(g.retired);
     // Entry: bring the registers (and, if there is memory traffic, the translation state) in.
     for r in 1..32 {
         if let Some(l) = g.local[r] {
@@ -740,6 +767,30 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     g.cpu_addr();
     g.get(L_NPC);
     g.mem(I64_STORE, off.pc);
+    if chain {
+        // Is there compiled code at the next pc? Then tail-call it instead of returning to the
+        // interpreter loop (the emulator's helper says no after a fault).
+        g.get(L_CPU);
+        g.get(L_NPC);
+        g.call(F_LOOKUP);
+        g.set(L_TMP);
+        g.get(L_TMP);
+        g.i64c(0);
+        g.op(I64_GE_S);
+        g.open(IF);
+        g.get(L_CPU);
+        g.get(L_NPC);
+        g.get(L_MAX);
+        g.get(g.ret);
+        g.get(L_TMP);
+        if !g.mem64 {
+            g.op(I32_WRAP);
+        }
+        g.op(RETURN_CALL_INDIRECT);
+        uleb(&mut g.c, 0); // type: the compiled function type
+        uleb(&mut g.c, 0); // table 0
+        g.close();
+    }
     g.get(g.ret);
     g.op(END); // function
 
@@ -747,7 +798,7 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     let nregs = g.local.iter().flatten().count() as u64;
     let mut body = Vec::new();
     uleb(&mut body, 2); // two local groups
-    uleb(&mut body, (L_REG0 - 3) as u64 + nregs); // i64: scratch + registers
+    uleb(&mut body, (L_REG0 - 4) as u64 + nregs); // i64: scratch + registers
     body.push(0x7e);
     uleb(&mut body, 2); // i32: ret, retired
     body.push(0x7f);
@@ -757,14 +808,15 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     // types (the cpu pointer travels as i64 in every build):
     // 0 = (i64,i64,i32)->i32, 1 = (i64,i64,i32)->i64, 2 = (i64,i64,i64,i32)->()
     let mut ty = Vec::new();
-    uleb(&mut ty, 3);
-    ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7f]);
-    ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7e]);
-    ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 0]);
+    uleb(&mut ty, 4);
+    ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f]); // 0: the compiled function
+    ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7e]); // 1: ld
+    ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 0]); // 2: st
+    ty.extend_from_slice(&[0x60, 2, 0x7e, 0x7e, 1, 0x7e]); // 3: lookup
     section(&mut m, 1, &ty);
     // imports: env.ld, env.st, env.memory
     let mut im = Vec::new();
-    uleb(&mut im, 3);
+    uleb(&mut im, if chain { 5 } else { 3 });
     name(&mut im, "env");
     name(&mut im, "ld");
     im.extend_from_slice(&[0x00, 1]);
@@ -775,12 +827,21 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets) -> Vec<u8> {
     name(&mut im, "memory");
     // memory limits: flag 0x04 = 64-bit memory, min 1 page
     im.extend_from_slice(&[0x02, if g.mem64 { 0x04 } else { 0x00 }, 1]);
+    if chain {
+        name(&mut im, "env");
+        name(&mut im, "lookup");
+        im.extend_from_slice(&[0x00, 3]);
+        // the emulator's own function table (64-bit indices in the wasm64 build), for tail calls
+        name(&mut im, "env");
+        name(&mut im, "table");
+        im.extend_from_slice(&[0x01, 0x70, if g.mem64 { 0x04 } else { 0x00 }, 0]);
+    }
     section(&mut m, 2, &im);
     section(&mut m, 3, &[1, 0]); // one function of type 0
     let mut ex = Vec::new();
     uleb(&mut ex, 1);
     name(&mut ex, "f");
-    ex.extend_from_slice(&[0x00, 2]); // function index 2 (after the two imports)
+    ex.extend_from_slice(&[0x00, if chain { 3 } else { 2 }]); // after the imported functions
     section(&mut m, 7, &ex);
     let mut code = Vec::new();
     uleb(&mut code, 1);
@@ -830,6 +891,12 @@ impl<B: Bus> Cpu<B> {
     /// Number of table slots the host must reserve.
     pub fn jit_slots() -> usize {
         crate::block::BLOCKS
+    }
+
+    /// Let compiled blocks tail-call each other (wasm: needs the host's tail-call support and
+    /// the `lookup` and `table` imports). Set before blocks are compiled.
+    pub fn jit_set_chain(&mut self, on: bool) {
+        self.jit.chain = on;
     }
 
     /// Hits before a block is compiled (tuning).
@@ -930,7 +997,7 @@ impl<B: Bus> Cpu<B> {
             return;
         }
         #[allow(unreachable_code)]
-        let wasm = compile(&b.ops[..n], &off);
+        let wasm = compile(&b.ops[..n], &off, self.jit.chain);
         b.queued = true;
         let (pa, gen) = (b.pa, b.gen);
         let j = &mut self.jit;
@@ -962,13 +1029,30 @@ impl<B: Bus> Cpu<B> {
         let target = self.jit.base + idx;
         #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
         let target = self.blocks.blocks[idx].native;
-        let f: extern "C" fn(u64, u64, u32) -> u32 = unsafe { std::mem::transmute(target) };
-        f(self as *mut Self as usize as u64, pc, budget.min(u32::MAX as u64) as u32)
+        let f: extern "C" fn(u64, u64, u32, u32) -> u32 = unsafe { std::mem::transmute(target) };
+        f(self as *mut Self as usize as u64, pc, budget.min(u32::MAX as u64) as u32, 0)
     }
 
     #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64", all(target_arch = "x86_64", target_os = "linux"))))]
     pub(crate) fn jit_run(&mut self, _idx: usize, _pc: u64, _budget: u64) -> u32 {
         unreachable!("no JIT on this target")
+    }
+
+    /// The block, if any, that compiled code could jump to at `pc`: compiled in full, and in the
+    /// block cache under the address `pc` fetches from right now (no page walk, no side effects).
+    pub(crate) fn jit_find(&mut self, pc: u64) -> Option<usize> {
+        if self.jit.fault != 0 {
+            return None;
+        }
+        let pa = self.probe_fetch(pc)?;
+        let idx = crate::block::slot(pa);
+        let b = &self.blocks.blocks[idx];
+        (b.gen == self.blocks.gen && b.pa == pa && b.jit_n != 0 && b.jit_n == b.n).then_some(idx)
+    }
+
+    /// For wasm compiled code: the function table slot of the block at `pc`, or -1.
+    pub fn jit_lookup(&mut self, pc: u64) -> i64 {
+        self.jit_find(pc).map_or(-1, |idx| (self.jit.base + idx) as i64)
     }
 
     /// Memory helpers called from compiled code. A fault sets `jit.fault` and the
@@ -1017,11 +1101,5 @@ extern "C" fn native_st<B: Bus>(cpu: *mut Cpu<B>, va: u64, val: u64, size: u32) 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 extern "C" fn native_lookup<B: Bus>(cpu: *mut Cpu<B>, pc: u64) -> usize {
     let cpu = unsafe { &mut *cpu };
-    let Some(pa) = cpu.probe_fetch(pc) else { return 0 };
-    let b = &cpu.blocks.blocks[crate::block::slot(pa)];
-    if b.gen == cpu.blocks.gen && b.pa == pa && b.jit_n != 0 && b.jit_n == b.n {
-        b.chain
-    } else {
-        0
-    }
+    cpu.jit_find(pc).map_or(0, |idx| cpu.blocks.blocks[idx].chain)
 }
