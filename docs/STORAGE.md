@@ -79,7 +79,7 @@ guest ── plain 9p mount ──► VFS (in subimago.wasm)
 
 The union lives in our Rust VFS, not in guest overlayfs. The guest sees one
 ordinary filesystem, so nothing in it can bypass the policy, and the upper
-layer is a host-visible data structure we can diff, commit and snapshot.
+layer is a host-visible data structure we can diff and commit.
 
 ## Layer model
 

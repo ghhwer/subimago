@@ -37,7 +37,6 @@ Working:
 Not yet:
 
 - No inbound connections and no traceroute.
-- No snapshot and restore of a running machine.
 - One CPU core. Python and Node inside the guest are still goals.
 - No machine size controls on the page: it always boots with 256 MiB and runs as fast as
   it can.

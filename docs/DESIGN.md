@@ -95,8 +95,7 @@ store. See docs/STORAGE.md.
 | 4.5 | Relay service + fetch client, policy, e2e tests (`crates/relay`, `web/relay-client.js`) | done |
 | 5 | virtio-net + in-WASM gateway (`crates/net`, smoltcp) wired to the relay client (`web/net.js`) and to native sockets (`subimago run --net`). HTTPS, `apk add` and `curl` work natively; DHCP, DNS and `wget` through the relay work in wasm under Node (`tests/net.test.mjs`). Not yet checked in a real browser | done |
 | 5.5 | Speed: fetch cache, decoded-block cache with a predecoded fast path, inline RAM access (Linux boot 32 → 121 MIPS native, 26 → 88 in wasm/Node), then a wasm block JIT (below). Differential tests keep it honest (`tests/jit.test.mjs`, riscv-tests through both `step` and `step_block`) | done |
-| 6 | Snapshot/restore, CoW memory | |
-| 7 | Python, then Node (measure; extend the JIT if needed). **Milestone B** | |
+| 6 | Python, then Node (measure; extend the JIT if needed). **Milestone B** | |
 
 Network (phase 5) is deliberately ordered after the filesystem, but its
 interfaces (`Transport`, device model) are fixed now so earlier phases don't
@@ -198,9 +197,8 @@ throttled guest would see its clock run slow unless the pacing accounts for it.
 Surveyed 2026-12: the Rust RISC-V crates on crates.io are either stale
 (`rvemu` 2021, `rv64emu` 2023) or RV64IMAC only (`rueda-rvemu`). Mainstream
 riscv64 userlands (Alpine, Debian) are built for rv64gc and need F/D. We
-also need the memory model to support snapshots and CoW, and the dispatch
-loop to be replaceable by a JIT. Writing the core is a few thousand lines;
-the existing ones remain useful as test oracles.
+also need the dispatch loop to be replaceable by a JIT. Writing the core is a
+few thousand lines; the existing ones remain useful as test oracles.
 
 ## Open questions
 
@@ -210,5 +208,5 @@ the existing ones remain useful as test oracles.
   boot time once it boots.
 - Relay deployment: who runs it for users of a hosted page? Self-hosted
   only for now.
-- SMP/threads: single hart until phase 7. Whether the first multi-core version is
+- SMP/threads: single hart until phase 6. Whether the first multi-core version is
   interleaved or threaded is open (see "Machine size and limits").
