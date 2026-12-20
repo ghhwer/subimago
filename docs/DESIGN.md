@@ -156,7 +156,7 @@ fast ops behind a slow op in a block are interpreted (about 9% of
 
 ## Seeing inside
 
-The page's Machine panel (`web/telemetry-panel.js`) shows the running totals the
+The page's performance sidebar (`web/telemetry-panel.js`) shows the running totals the
 emulator keeps (`Cpu::stats`, `P9Stats`, `sm_stats`), how the worker's time
 splits between guest code, module installs, disk waits, idle and overhead, a
 map of which guest RAM pages hold data (scanned a slice at a time), and the

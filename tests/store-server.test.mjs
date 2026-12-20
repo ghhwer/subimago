@@ -4,10 +4,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const root = new URL('..', import.meta.url).pathname;
+const root_ = root;
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 let proc, dir, base;
 
@@ -63,6 +64,87 @@ test('/layers lists manifests and flags a damaged one instead of hiding it', asy
   assert.deepEqual([good.corrupt, good.entries, good.builtOn], [false, 1, null]);
   assert.equal(list.find((l) => l.digest === sha('imaginary')).corrupt, true);
   assert.ok(!list.some((l) => l.digest === sha('hello blob')), 'plain chunks are not layers');
+});
+
+test('DELETE /layers removes a layer and only the data nothing else uses; the base is protected', async () => {
+  const store = mkdtempSync(`${tmpdir()}/subimago-delete-`);
+  const add = (data) => { writeFileSync(`${store}/${sha(data)}`, data); return sha(data); };
+  const layer = (...chunks) => `subimago-layer 1\nbuilt_on -\nsealed 0\n${chunks.map((c, i) => `F f${i} 644 0 0 0 1 ${c}:1\n`).join('')}`;
+  const [shared, own, baseOnly] = ['shared', 'own', 'base only'].map(add);
+  const baseLayer = add(layer(shared, baseOnly));
+  // names the base and its data as chunks, to try to have them swept
+  const top = add(layer(shared, own, baseLayer));
+  writeFileSync(`${store}.base`, `${baseLayer}\n`);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store, SUBIMAGO_BASE: `${store}.base` }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
+  const del = (d, headers = {}) => fetch(`${url}/layers/${d}`, { method: 'DELETE', headers });
+  try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
+    const list = await (await fetch(`${url}/layers`)).json();
+    assert.deepEqual(list.filter((l) => l.base).map((l) => l.digest), [baseLayer]);
+    assert.equal((await del(baseLayer)).status, 403);
+    assert.equal((await del(top, { Origin: 'http://evil.example' })).status, 403);
+    assert.equal((await del(own)).status, 404, 'a chunk is not a layer');
+    assert.equal((await del('not-hex')).status, 404);
+    const r = await del(top);
+    assert.deepEqual([r.status, (await r.json()).chunks], [200, 1]);
+    assert.deepEqual(readdirSync(store).sort(), [baseLayer, shared, baseOnly].sort());
+
+    // with a damaged manifest around, references cannot be trusted: keep the data
+    const other = add(layer(add('kept')));
+    writeFileSync(`${store}/${sha('damaged')}`, layer());
+    assert.equal((await (await del(other)).json()).swept, false);
+    assert.ok(existsSync(`${store}/${sha('kept')}`));
+  } finally {
+    p.kill();
+  }
+});
+
+test('/layers says what each layer was built on, and a layer others depend on cannot be deleted', async () => {
+  const store = mkdtempSync(`${tmpdir()}/subimago-tree-`);
+  const add = (data) => { writeFileSync(`${store}/${sha(data)}`, data); return sha(data); };
+  const layer = (builtOn, name) => add(`subimago-layer 1\nbuilt_on ${builtOn}\nsealed 0\nD ${name} 755 0 0 0\n`);
+  const on = (...stack) => sha(`subimago-stack 1\n${stack.map((d) => `${d}\n`).join('')}`); // as in crates/vfs
+  const root = layer('-', 'root');
+  const a = layer(on(root), 'a');
+  const b = layer(on(root, a), 'b');
+  const orphan = layer(on(sha('gone')), 'orphan');
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root_}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store, SUBIMAGO_BASE: `${store}.none` }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
+  try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
+    const chains = Object.fromEntries((await (await fetch(`${url}/layers`)).json()).map((l) => [l.digest, l.chain]));
+    assert.deepEqual([chains[root], chains[a], chains[b], chains[orphan]], [null, [root], [root, a], null]);
+    const del = (d) => fetch(`${url}/layers/${d}`, { method: 'DELETE' });
+    const refused = await del(a);
+    assert.deepEqual([refused.status, /built on it/.test((await refused.json()).error)], [409, true]);
+    assert.equal((await del(b)).status, 200);
+    assert.equal((await del(a)).status, 200);
+  } finally {
+    p.kill();
+  }
+});
+
+test('/catalog offers the images and bases the server has, and nothing else', async () => {
+  const images = mkdtempSync(`${tmpdir()}/subimago-images-`);
+  for (const n of ['Image', 'Image-test', 'initramfs.cpio.gz', 'initramfs-9p.cpio.gz', 'build.log', 'rootfs.tar.gz']) writeFileSync(`${images}/${n}`, 'x');
+  writeFileSync(`${images}/base.digest`, `${sha('a base')}\n`);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: dir, SUBIMAGO_IMAGES: images }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
+  try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
+    const c = await (await fetch(`${url}/catalog`)).json();
+    assert.deepEqual(c.kernels.map((k) => k.id), ['Image', 'Image-test']);
+    assert.equal(c.initramfs.url, 'guest/initramfs-9p.cpio.gz', 'only the one that mounts layers');
+    assert.ok(!JSON.stringify(c).includes('initramfs.cpio.gz'), 'the standalone image is not offered');
+    assert.deepEqual(c.bases.map((b) => [b.id, b.digest]), [['alpine', sha('a base')]]);
+    assert.equal(await (await fetch(`${url}/${c.kernels[0].url}`)).text(), 'x');
+  } finally {
+    p.kill();
+  }
 });
 
 test('cross-origin writes are refused', async () => {

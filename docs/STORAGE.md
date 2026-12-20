@@ -35,10 +35,24 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   listing, flagging damaged ones) and `POST /have` (which digests are missing). Commit uploads
   chunks first and the manifest last, reads the layer back verified, and only then adds it to the
   stack (remembered in localStorage). A failed upload is shown with a retry, never dropped.
-- **Layers panel** (`<subimago-layers>`, `web/layer-panel.js`): Stack (cards bottom to top with
-  validity, running vs next boot, add/remove), Browse (merged stack or any single layer, search,
-  verified file preview, which layer supplies each path) and Changes (what a commit would capture
-  now, from `Vfs::changes`).
+- **Deleting layers** (`DELETE /layers/<digest>` on the dev server): removes the manifest and the
+  chunks no other layer refers to. Base layers (`base.digest`,
+  `demo.digest`) are refused. If any remaining manifest is damaged, or a base is missing, chunks are kept. The page also refuses to delete a layer that is in
+  its stack or used by its running guest; the server does not know about other tabs. `make layer`
+  adds to the store and never empties it.
+- **Base layers**: Alpine, and a busybox-only "hello" base. The page picks one before boot and keeps
+  a separate stack for each.
+- **In the page**, two separate experiences. The *Machine* view (`<subimago-stack>`) shows the store as
+  a tree by dependency; picking a state takes everything under it, and layers with no `built_on` are
+  added on top. While a machine runs it shows that stack read-only (a pane that starts collapsed), and a
+  side panel lists what a commit would capture (`<subimago-changes>`, from `Vfs::changes`). The *Catalog*
+  view (`<subimago-catalog>`) only manages what the server holds: browse or delete layers, look through
+  a layer's stack (pick the layer to look at; *merged* shows the
+  files as they are up to it, off shows only what it changed), and see the kernels and bases.
+- **Dependencies**: the dev server works out from `built_on` which stack each layer was committed on.
+  The page only composes a layer onto exactly that stack (a layer with no `built_on` fits anywhere) and
+  will not boot a mismatch; the server will not delete a layer others were built on.
+- **Health**: one indicator for the catalog, the layer store and the relay.
 
 Not yet (deliberately):
 
@@ -107,8 +121,8 @@ stack_id = H(base, h1, …, hn)            order is part of the identity
 ## Composition
 
 Layers are mixins, not a strict chain: a client picks them independently.
-`built_on` records the stack a layer was committed against. It is advisory:
-a mismatch warns, it does not fail the mount, because a layer built on
+`built_on` records the stack a layer was committed against. To the emulator it is advisory:
+a mismatch warns, it does not fail the mount (the page is stricter, see below), because a layer built on
 `base+python` may be harmless on `base+node`, or not (package db drift). A
 layer may opt into strict mode and require its exact `built_on`.
 
@@ -129,7 +143,8 @@ posture as the relay (docs/RELAY.md): untrusted infrastructure.
 
 - `GET /blob/<digest>`, `PUT /blob/<digest>` (server recomputes and rejects a
   mismatch), `HEAD` for "do you have it" before upload.
-- No semantics in the server: it never parses manifests.
+- No semantics in the server: it never parses manifests. (The dev server reads chunk references in
+  one case, to delete a layer.)
 - The WASM verifies every chunk and manifest against its digest. A hostile
   store can withhold data but cannot change it.
 - Dev store: a directory on disk behind the same API.

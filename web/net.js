@@ -21,7 +21,7 @@ export class NetBridge {
     this.used = 0;
     this.queue = Promise.resolve(); // requests are carried out in the order the gateway made them
     this.closed = false;
-    // For the Machine panel: totals, and what happened last (newest first).
+    // For the performance sidebar: totals, and what happened last (newest first).
     this.totals = { connections: 0, udp: 0, failed: 0, lookups: 0, pings: 0, unanswered: 0, sent: 0, received: 0, requests: 0 };
     this.latency = 0; // smoothed round trip of requests that did not wait for data, ms
     this.recent = [];

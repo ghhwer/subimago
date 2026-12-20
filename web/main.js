@@ -1,6 +1,8 @@
 import { Subimago, hasMemory64 } from './machine.js';
-import { parseManifest, applyDataChecks, sha256hex } from './layers.js';
-import './layer-panel.js';
+import { parseManifest, applyDataChecks, sha256hex, compatibleStack } from './layers.js';
+import './stack-panel.js';
+import './catalog-panel.js';
+import './changes-panel.js';
 import './telemetry-panel.js';
 
 const $ = (id) => document.getElementById(id);
@@ -9,9 +11,23 @@ const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open($('term'));
 fit.fit();
+// Two views: the machine (set up before boot, a console after) and the catalog.
+function showView(name) {
+  for (const v of ['machine', 'catalog']) {
+    $(`view-${v}`).classList.toggle('active', v === name);
+    $(`tab-${v}`).setAttribute('aria-selected', String(v === name));
+  }
+}
+function showScreen(name) {
+  for (const s of ['setup', 'console']) $(s).classList.toggle('active', s === name);
+  if (name === 'console') { fit.fit(); term.focus(); }
+}
+$('tab-machine').onclick = () => showView('machine');
+$('tab-catalog').onclick = () => showView('catalog');
 addEventListener('resize', () => fit.fit());
 
-const panel = $('layers');
+const app = document.querySelector('main'); // every panel's events end up here
+const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes');
 const HEX = /^[0-9a-f]{64}$/;
 const enc = new TextEncoder();
 const STORE = 'blob/'; // the dev layer store (scripts/serve.py), see docs/STORAGE.md
@@ -21,6 +37,7 @@ let known = [];        // blobs the page already sent to the store this session 
 let running = false;
 let hasFs = false;     // the running guest has a layered root
 
+const STACK = 'subimago.stackpane';
 function setStatus(text, err = false) {
   $('status').textContent = text;
   $('status').classList.toggle('err', err);
@@ -28,12 +45,51 @@ function setStatus(text, err = false) {
 
 function setRunning(on) {
   running = on;
-  $('boot').disabled = $('demo').disabled = on;
+  $('boot').disabled = on;
   $('stop').disabled = !on;
-  if (!on) { $('commit').disabled = true; hasFs = false; booted = []; }
-  panel.running = on && hasFs;
+  if (!on) { $('commit').disabled = true; booted = []; }
+  $('again').hidden = on;
+  if (!on) showStack(true);
+  else showStack(localStorage.getItem(STACK) === 'open');
+  renderSide();
   renderPanel();
 }
+
+// ---- the side panels: they only mean something while a machine is up ----
+let openPanel = null; // 'machine' (performance) or 'changes'; remembered from one boot to the next
+let sampling = false; // the worker is sending samples
+function renderSide() {
+  for (const [id, toggle] of [['machine', 'machinetoggle'], ['changes', 'changestoggle']]) {
+    const shown = running && openPanel === id;
+    $(id).hidden = !shown;
+    $(toggle).disabled = !running;
+    $(toggle).setAttribute('aria-pressed', String(shown));
+  }
+  const want = running && openPanel === 'machine';
+  if (want !== sampling) worker?.postMessage({ type: 'telemetry', on: want });
+  sampling = want && !!worker;
+  fit.fit();
+}
+function toggleSide(id) {
+  if (!running) return; // locked until a machine is up
+  openPanel = openPanel === id ? null : id;
+  renderSide();
+  if (openPanel === 'changes') worker?.postMessage({ type: 'changes' });
+}
+// The running stack, on the left. It starts collapsed; opening it is remembered; it opens by itself when it has something to say.
+function showStack(open) {
+  $('left').hidden = !open;
+  $('stacktoggle').setAttribute('aria-pressed', String(open));
+  fit.fit();
+}
+$('stacktoggle').onclick = () => {
+  const open = $('left').hidden;
+  localStorage.setItem(STACK, open ? 'open' : 'closed');
+  showStack(open);
+};
+showStack(localStorage.getItem(STACK) === 'open');
+$('machinetoggle').onclick = () => toggleSide('machine');
+$('changestoggle').onclick = () => toggleSide('changes');
 
 async function fetchBytes(url) {
   const r = await fetch(url);
@@ -90,8 +146,8 @@ function renderFeatures() {
     chips.push(chip('RAM', r.ramMib >= 1024 ? `${(r.ramMib / 1024).toFixed(1)} GiB` : `${r.ramMib} MiB`));
     const j = feat.jit;
     chips.push(chip('JIT', r.jit ? (j ? `on · ${j.blocks} blocks · ${(j.bytes / 1024).toFixed(0)} KiB` : 'on') : r.jitWhy ?? 'off', r.jit ? 'on' : 'off', 'hot blocks compiled to wasm'));
-    chips.push(chip('SBI', r.sbi ? 'built-in' : 'guest-provided', 'on', r.sbi ? 'the emulator answers supervisor calls (timer, shutdown)' : 'bare-metal: no firmware'));
-    chips.push(chip('root', r.fs ? 'layered 9p' : 'initramfs', r.fs ? 'on' : '', r.fs ? 'layered content-addressed filesystem over virtio-9p' : 'root filesystem is the cpio initramfs'));
+    chips.push(chip('SBI', 'built-in', 'on', 'the emulator answers supervisor calls (timer, shutdown)'));
+    chips.push(chip('root', 'layered 9p', 'on', 'layered content-addressed filesystem over virtio-9p'));
     chips.push(chip('network', relayName ? 'relay' : 'none', relayName ? 'on' : '', relayName ? `TCP and DNS through ${relayName}` : 'no network card: the guest cannot reach anything'));
     if (r.fs) chips.push(chip('layer data', r.lazy ? 'streamed lazily' : 'preloaded', r.lazy ? 'on' : ''));
   } else {
@@ -122,10 +178,7 @@ async function checkRelay() {
   const mine = ++relayChecks;
   const show = (text, state, title) => {
     if (mine !== relayChecks) return; // the field changed while we were asking
-    const el = $('relaystate');
-    el.className = `chip ${state}`;
-    el.textContent = text;
-    el.title = title;
+    setService('relaystate', text, state, title);
   };
   if (!url) return show('network off', '', 'no relay: the guest will have no network card');
   try {
@@ -138,14 +191,45 @@ async function checkRelay() {
       fetch(`${url}/v1/session/${(await r.json()).id}`, { method: 'DELETE', headers }).catch(() => {});
       relayOk = `${url} ${token}`;
     }
-    show('relay up', 'on', `${url} answers: a guest booted now gets a network`);
+    show('up', 'on', `${url} answers: a guest booted now gets a network`);
   } catch {
     relayOk = '';
     show('relay unreachable', 'bad', `nothing answers at ${url}`);
   }
 }
 $('relay').onchange = $('relaytoken').onchange = checkRelay;
-setInterval(checkRelay, 5000);
+
+// ---- health: the machine depends on several services; one indicator says whether they are all there ----
+const SERVICES = [['catalogstate', 'catalog'], ['storestate', 'layer store'], ['relaystate', 'relay']];
+function setService(id, text, state, title = '') {
+  const el = $(id);
+  el.className = `chip ${state}`;
+  el.textContent = text;
+  el.title = title;
+  // Without the catalog or the store nothing boots; without the relay a machine only loses its network.
+  const failed = (ids) => SERVICES.filter(([s]) => ids.includes(s) && $(s).classList.contains('bad')).map(([, name]) => name);
+  const down = failed(['catalogstate', 'storestate']), degraded = failed(['relaystate']);
+  const waiting = ['catalogstate', 'storestate'].some((s) => $(s).textContent === 'checking');
+  const sum = $('healthsummary');
+  sum.className = `chip ${down.length ? 'bad' : degraded.length ? 'off' : waiting ? '' : 'on'}`;
+  sum.textContent = down.length ? `services down: ${down.join(', ')}` : degraded.length ? `degraded: ${degraded.join(', ')}` : waiting ? 'checking services' : 'services ok';
+}
+async function checkServices() {
+  try {
+    const r = await fetch('catalog');
+    setService('catalogstate', r.ok ? 'up' : `error ${r.status}`, r.ok ? 'on' : 'bad');
+  } catch {
+    setService('catalogstate', 'unreachable', 'bad');
+  }
+  // Ask for a blob a boot needs, so this checks that the store serves data, not just that it answers.
+  try {
+    const r = await fetch(baseDigest ? STORE + baseDigest : 'layers', { method: baseDigest ? 'HEAD' : 'GET' });
+    setService('storestate', r.ok ? 'up' : r.status === 404 ? 'base layer missing' : `error ${r.status}`, r.ok ? 'on' : 'bad');
+  } catch {
+    setService('storestate', 'unreachable', 'bad');
+  }
+}
+setInterval(() => { checkServices(); checkRelay(); }, 5000);
 
 /** What the worker needs to give the guest a network, or null to leave it without one. */
 function netConfig() {
@@ -158,26 +242,75 @@ function netConfig() {
   return { relayUrl, token, allowPrivate: new URLSearchParams(location.search).has('netprivate') };
 }
 
-const fileBytes = async (input) => (input.files[0] ? input.files[0].arrayBuffer() : null);
+// ---- the catalog: what the backend offers to boot. The page adds nothing of its own. ----
+let catalog = { kernels: [], initramfs: null, bases: [] };
+const KERNEL = 'subimago.kernel';
+const size = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MiB` : `${Math.round(n / 1024)} KiB`);
+
+/** List the kernels, keeping the user's choice while the backend still offers it. */
+function fillKernels() {
+  const list = catalog.kernels;
+  $('kernel').replaceChildren(...list.map((k) => {
+    const o = document.createElement('option');
+    o.value = k.id;
+    o.textContent = `${k.name} · ${size(k.bytes)}`;
+    return o;
+  }));
+  const want = localStorage.getItem(KERNEL);
+  $('kernel').value = (list.find((k) => k.id === want) ?? list.find((k) => k.id === 'Image') ?? list[0])?.id ?? '';
+}
+$('kernel').onchange = () => localStorage.setItem(KERNEL, $('kernel').value);
+
+async function loadCatalog() {
+  const r = await fetch('catalog');
+  if (!r.ok) throw new Error(`catalog: ${r.status}`);
+  catalog = await r.json();
+  bases = catalog.bases.filter((b) => HEX.test(b.digest)).map((b) => ({ ...b, key: b.id === 'alpine' ? 'subimago.layers' : `subimago.layers.${b.id}` }));
+  fillKernels();
+  catalogView.kernels = catalog.kernels;
+  // The same base keeps the stack on screen (which may hold a layer that is not uploaded yet).
+  const same = bases.find((b) => b.id === chosen?.id);
+  if (!same) return selectBase(localStorage.getItem(BASE));
+  chosen = same;
+  baseDigest = same.digest;
+  renderBases();
+}
+function renderBases() {
+  builder.bases = runningView.bases = catalogView.bases = bases;
+}
 
 // ---- the layer stack: what is in it, and whether it can be trusted ----
 //
 // Rule: a layer is usable only if its own manifest is intact AND everything below it is usable. The
 // Rust validator (compiled into subimago.wasm) decides manifests; this page adds the data check.
 
-const SAVED = 'subimago.layers';
+// The base is the bottom layer of a stack. The backend says which exist; each keeps its own stack on top.
+const BASE = 'subimago.base';
+let bases = [];        // from the catalog
+let chosen = null;     // the one selected
 let baseDigest = null;
-let extra = JSON.parse(localStorage.getItem(SAVED) ?? '[]').filter((d) => HEX.test(d));
+let extra = [];
+const savedStack = (b) => JSON.parse(localStorage.getItem(b.key) ?? '[]').filter((d) => HEX.test(d));
 let committedHere = new Set(); // layers committed in this page (shown as such)
 let lastStatus = null; // previous status report from the worker, for the current speed
 let booted = [];       // [base, ...layers] the running guest has active
+let ran = [];          // the same, kept after it stops so the console still says what it was
 let util = null;       // a wasm instance used only for validation (no machine)
 let info = null;       // { report, parsed, manifests }
+let listing = [];      // what the store holds, with each layer's dependencies
 let dataBad = new Map(); // chunk digest -> 'missing' | 'corrupt' (from /have and "Verify all data")
 let pending = null;    // a committed layer that has not reached the store yet
 let refreshing = Promise.resolve();
 
-const saveExtra = () => localStorage.setItem(SAVED, JSON.stringify(extra));
+const saveExtra = () => chosen && localStorage.setItem(chosen.key, JSON.stringify(extra));
+const isBase = (digest) => bases.some((b) => b.digest === digest);
+
+function selectBase(id) {
+  chosen = bases.find((b) => b.id === id) ?? bases[0] ?? null;
+  baseDigest = chosen?.digest ?? null;
+  extra = chosen ? savedStack(chosen) : [];
+  renderBases();
+}
 
 /** Fetch a blob from the store and check its hash here too: a damaged or swapped blob is reported, never used. */
 async function fetchVerified(digest) {
@@ -228,49 +361,95 @@ async function doRefresh() {
 }
 
 function renderPanel(notice) {
-  if (notice !== undefined) panel.notice = notice;
-  if (!info) { panel.stack = []; return; }
-  panel.stack = info.report.layers.map((l, i) => ({
+  if (notice !== undefined) builder.notice = runningView.notice = notice;
+  catalogView.booted = running ? [...booted] : [];
+  const layers = (info?.report.layers ?? []).map((l, i) => ({
     ...l,
     role: i === 0 ? 'base' : committedHere.has(l.digest) ? 'session' : 'layer',
     parsed: info.parsed[i],
     running: running && booted.includes(l.digest),
     pending: pending?.digest === l.digest,
   }));
+  builder.stack = layers;
+  runningView.stack = layers.filter((l) => ran.includes(l.digest));
 }
 
 async function refreshKnown() {
-  try { panel.known = await (await fetch('layers')).json(); } catch { panel.known = []; }
+  let list = [];
+  try { list = await (await fetch('layers')).json(); } catch { /* shown as empty */ }
+  builder.known = runningView.known = catalogView.store = listing = list;
 }
 
-panel.fetchBlob = async (d) => {
+catalogView.fetchBlob = async (d) => {
   const r = await fetchVerified(d);
   if (r.status !== 'ok') throw new Error(r.status === 'corrupt' ? 'data failed verification' : 'data is not in the store');
   return r.bytes;
 };
 
-panel.addEventListener('layer-add', async ({ detail: { digest } }) => {
+app.addEventListener('layer-add', async ({ detail: { digest } }) => {
   if (!HEX.test(digest)) return setStatus('a layer digest is 64 hex characters', true);
-  if (digest === baseDigest || extra.includes(digest)) return setStatus('that layer is already in the stack');
+  if (isBase(digest)) return setStatus('that is a base layer: pick it as the base instead', true);
+  if (extra.includes(digest)) return setStatus('that layer is already in the stack');
+  await refreshKnown();
+  if (!compatibleStack([baseDigest, ...extra, digest], listing)) return setStatus('that layer was built on a different stack: select it in the tree instead', true);
   extra.push(digest);
   saveExtra();
   await refreshStack();
-  setStatus(info?.report.ok ? `added ${digest.slice(0, 12)}…` : 'that layer cannot be used (see the Stack tab)', !info?.report.ok);
+  setStatus(info?.report.ok ? `added ${digest.slice(0, 12)}…` : 'that layer cannot be used (see the stack)', !info?.report.ok);
 });
 
-panel.addEventListener('layer-remove', async ({ detail: { digest } }) => {
-  extra = extra.filter((d) => d !== digest);
+app.addEventListener('layer-remove', async ({ detail: { digest } }) => {
+  // Whatever was built on it goes with it (out of the stack, not out of the store).
+  const rest = extra.filter((d) => d !== digest);
+  const kept = [];
+  for (const d of rest) if (compatibleStack([baseDigest, ...kept, d], listing)) kept.push(d);
+  extra = kept;
   saveExtra();
+  await refreshStack();
+  if (rest.length > kept.length) setStatus(`also took off ${rest.length - kept.length} layer(s) built on it`);
+});
+
+app.addEventListener('layer-use', async ({ detail: { digest } }) => {
+  if (running) return setStatus('stop the machine first', true);
+  await refreshKnown();
+  const layer = listing.find((l) => l.digest === digest);
+  const stack = [...(layer?.chain ?? []), digest]; // a base has no chain: just itself
+  const base = bases.find((b) => b.digest === stack[0]);
+  if (!layer || !base) return setStatus('it was built on a base the server no longer offers', true);
+  selectBase(base.id);
+  localStorage.setItem(BASE, base.id);
+  extra = stack.slice(1);
+  saveExtra();
+  renderBases();
+  dataBad.clear();
+  builder.notice = null;
   await refreshStack();
 });
 
-panel.addEventListener('refresh-known', refreshKnown);
+app.addEventListener('layer-delete', async ({ detail: { digest } }) => {
+  if (!HEX.test(digest) || isBase(digest) || (running && booted.includes(digest))) return;
+  if (!confirm(`Delete layer ${digest.slice(0, 12)}… from the store?\n\nThis cannot be undone. Layers committed on top of it keep their own files but may depend on what it added.`)) return;
+  try {
+    const r = await fetch(`layers/${digest}`, { method: 'DELETE' });
+    const reply = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(reply.error ?? String(r.status));
+    dataBad.clear();
+    if (extra.includes(digest)) { extra = extra.filter((d) => d !== digest); saveExtra(); }
+    setStatus(`deleted layer ${digest.slice(0, 12)}… (${reply.chunks} chunks freed${reply.swept ? '' : '; data kept because the store has damaged layers'})`);
+  } catch (e) {
+    setStatus(`could not delete the layer: ${e.message}`, true);
+  }
+  await refreshKnown();
+  await refreshStack();
+});
 
-panel.addEventListener('refresh-changes', () => worker?.postMessage({ type: 'changes' }));
+app.addEventListener('refresh-known', refreshKnown);
+
+app.addEventListener('refresh-changes', () => worker?.postMessage({ type: 'changes' }));
 
 /** Download every data chunk the stack names and check its hash. Slow on big stacks, but it is the only way to
  *  know the data itself is intact (the store is not trusted, and neither is a disk). */
-panel.addEventListener('verify-data', async () => {
+app.addEventListener('verify-data', async () => {
   if (!info?.manifestsOk?.[0]) return setStatus('there is no valid base layer to verify', true);
   // Judge by the manifests, not by earlier data results, so a damaged chunk that was repaired can be re-checked.
   const chunks = [...new Set(info.manifestsOk.flatMap((p) => (p ? p.entries.flatMap((e) => e.chunks.map((c) => c.digest)) : [])))];
@@ -280,7 +459,7 @@ panel.addEventListener('verify-data', async () => {
     for (let d; (d = queue.pop()); ) {
       const r = await fetchVerified(d);
       if (r.status === 'ok') dataBad.delete(d); else dataBad.set(d, r.status);
-      if (++done % 10 === 0 || done === chunks.length) panel.notice = { kind: 'info', text: `verifying data: ${done} / ${chunks.length} chunks…` };
+      if (++done % 10 === 0 || done === chunks.length) builder.notice = { kind: 'info', text: `verifying data: ${done} / ${chunks.length} chunks…` };
     }
   }));
   const bad = chunks.filter((d) => dataBad.has(d)).length;
@@ -310,6 +489,7 @@ async function finishCommit(digest, blobs) {
     if (!extra.includes(digest)) extra.push(digest); // so it shows up, flagged as not uploaded
     committedHere.add(digest);
     await refreshStack();
+    showStack(true);
     renderPanel({ kind: 'error', text: `Committed, but not saved: ${e.message}`, action: { event: 'retry-upload', label: 'Retry upload' } });
     return setStatus('commit not uploaded', true);
   }
@@ -318,16 +498,17 @@ async function finishCommit(digest, blobs) {
   committedHere.add(digest);
   if (!extra.includes(digest)) extra.push(digest);
   booted.push(digest);
+  ran.push(digest);
   saveExtra();
   await refreshStack();
   refreshKnown();
   const ok = info?.report.ok;
-  renderPanel(ok ? { kind: 'info', text: `Saved layer ${digest.slice(0, 12)}…, now part of your stack. It is verified and active at the next boot.` } : { kind: 'error', text: 'The saved layer did not verify when read back. Check the Stack tab.' });
+  renderPanel(ok ? { kind: 'info', text: `Saved layer ${digest.slice(0, 12)}…, now part of your stack. It is verified and active at the next boot.` } : { kind: 'error', text: 'The saved layer did not verify when read back. Check the stack.' });
   setStatus(ok ? `committed and saved layer ${digest.slice(0, 12)}…` : 'saved layer failed verification', !ok);
   term.writeln(`\r\n\x1b[36msubimago: committed layer ${digest}\x1b[0m`);
 }
 
-panel.addEventListener('retry-upload', () => pending && finishCommit(pending.digest, pending.blobs));
+app.addEventListener('retry-upload', () => pending && finishCommit(pending.digest, pending.blobs));
 
 // ---- the machine ----
 
@@ -354,7 +535,7 @@ function spawn(first) {
       if (!m.digest) return setStatus('nothing changed since boot: no layer to commit');
       finishCommit(m.digest, m.blobs);
     } else if (m.type === 'changes') {
-      panel.changes = m.changes;
+      changesView.changes = m.changes;
     } else if (m.type === 'exit') {
       setStatus(m.reboot ? 'guest rebooted' : `guest exited (${m.code})`);
       setRunning(false);
@@ -370,15 +551,19 @@ function spawn(first) {
   hasFs = !!first.msg.fs; // after stop(), which clears these
   lazyFs = !!first.msg.fs?.storeUrl;
   booted = hasFs ? [first.msg.fs.base, ...first.msg.fs.layers] : [];
+  ran = [...booted];
+  changesView.changes = null;
   $('machine').reset();
-  $('machine').stackBytes = hasFs ? panel.stack.filter((l) => booted.includes(l.digest)).reduce((n, l) => n + (l.bytes || 0), 0) : 0;
-  if (!$('machine').hidden) worker.postMessage({ type: 'telemetry', on: true });
+  $('machine').stackBytes = hasFs ? builder.stack.filter((l) => booted.includes(l.digest)).reduce((n, l) => n + (l.bytes || 0), 0) : 0;
   setRunning(true);
+  showView('machine');
+  showScreen('console');
 }
 
 function stop() {
   worker?.terminate();
   worker = null;
+  sampling = false;
   feat.runtime = feat.jit = null;
   renderFeatures();
   setRunning(false);
@@ -387,24 +572,25 @@ function stop() {
 $('boot').onclick = async () => {
   try {
     setStatus('loading…');
+    await loadCatalog();
     await refreshStack();
-    const own = await fileBytes($('initrd'));
-    let fs = null;
-    if (!own && baseDigest) {
-      // Never boot a stack that is not entirely valid: a bad layer would otherwise surface as odd guest errors.
-      if (!info?.report.ok) {
-        const bad = info?.report.layers.find((l) => !l.usable);
-        panel.select('stack');
-        $('layerstoggle').dispatchEvent(new CustomEvent('open'));
-        return setStatus(`the layer stack is not valid${bad ? `: layer ${bad.index} is ${bad.status}` : ''}. Fix or remove it in the Layers panel.`, true);
-      }
-      fs = { base: baseDigest, layers: extra, blobs: info.manifests, storeUrl: STORE };
+    const image = catalog.kernels.find((k) => k.id === $('kernel').value);
+    const { initramfs } = catalog;
+    if (!image) return setStatus('the server offers no kernel. Run `make linux` there.', true);
+    if (!initramfs || !baseDigest) return setStatus('the server offers no base layer. Run `make layer` there.', true);
+    // Never boot a stack that is not entirely valid: a bad layer would otherwise surface as odd guest errors.
+    if (!info?.report.ok) {
+      const bad = info?.report.layers.find((l) => !l.usable);
+      return setStatus(`the layer stack is not valid${bad ? `: layer ${bad.index} is ${bad.status}` : ''}. Fix or remove it in the stack.`, true);
     }
+    const misfit = info.report.layers.find((l) => l.builtOn === false);
+    if (misfit) return setStatus(`layer ${misfit.index} was built on a different stack: pick a saved state, or remove it`, true);
+    const fs = { base: baseDigest, layers: extra, blobs: info.manifests, storeUrl: STORE };
     known = [];
     const [wasm, kernel, initrd] = await Promise.all([
       wasmBytes(),
-      (await fileBytes($('kernel'))) ?? fetchBytes('guest/Image'),
-      own ?? fetchBytes(fs ? 'guest/initramfs-9p.cpio.gz' : 'guest/initramfs.cpio.gz').catch(() => null),
+      fetchBytes(image.url),
+      fetchBytes(initramfs.url),
     ]);
     await relayFound;
     const net = netConfig();
@@ -412,36 +598,19 @@ $('boot').onclick = async () => {
     const cmdline = $('cmdline').value + (net ? ` subimago.epoch=${Math.floor(Date.now() / 1000)}` : '');
     spawn({
       msg: { type: 'start', wasm, kernel, initrd, net, cmdline, ramMib: 256, fs, nojit: new URLSearchParams(location.search).has('nojit') },
-      transfer: [wasm, kernel, ...(initrd ? [initrd] : [])],
+      transfer: [wasm, kernel, initrd],
     });
-    $('commit').disabled = !fs;
+    $('commit').disabled = false;
     setStatus('booting…');
   } catch (e) {
-    setStatus(`${e.message}. Run \`make linux\` or choose files.`, true);
+    setStatus(e.message, true);
   }
 };
 
-$('demo').onclick = async () => {
-  try {
-    const [wasm, program] = await Promise.all([wasmBytes(), fetchBytes('demo/hello.bin')]);
-    spawn({ msg: { type: 'demo', wasm, program, supervisor: false, ramMib: 16 }, transfer: [wasm, program] });
-  } catch (e) {
-    setStatus(`${e.message}. Run \`make baremetal\` first.`, true);
-  }
-};
-
-$('machinetoggle').onclick = () => {
-  const m = $('machine');
-  m.hidden = !m.hidden;
-  worker?.postMessage({ type: 'telemetry', on: !m.hidden });
-  fit.fit();
-};
 $('commit').onclick = () => worker?.postMessage({ type: 'commit', known });
 
-$('stop').onclick = () => { stop(); setStatus('stopped'); };
-
-$('layerstoggle').onclick = () => { panel.hidden = !panel.hidden; requestAnimationFrame(() => fit.fit()); };
-$('layerstoggle').addEventListener('open', () => { panel.hidden = false; requestAnimationFrame(() => fit.fit()); });
+$('stop').onclick = () => { stop(); setStatus('stopped'); showScreen('setup'); };
+$('again').onclick = () => showScreen('setup');
 
 // Keyboard -> UART. xterm gives us the exact byte sequences a terminal would send.
 term.onData((s) => {
@@ -450,17 +619,16 @@ term.onData((s) => {
     worker.postMessage({ type: 'input', data }, [data.buffer]);
   }
 });
-term.focus();
 
-// ---- start: find the base layer and validate the stack so it can be explored before booting ----
+// ---- start: ask the backend what there is, and validate the stack so it can be explored before booting ----
 (async () => {
   try {
-    const r = await fetch('guest/base.digest');
-    const d = r.ok ? (await r.text()).trim() : null;
-    baseDigest = d && HEX.test(d) ? d : null;
-  } catch { baseDigest = null; }
-  if (!baseDigest) panel.hidden = true;
+    await loadCatalog();
+  } catch (e) {
+    setStatus(`the server has no catalog (${e.message})`, true);
+  }
   await refreshStack();
   refreshKnown();
+  checkServices();
   fit.fit();
 })();
