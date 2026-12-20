@@ -39,6 +39,8 @@ Not yet:
   next phase.
 - No snapshot and restore of a running machine.
 - One CPU core. Python and Node inside the guest are still goals.
+- No machine size controls on the page: it always boots with 256 MiB and runs as fast as
+  it can.
 
 ## Getting started
 
@@ -102,6 +104,9 @@ count. For full coverage run `make fetch-isa baremetal linux layer` first, and
   security boundary, and it's the whole boundary.
 - **Cheap at scale.** One is convenient. A thousand simultaneously should still be
   reasonable.
+- **Sized to the job.** Whoever starts a machine should choose its memory, its number of
+  CPU cores and a ceiling on its speed (MIPS). Not all there yet: see
+  [machine size](docs/DESIGN.md#machine-size-and-limits).
 
 ## Non-goals
 

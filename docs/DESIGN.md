@@ -147,6 +147,35 @@ map of which guest RAM pages hold data (scanned a slice at a time), and the
 layer downloads. The worker samples twice a second, only while the panel is
 open.
 
+## Machine size and limits
+
+We want three settings per instance, chosen by whoever starts it, from the page,
+the JavaScript API and the CLI.
+
+| Setting | Today | What it takes |
+|---|---|---|
+| **Memory** | settable in the CLI (`--mem`) and the JavaScript API (`ramMib`); the page always uses 256 MiB; above 4 GiB needs the wasm64 build | a control on the page, and sensible bounds checked against what the browser will allocate |
+| **Core count** | one hart | SMP, see below |
+| **Max MIPS** | none: the machine runs as fast as the host allows | the host pacing `run()` slices against a budget per unit of real time |
+
+**Max MIPS** is for keeping many instances from starving each other and the page.
+It should limit how fast a machine runs, not change what it computes. Guest time
+is derived from instructions retired (with idle time supplied by the host), so a
+throttled guest would see its clock run slow unless the pacing accounts for it.
+
+**Multi-core** is the large one. Open points:
+
+- Harts need their own registers, CSRs, TLB and interrupt state, plus IPIs, SBI
+  hart start/stop, remote fences, and LR/SC and AMOs that are correct across harts.
+- The first step could be several harts interleaved on one host thread. That keeps
+  runs deterministic and tests the guest-visible behaviour, but adds no speed.
+- Real parallelism needs wasm threads and shared memory, so the page must be served
+  cross-origin isolated (COOP/COEP headers). It also means shared block caches, a
+  JIT table per worker, locked devices and a weaker-than-sequential memory model to
+  get right.
+- Lock-step testing relies on determinism, so a deterministic single-thread mode
+  should stay.
+
 ## Why our own core
 
 Surveyed 2026-12: the Rust RISC-V crates on crates.io are either stale
@@ -164,4 +193,5 @@ the existing ones remain useful as test oracles.
   boot time once it boots.
 - Relay deployment: who runs it for users of a hosted page? Self-hosted
   only for now.
-- SMP/threads: single hart until phase 7.
+- SMP/threads: single hart until phase 7. Whether the first multi-core version is
+  interleaved or threaded is open (see "Machine size and limits").
