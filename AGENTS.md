@@ -47,7 +47,9 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 - After any change to `block.rs`, `jit.rs`, `mmu.rs` or trap handling, run
   `tests/jit.test.mjs` (lock-step Linux boot with and without the JIT) on **both** wasm
   targets (`WASM_TARGET=wasm64-unknown-unknown`), and the riscv-tests.
-- The JIT only runs in wasm, so native tests don't cover it.
+- There are two JITs: wasm (the browser) and native x86-64 on Linux (the CLI, `x64.rs`).
+  Native `cargo test` covers the second one (`crates/machine/tests/jit_native.rs`, and the
+  riscv-tests in JIT mode); the wasm one is covered only by the Node tests.
 - Compiled code reads the TLB and `Jit` fields by memory offset. `Tlb` and `TlbEntry`
   are `repr(C)` for that reason.
 - Blocks are keyed by physical address and are only dropped by `fence.i` and SBI

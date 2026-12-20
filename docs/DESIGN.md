@@ -7,7 +7,7 @@
                            │ JS shim (thin, in a Worker)
  ┌─────────────────────────▼───────────────────────────────────┐
  │ subimago.wasm (Rust)                                         │
- │  core    RV64 hart: block-cached interpreter + wasm block JIT │
+ │  core    RV64 hart: block-cached interpreter + block JITs (wasm, x86-64) │
  │  devices CLINT/PLIC, UART|virtio-console, virtio-9p, virtio-net │
  │  netstack  userspace gateway: DHCP, DNS, TCP/UDP termination │
  └───────────────────────────────┬──────────────────────────────┘
@@ -134,6 +134,28 @@ for tests). `Cpu::step_block` is what the machine runs:
   fast ops is compiled; the interpreter carries on from the first slow op.
   JS enables it with `Subimago.enableJit()` (the page does, `?nojit` turns it
   off).
+- **Native x86-64 JIT** (`crates/core/src/x64.rs`, Linux only, the CLI): the same
+  ops and the same contract as the wasm JIT, but the generated machine code runs
+  in place, so there is no outbox or host step: a block is compiled the moment it
+  gets hot (50 hits) into an executable arena. It is a template compiler: guest
+  registers stay in memory (no register allocation), loads and stores probe the
+  TLB inline and call helpers otherwise. Compiled blocks jump straight into each
+  other: a static exit that stays on the page goes through a patchable cell that
+  is filled in when its target is compiled, and any other exit (indirect jumps,
+  other pages) asks `native_lookup`, which probes the fetch TLB and the block
+  cache. Each block has a second entry that skips the prologue and checks that
+  the whole block fits in the instruction budget, so counts and interrupt timing
+  stay the interpreter's. `fence.i` throws all native code away. `--no-jit`
+  turns it off. `crates/machine/tests/jit_native.rs` runs Linux in lock step
+  with and without it, and the riscv-tests run in a third, JIT, mode.
+
+  Measured against QEMU 10.0.13 (TCG, one core) booting the same kernel and
+  Alpine userland, boot time subtracted (seconds): shell loop 6.5 (QEMU) / 17.2
+  (interpreter) / 5.9 (JIT); `sha256sum` of 32 MiB 10.6 / 18.4 / 5.2; Python
+  integer loop 2.2 / 8.2 / 2.4; Python JSON decode of a 0.8 MB document 20 times
+  9.9 / 33.3 / 12.1. Without the JIT the interpreter spent about 75 host
+  instructions per guest instruction, 2.4 per cycle, so it was instruction-bound
+  rather than stalled.
 - **32- and 64-bit builds.** The same source builds for `wasm32` and for
   `wasm64` (memory64, tier-3 Rust target: `make web` needs the `rust-src`
   component and skips it with a note otherwise). The wasm64 build lets guest

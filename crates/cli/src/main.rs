@@ -20,11 +20,14 @@ use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
 const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--append CMDLINE] | --bare BIN) [--mem MiB]
-                     [--until TEXT] [--fast-forward] [--stats]
+                     [--until TEXT] [--fast-forward] [--stats] [--no-jit]
                      [--store DIR --base DIGEST [--layer DIGEST]... [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
                      [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
-       subimago build RECIPE [--images DIR] [--store DIR] [--mem MiB] [--no-net] [--timeout SECONDS]   (a layer from FROM/COPY/RUN)
+       subimago build RECIPE [--images DIR] [--store DIR] [--mem MiB] [--no-net] [--no-jit] [--timeout SECONDS]   (a layer from FROM/COPY/RUN)
        subimago layer build DIR --store DIR [--exclude PATH]...                     (print the digest of a new layer)";
+
+/// `--no-jit`: run the block interpreter only (for comparing, or to rule the JIT out).
+pub(crate) static NO_JIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 enum Event {
     Input(Vec<u8>),
@@ -81,6 +84,7 @@ fn main() {
             "--until" => until = Some(val()),
             "--fast-forward" => fast_forward = true,
             "--stats" => stats = true,
+            "--no-jit" => NO_JIT.store(true, std::sync::atomic::Ordering::Relaxed),
             "--store" => store = Some(val()),
             "--base" => base = Some(val()),
             "--layer" => layers.push(val()),
@@ -98,6 +102,9 @@ fn main() {
     let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
 
     let mut m = Machine::new(MachineConfig { ram_mib: mem, sbi: bare.is_none(), fast_forward, ..Default::default() });
+    if !NO_JIT.load(std::sync::atomic::Ordering::Relaxed) {
+        m.cpu.jit_enable(0); // only does anything where a native JIT exists (x86-64 Linux)
+    }
     if let Some(base) = &base {
         let store = Rc::new(DirStore(store.clone().unwrap_or_else(|| die("--base needs --store")).into()));
         let digest = |s: &str| parse_hex(s).unwrap_or_else(|| die(&format!("bad digest {s:?}")));
@@ -273,6 +280,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
             "--store" => store = Some(val().into()),
             "--mem" => o.mem = val().parse().unwrap_or_else(|_| die("bad --mem")),
             "--no-net" => o.network = false,
+            "--no-jit" => NO_JIT.store(true, std::sync::atomic::Ordering::Relaxed),
             "--timeout" => o.step_timeout = Duration::from_secs(val().parse().unwrap_or_else(|_| die("bad --timeout"))),
             _ => die(USAGE),
         }

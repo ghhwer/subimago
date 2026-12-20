@@ -275,6 +275,9 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     }
 
     let mut m = Machine::new(MachineConfig { ram_mib: o.mem, sbi: true, fast_forward: false, ..Default::default() });
+    if !crate::NO_JIT.load(std::sync::atomic::Ordering::Relaxed) {
+        m.cpu.jit_enable(0);
+    }
     m.attach_fs("root", fs);
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let mut cmdline = "console=ttyS0 earlycon=sbi panic=-1 quiet rdinit=/init".to_string();

@@ -55,11 +55,17 @@ pub(crate) struct Jit {
     pub ram_ptr: u64,
     pub ram_len: u64,
     pub ram_base: u64,
+    /// Native build: where compiled blocks live.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub arena: Option<crate::x64::Arena>,
+    /// Jump cells waiting for the block at this physical address to be compiled.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub links: std::collections::HashMap<u64, Vec<usize>>,
 }
 
 impl Jit {
     pub(crate) fn new() -> Self {
-        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0 }
+        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] arena: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] links: Default::default() }
     }
 }
 
@@ -794,13 +800,30 @@ impl<B: Bus> Cpu<B> {
     /// Turn the JIT on. `base` is the first function-table slot the host reserved
     /// for compiled blocks (`BLOCKS` of them). Only meaningful on wasm (32- or 64-bit).
     pub fn jit_enable(&mut self, base: usize) {
-        self.jit.enabled = cfg!(any(target_arch = "wasm32", target_arch = "wasm64"));
+        self.jit.enabled = cfg!(any(target_arch = "wasm32", target_arch = "wasm64", all(target_arch = "x86_64", target_os = "linux")));
         self.jit.base = base;
+        // Compiling natively is cheap: do it early (the browser build pays for a wasm module per block).
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            self.jit.threshold = 50;
+        }
         self.jit.outbox.clear();
         self.jit.pending.clear();
         for b in &mut self.blocks.blocks {
             b.jit_n = 0;
             b.queued = false;
+        }
+    }
+
+    /// Forget all native code (the blocks it was compiled from are gone): called when the block
+    /// cache is flushed, since every jump cell may lead to stale code.
+    pub(crate) fn jit_reset_native(&mut self) {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            if let Some(a) = self.jit.arena.as_mut() {
+                a.reset();
+            }
+            self.jit.links.clear();
         }
     }
 
@@ -845,7 +868,7 @@ impl<B: Bus> Cpu<B> {
         };
         let b = &mut self.blocks.blocks[idx];
         let n = compilable_prefix(&b.ops[..b.n as usize]);
-        if n < 3 {
+        if n < if cfg!(all(target_arch = "x86_64", target_os = "linux")) { 1 } else { 3 } {
             b.hot = 0;
             b.jit_n = 0;
             // Too short to be worth compiling. Mark it so it is not counted again; it stays
@@ -853,8 +876,61 @@ impl<B: Bus> Cpu<B> {
             b.queued = true;
             return;
         }
-        let wasm = compile(&b.ops[..n], &off);
         let bytes: usize = b.ops[..n].iter().map(|o| o.len as usize).sum();
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            let code = crate::x64::compile(&b.ops[..n], &off, native_ld::<B> as *const () as usize, native_st::<B> as *const () as usize, native_lookup::<B> as *const () as usize, b.pa);
+            let arena = match self.jit.arena.as_mut() {
+                Some(a) => a,
+                None => match crate::x64::Arena::new() {
+                    Some(a) => self.jit.arena.insert(a),
+                    None => {
+                        b.queued = true; // no executable memory: stay interpreted
+                        return;
+                    }
+                },
+            };
+            let at = match arena.put(&code.code) {
+                Some(at) => at,
+                None => {
+                    // Full: forget every compiled block and start again.
+                    arena.reset();
+                    self.jit.links.clear();
+                    for blk in self.blocks.blocks.iter_mut() {
+                        blk.jit_n = 0;
+                        blk.queued = false;
+                        blk.hot = 0;
+                    }
+                    return;
+                }
+            };
+            let b = &mut self.blocks.blocks[idx];
+            b.native = at;
+            b.chain = at + code.chain;
+            b.jit_n = n as u8;
+            b.jit_bytes = bytes as u8;
+            b.queued = false;
+            let (pa, gen, chain, whole) = (b.pa, b.gen, b.chain, n == b.n as usize);
+            // Cells of other blocks that were waiting for this one.
+            if whole {
+                for cell in self.jit.links.remove(&pa).unwrap_or_default() {
+                    unsafe { *(cell as *mut usize) = chain };
+                }
+            }
+            // This block's own cells: fill those whose target is already compiled.
+            for (coff, tpa) in code.links {
+                let cell = at + coff;
+                let t = &self.blocks.blocks[crate::block::slot(tpa)];
+                if t.gen == gen && t.pa == tpa && t.jit_n != 0 && t.jit_n == t.n {
+                    unsafe { *(cell as *mut usize) = t.chain };
+                } else {
+                    self.jit.links.entry(tpa).or_default().push(cell);
+                }
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
+        let wasm = compile(&b.ops[..n], &off);
         b.queued = true;
         let (pa, gen) = (b.pa, b.gen);
         let j = &mut self.jit;
@@ -866,7 +942,7 @@ impl<B: Bus> Cpu<B> {
 
     /// Call the compiled code of block `idx` for a block starting at `pc`, with room for `budget`
     /// instructions. Returns how many it retired.
-    #[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
+    #[cfg(any(target_arch = "wasm32", target_arch = "wasm64", all(target_arch = "x86_64", target_os = "linux")))]
     pub(crate) fn jit_run(&mut self, idx: usize, pc: u64, budget: u64) -> u32 {
         // What the inline memory path needs. Nothing a compiled block does can change it:
         // privilege, mstatus and satp only move on slow ops, which end the compiled part.
@@ -882,13 +958,17 @@ impl<B: Bus> Cpu<B> {
             self.jit.ram_len = ram.len() as u64;
             self.jit.ram_base = base;
         }
-        let f: extern "C" fn(u64, u64, u32) -> u32 = unsafe { std::mem::transmute(self.jit.base + idx) };
+        #[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
+        let target = self.jit.base + idx;
+        #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
+        let target = self.blocks.blocks[idx].native;
+        let f: extern "C" fn(u64, u64, u32) -> u32 = unsafe { std::mem::transmute(target) };
         f(self as *mut Self as usize as u64, pc, budget.min(u32::MAX as u64) as u32)
     }
 
-    #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64", all(target_arch = "x86_64", target_os = "linux"))))]
     pub(crate) fn jit_run(&mut self, _idx: usize, _pc: u64, _budget: u64) -> u32 {
-        unreachable!("the JIT is wasm-only")
+        unreachable!("no JIT on this target")
     }
 
     /// Memory helpers called from compiled code. A fault sets `jit.fault` and the
@@ -918,5 +998,30 @@ impl<B: Bus> Cpu<B> {
             self.jit.fault = 1;
             self.jit.exc = e;
         }
+    }
+}
+
+/// The memory helpers as plain C functions, for native compiled code to call.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+extern "C" fn native_ld<B: Bus>(cpu: *mut Cpu<B>, va: u64, size: u32) -> u64 {
+    unsafe { (*cpu).jit_load(va, size) }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+extern "C" fn native_st<B: Bus>(cpu: *mut Cpu<B>, va: u64, val: u64, size: u32) {
+    unsafe { (*cpu).jit_store(va, val, size) }
+}
+
+/// For compiled code that leaves towards a pc it cannot link statically: the compiled block there
+/// (its jump-in entry), or 0 to go back through the interpreter loop.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+extern "C" fn native_lookup<B: Bus>(cpu: *mut Cpu<B>, pc: u64) -> usize {
+    let cpu = unsafe { &mut *cpu };
+    let Some(pa) = cpu.probe_fetch(pc) else { return 0 };
+    let b = &cpu.blocks.blocks[crate::block::slot(pa)];
+    if b.gen == cpu.blocks.gen && b.pa == pa && b.jit_n != 0 && b.jit_n == b.n {
+        b.chain
+    } else {
+        0
     }
 }

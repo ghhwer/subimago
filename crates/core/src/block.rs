@@ -194,20 +194,27 @@ fn predecode(inst: u32, raw: u32, len: u8) -> Op {
     Op { kind, rd, rs1, rs2, len, imm, inst, raw }
 }
 
+/// The fields a block lookup and entry touch come first, so they share one cache line with each
+/// other (the ops that follow are 768 bytes, and the cache is far bigger than the CPU's).
 #[derive(Clone)]
+#[repr(C)]
 pub(crate) struct Block {
     pub gen: u32,
-    pub pa: u64,
     pub n: u8,
-    pub ops: [Op; MAX_OPS],
-    /// Executions so far, until it is compiled.
-    pub hot: u16,
     /// Leading ops the installed JIT code covers (0: none).
     pub jit_n: u8,
     /// Bytes of guest code those ops span.
     pub jit_bytes: u8,
     /// Handed to the host and not yet installed.
     pub queued: bool,
+    /// Executions so far, until it is compiled.
+    pub hot: u16,
+    pub pa: u64,
+    /// Native build: address of the compiled code for the first `jit_n` ops ...
+    pub native: usize,
+    /// ... and the entry other compiled blocks jump to.
+    pub chain: usize,
+    pub ops: [Op; MAX_OPS],
 }
 
 pub(crate) struct BlockCache {
@@ -217,7 +224,7 @@ pub(crate) struct BlockCache {
 
 impl BlockCache {
     pub(crate) fn new() -> Self {
-        let empty = Block { gen: 0, pa: 0, n: 0, ops: [NOP; MAX_OPS], hot: 0, jit_n: 0, jit_bytes: 0, queued: false };
+        let empty = Block { gen: 0, pa: 0, n: 0, ops: [NOP; MAX_OPS], hot: 0, jit_n: 0, jit_bytes: 0, queued: false, native: 0, chain: 0 };
         Self { gen: 1, blocks: vec![empty; BLOCKS] }
     }
     /// (live blocks, of which compiled, bytes the cache occupies)
@@ -251,7 +258,7 @@ fn ends_block(inst: u32) -> bool {
 
 /// Multiplicative hashing: XORing the page number into the offset made blocks of different pages
 /// evict each other, losing their hit counts and compiled code.
-fn slot(pa: u64) -> usize {
+pub(crate) fn slot(pa: u64) -> usize {
     ((pa >> 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BLOCKS.trailing_zeros())) as usize
 }
 
@@ -352,6 +359,9 @@ impl<B: Bus> Cpu<B> {
             }
         }
         let mut slow = false;
+        // SAFETY: `blocks` is never resized, `idx` is in range, `i < limit <= n <= MAX_OPS`, and nothing
+        // rebuilds this slot until the loop is left (`build_block` runs only on entry).
+        let ops = self.blocks.blocks[idx].ops.as_ptr();
         macro_rules! leave {
             ($chain:expr) => {{
                 self.pc = pc;
@@ -370,7 +380,7 @@ impl<B: Bus> Cpu<B> {
             }};
         }
         while i < limit {
-            let op = self.blocks.blocks[idx].ops[i];
+            let op = unsafe { *ops.add(i) };
             let a = self.regs[op.rs1 as usize & 31];
             let b = self.regs[op.rs2 as usize & 31];
             let imm = op.imm as i64 as u64;

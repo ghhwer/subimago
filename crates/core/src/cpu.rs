@@ -109,6 +109,7 @@ impl<B: Bus> Cpu<B> {
     pub fn flush_tlb(&mut self) {
         self.tlb.flush();
         self.blocks.flush(); // SBI fences include remote fence.i
+        self.jit_reset_native();
         self.stats.flushes += 1;
     }
 
@@ -411,6 +412,7 @@ impl<B: Bus> Cpu<B> {
                 // FENCE is a no-op (single hart); FENCE.I drops the decoded blocks.
                 if f3 == 1 {
                     self.blocks.flush();
+                    self.jit_reset_native();
                     self.stats.flushes += 1;
                 }
             }

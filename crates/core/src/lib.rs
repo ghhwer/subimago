@@ -6,6 +6,8 @@
 
 pub mod bus;
 mod block;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod x64;
 mod jit;
 pub mod cpu;
 pub mod csr;

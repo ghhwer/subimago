@@ -118,6 +118,19 @@ impl<B: Bus> Cpu<B> {
         self.walk(va, a, prv, tag, slot)
     }
 
+    /// The physical address of `va` if it can be had without a page-table walk, for fetching
+    /// (no side effects: a miss just says "not now").
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn probe_fetch(&self, va: u64) -> Option<u64> {
+        let prv = self.prv;
+        if prv == Prv::M || self.csr.satp >> 60 == 0 {
+            return Some(va);
+        }
+        let vpn = va >> 12;
+        let e = self.tlb.sets[0][(vpn as usize) & (TLB_SIZE - 1)];
+        (e.tag == vpn << 4 | self.translation_ctx(prv)).then(|| e.ppn << 12 | (va & 0xfff))
+    }
+
     #[inline(never)]
     fn walk(&mut self, va: u64, a: Access, prv: Prv, tag: u64, slot: usize) -> Result<u64, Exception> {
         self.stats.tlb_misses += 1;

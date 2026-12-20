@@ -27,7 +27,7 @@ Working:
 - **Layered filesystem**: an immutable base plus content-addressed diff layers, served
   over virtio-9p. File data streams in as the guest reads it, and a session's changes
   can be committed as a new layer. See [docs/STORAGE.md](docs/STORAGE.md).
-- **Speed**: a block-cached interpreter and a WebAssembly JIT. See
+- **Speed**: a block-cached interpreter, a WebAssembly JIT for the page and an x86-64 JIT for the CLI (`--no-jit` turns it off). See
   [docs/DESIGN.md](docs/DESIGN.md#execution-engine) for measurements and limits.
 - **64-bit build** (memory64) for more than 4 GiB of guest RAM.
 - **Side panels** while a machine runs (toggled from the right edge): what it has changed on disk, and live CPU time, JIT, cache, memory and disk streaming figures.
