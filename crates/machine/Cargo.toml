@@ -2,6 +2,7 @@
 name = "subimago-machine"
 version = "0.0.1"
 edition.workspace = true
+license.workspace = true
 description = "A RISC-V virt-style machine around the Subimago core: RAM, CLINT, PLIC, UART, native SBI, device tree."
 
 [dependencies]

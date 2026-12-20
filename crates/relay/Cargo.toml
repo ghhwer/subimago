@@ -2,6 +2,7 @@
 name = "subimago-relay"
 version = "0.0.1"
 edition.workspace = true
+license.workspace = true
 description = "Stream relay: lets a sandboxed page reach TCP through plain fetch()."
 
 [dependencies]

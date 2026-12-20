@@ -2,6 +2,7 @@
 name = "subimago-net"
 version = "0.0.1"
 edition.workspace = true
+license.workspace = true
 description = "The guest's network: a userspace gateway (DHCP, DNS, TCP termination) and the relay wire format."
 
 [dependencies]

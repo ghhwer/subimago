@@ -4,7 +4,7 @@ members = ["crates/core", "crates/net", "crates/relay", "crates/machine", "crate
 
 [workspace.package]
 edition = "2021"
-license = "TBD"
+license = "MIT OR Apache-2.0"
 
 [profile.release]
 opt-level = 3

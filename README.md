@@ -148,4 +148,13 @@ count. For full coverage run `make fetch-isa baremetal linux layer` first, and
 
 ## License
 
-TBD.
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this project by you, as defined in the Apache-2.0 license, shall
+be dual licensed as above, without any additional terms or conditions.
+
+The vendored [xterm.js](web/vendor/xterm) is MIT licensed by its own authors. The
+guest images you build contain third-party software, such as the Linux kernel and
+BusyBox (both GPL-2.0), which keeps its own licenses.
