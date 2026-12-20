@@ -21,12 +21,12 @@ use crate::cpu::{Access, Cpu};
 use crate::rvc;
 
 pub(crate) const MAX_OPS: usize = 32;
-const BLOCKS: usize = 8192;
+pub(crate) const BLOCKS: usize = 8192;
 
 /// Op kinds with a dedicated fast path; everything else is `SLOW` and goes
 /// through `Cpu::execute`. Branches and stores have `rd == 0` so the common
 /// write-back (to x0, then x0 is zeroed) is harmless.
-mod k {
+pub(crate) mod k {
     pub const SLOW: u8 = 0;
     pub const ADDI: u8 = 1;
     pub const SLTI: u8 = 2;
@@ -82,18 +82,18 @@ mod k {
 }
 
 #[derive(Clone, Copy)]
-struct Op {
-    kind: u8,
-    rd: u8,
-    rs1: u8,
-    rs2: u8,
-    len: u8,
+pub(crate) struct Op {
+    pub kind: u8,
+    pub rd: u8,
+    pub rs1: u8,
+    pub rs2: u8,
+    pub len: u8,
     /// Sign-extended immediate (I, S, B, U or J form depending on `kind`).
-    imm: i32,
+    pub imm: i32,
     /// The (RVC-expanded) 32-bit instruction, for the slow path.
-    inst: u32,
+    pub inst: u32,
     /// What the guest wrote, for `tval` of an illegal instruction.
-    raw: u32,
+    pub raw: u32,
 }
 
 const NOP: Op = Op { kind: k::SLOW, rd: 0, rs1: 0, rs2: 0, len: 0, imm: 0, inst: 0, raw: 0 };
@@ -194,22 +194,31 @@ fn predecode(inst: u32, raw: u32, len: u8) -> Op {
     Op { kind, rd, rs1, rs2, len, imm, inst, raw }
 }
 
-struct Block {
-    gen: u32,
-    pa: u64,
-    n: u8,
-    ops: [Op; MAX_OPS],
+#[derive(Clone)]
+pub(crate) struct Block {
+    pub gen: u32,
+    pub pa: u64,
+    pub n: u8,
+    pub ops: [Op; MAX_OPS],
+    /// Executions so far, until it is compiled.
+    pub hot: u16,
+    /// Leading ops the installed JIT code covers (0: none).
+    pub jit_n: u8,
+    /// Bytes of guest code those ops span.
+    pub jit_bytes: u8,
+    /// Handed to the host and not yet installed.
+    pub queued: bool,
 }
 
 pub(crate) struct BlockCache {
-    gen: u32,
-    blocks: Vec<Block>,
+    pub gen: u32,
+    pub blocks: Vec<Block>,
 }
 
 impl BlockCache {
     pub(crate) fn new() -> Self {
-        let empty = Block { gen: 0, pa: 0, n: 0, ops: [NOP; MAX_OPS] };
-        Self { gen: 1, blocks: (0..BLOCKS).map(|_| Block { ..empty }).collect() }
+        let empty = Block { gen: 0, pa: 0, n: 0, ops: [NOP; MAX_OPS], hot: 0, jit_n: 0, jit_bytes: 0, queued: false };
+        Self { gen: 1, blocks: vec![empty; BLOCKS] }
     }
     /// Forget every block (O(1): the generation no longer matches).
     pub(crate) fn flush(&mut self) {
@@ -298,6 +307,37 @@ impl<B: Bus> Cpu<B> {
         // Instructions retired on the fast path but not yet added to `instret`.
         let mut pending = 0u64;
         let mut i = 0usize;
+        if self.jit.enabled {
+            let blk = &mut self.blocks.blocks[idx];
+            if blk.jit_n != 0 {
+                // Only run compiled code for a whole prefix, so budgets behave as in the interpreter.
+                if max >= blk.jit_n as u64 {
+                    let jn = blk.jit_n as usize;
+                    let ret = self.jit_run(idx, pc) as usize;
+                    self.csr.instret = self.csr.instret.wrapping_add(ret as u64);
+                    if self.jit.fault != 0 {
+                        self.jit.fault = 0;
+                        let e = self.jit.exc;
+                        self.instret_written = false;
+                        self.take_trap(e.cause, e.tval, false);
+                        return (ret as u64 + 1, false);
+                    }
+                    // `ret == jn` is also what a taken branch at the last compiled op returns, so
+                    // check where the pc ended up.
+                    if ret < jn || jn == n as usize || self.pc != pc.wrapping_add(self.blocks.blocks[idx].jit_bytes as u64) {
+                        return (ret as u64, true);
+                    }
+                    // Compiled prefix ran to its end: the interpreter carries on.
+                    i = jn;
+                    pc = self.pc;
+                }
+            } else if !blk.queued {
+                blk.hot = blk.hot.saturating_add(1);
+                if blk.hot >= self.jit.threshold {
+                    self.jit_queue(idx);
+                }
+            }
+        }
         let mut slow = false;
         macro_rules! leave {
             ($chain:expr) => {{
@@ -483,5 +523,8 @@ impl<B: Bus> Cpu<B> {
         b.pa = pa;
         b.n = n as u8;
         b.ops = ops;
+        b.hot = 0;
+        b.jit_n = 0;
+        b.queued = false;
     }
 }

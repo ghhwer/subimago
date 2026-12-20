@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use subimago_machine::vfs::{Digest, Limits, MemStore, Quota, Store, Vfs};
-use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
+use subimago_machine::{Cpu, Machine, MachineConfig, Soc, Stop, RAM_BASE};
 
 #[derive(Default)]
 struct State {
@@ -186,6 +186,97 @@ pub extern "C" fn sm_skip_time(ticks: u64) {
 #[no_mangle]
 pub extern "C" fn sm_instret() -> u64 {
     with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.csr.instret))
+}
+
+// ---- JIT (see crates/core/src/jit.rs) ----
+//
+// JS grows the exported function table by `sm_jit_slots()`, passes the first new index to
+// `sm_jit_enable`, then after every `sm_run` slice installs whatever `sm_jit_outbox_*`
+// holds (records of `idx: u32, len: u32, wasm`) at slot `base + idx` and calls `sm_jit_ack`.
+// The module it compiles imports `env.memory`, `env.ld` and `env.st` (the two helpers below).
+
+#[no_mangle]
+pub extern "C" fn sm_jit_slots() -> u32 {
+    Cpu::<Soc>::jit_slots() as u32
+}
+
+#[no_mangle]
+pub extern "C" fn sm_jit_enable(base: u32) -> i32 {
+    with(|st| match st.machine.as_mut() {
+        Some(m) => {
+            m.cpu.jit_enable(base as usize);
+            0
+        }
+        None => fail(st, "no machine"),
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn sm_jit_outbox_ptr() -> *const u8 {
+    with(|st| st.machine.as_ref().map_or(std::ptr::null(), |m| m.cpu.jit_outbox().as_ptr()))
+}
+
+#[no_mangle]
+pub extern "C" fn sm_jit_outbox_len() -> usize {
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.jit_outbox().len()))
+}
+
+#[no_mangle]
+pub extern "C" fn sm_jit_ack() {
+    with(|st| {
+        if let Some(m) = st.machine.as_mut() {
+            m.cpu.jit_ack();
+        }
+    })
+}
+
+/// Called by compiled code, which runs inside `sm_run`: must not touch `STATE`.
+///
+/// # Safety
+/// `cpu` is the hart pointer the emulator itself passed to the compiled function.
+#[no_mangle]
+pub unsafe extern "C" fn sm_jit_ld(cpu: *mut Cpu<Soc>, addr: u64, size: u32) -> u64 {
+    (*cpu).jit_load(addr, size)
+}
+
+/// # Safety
+/// As for `sm_jit_ld`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_jit_st(cpu: *mut Cpu<Soc>, addr: u64, val: u64, size: u32) {
+    (*cpu).jit_store(addr, val, size)
+}
+
+/// Hits before a block is compiled (tuning).
+#[no_mangle]
+pub extern "C" fn sm_jit_threshold(n: u32) {
+    with(|st| {
+        if let Some(m) = st.machine.as_mut() {
+            m.cpu.jit_set_threshold(n.min(65535) as u16);
+        }
+    })
+}
+
+/// Where guest RAM lives in wasm memory, and how big it is (differential tests).
+#[no_mangle]
+pub extern "C" fn sm_ram_ptr() -> *const u8 {
+    with(|st| st.machine.as_ref().map_or(std::ptr::null(), |m| m.cpu.bus.ram.as_ptr()))
+}
+
+#[no_mangle]
+pub extern "C" fn sm_ram_len() -> usize {
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.bus.ram.len()))
+}
+
+/// Program counter (debugging and differential tests).
+#[no_mangle]
+pub extern "C" fn sm_pc() -> u64 {
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.pc))
+}
+
+/// Integer register `i` (0..31); out of range reads as 0.
+#[no_mangle]
+pub extern "C" fn sm_reg(i: u32) -> u64 {
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.regs.get(i as usize).copied().unwrap_or(0)))
 }
 
 #[no_mangle]

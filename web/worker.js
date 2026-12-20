@@ -84,6 +84,10 @@ onmessage = async (e) => {
   try {
     if (m.type === 'start' || m.type === 'demo') {
       sm = (await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, sbi: m.type === 'start' || !!m.supervisor, fastForward: false });
+      // Compile hot blocks to wasm (see crates/core/src/jit.rs). `?nojit` on the page URL turns it off.
+      if (!m.nojit) {
+        try { sm.enableJit(); } catch (e) { console.warn('JIT unavailable:', e); }
+      }
       if (m.fs) {
         for (const b of m.fs.blobs) sm.putBlob(new Uint8Array(b));
         sm.attachFs(m.fs.base, m.fs.layers);

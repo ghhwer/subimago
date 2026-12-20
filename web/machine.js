@@ -20,6 +20,40 @@ export class Subimago {
 
   constructor(x) {
     this.x = x;
+    this.jit = null;
+  }
+
+  /**
+   * Turn on the block JIT: hot blocks are compiled to wasm by the emulator and installed here
+   * between run() slices. Returns false when the host cannot (no exported function table).
+   */
+  enableJit() {
+    const t = this.x.__indirect_function_table;
+    if (!t || !this.x.sm_jit_slots) return false;
+    const base = t.grow(this.x.sm_jit_slots());
+    this._check(this.x.sm_jit_enable(base));
+    this.jit = { table: t, base, installed: 0, bytes: 0 };
+    this._env = { env: { memory: this.x.memory, ld: this.x.sm_jit_ld, st: this.x.sm_jit_st } };
+    return true;
+  }
+
+  _jitInstall() {
+    const n = this.x.sm_jit_outbox_len();
+    if (!n) return;
+    const p = this.x.sm_jit_outbox_ptr();
+    const box = this.mem.slice(p, p + n); // copy: instantiating can't move it, but be safe
+    const dv = new DataView(box.buffer, box.byteOffset, box.byteLength);
+    for (let o = 0; o < n; ) {
+      const idx = dv.getUint32(o, true);
+      const len = dv.getUint32(o + 4, true);
+      const mod = new WebAssembly.Module(box.subarray(o + 8, o + 8 + len));
+      const inst = new WebAssembly.Instance(mod, this._env);
+      this.jit.table.set(this.jit.base + idx, inst.exports.f);
+      this.jit.installed++;
+      this.jit.bytes += len;
+      o += 8 + len;
+    }
+    this.x.sm_jit_ack();
   }
 
   get mem() {
@@ -72,7 +106,9 @@ export class Subimago {
 
   /** Run up to `budget` instructions: 'budget' | 'idle' | 'exit' | 'reboot'. */
   run(budget) {
-    return STOP[this._check(this.x.sm_run(budget))];
+    const r = STOP[this._check(this.x.sm_run(budget))];
+    if (this.jit) this._jitInstall();
+    return r;
   }
 
   pushInput(bytes) {
@@ -178,5 +214,13 @@ export class Subimago {
   }
 
   get exitCode() { return this.x.sm_exit_code(); }
+  /** pc, x0..x31 and instret as BigInts (for differential tests). */
+  state() {
+    const r = [this.x.sm_pc()];
+    for (let i = 0; i < 32; i++) r.push(this.x.sm_reg(i));
+    r.push(this.x.sm_instret());
+    return r;
+  }
+
   get instret() { return Number(this.x.sm_instret()); }
 }

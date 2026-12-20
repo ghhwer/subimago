@@ -50,7 +50,7 @@ fn run_one(path: &PathBuf, blocks: bool) -> Result<(), String> {
     let (entry, tohost) = load(&elf, &mut ram);
     let mut cpu = Cpu::new(ram, entry);
     for step in 0..MAX_STEPS {
-        if blocks { cpu.step_block(1 << 20); } else { cpu.step(); }
+        if blocks { cpu.step_block(64); } else { cpu.step(); }
         // Cheap enough: one aligned RAM read per instruction.
         let v = cpu.bus.load(tohost, 8).unwrap();
         if v != 0 {

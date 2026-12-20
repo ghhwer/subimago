@@ -7,7 +7,7 @@
                            │ JS shim (thin, in a Worker)
  ┌─────────────────────────▼───────────────────────────────────┐
  │ subimago.wasm (Rust)                                         │
- │  core    RV64 hart: interpreter now, WASM JIT later          │
+ │  core    RV64 hart: block-cached interpreter + wasm block JIT │
  │  devices CLINT/PLIC, UART|virtio-console, virtio-9p, virtio-net │
  │  netstack  userspace gateway: DHCP, DNS, TCP/UDP termination │
  └───────────────────────────────┬──────────────────────────────┘
@@ -77,12 +77,46 @@ store. See docs/STORAGE.md.
 | 4 | virtio-mmio + virtio-9p (`crates/machine/src/virtio.rs`) over a layered, content-addressed VFS with a 9P2000.L server (`crates/vfs`, docs/STORAGE.md). Linux boots a tiny initramfs, mounts the 9p root and `switch_root`s onto it; guest changes commit as a diff layer and restore from a digest list, natively (`make layer`, `subimago run --base/--layer/--commit`) and in wasm under Node and the page. Chunks stream lazily on demand (`Stop::Fetch`); only manifests are needed up front. **Milestone A** | done |
 | 4.5 | Relay service + fetch client, policy, e2e tests (`crates/relay`, `web/relay-client.js`) | done |
 | 5 | virtio-net + in-WASM gateway (smoltcp) wired to the relay client; `wget` from the page works | |
+| 5.5 | Speed: fetch cache, decoded-block cache with a predecoded fast path, inline RAM access (Linux boot 32 → 121 MIPS native, 26 → 88 in wasm/Node), then a wasm block JIT (below). Differential tests keep it honest (`tests/jit.test.mjs`, riscv-tests through both `step` and `step_block`) | done |
 | 6 | Snapshot/restore, CoW memory | |
-| 7 | Python, then Node (measure; WASM JIT if needed). **Milestone B** | |
+| 7 | Python, then Node (measure; extend the JIT if needed). **Milestone B** | |
 
 Network (phase 5) is deliberately ordered after the filesystem, but its
 interfaces (`Transport`, device model) are fixed now so earlier phases don't
 paint us into a corner.
+
+## Execution engine
+
+`Cpu::step` is the plain one-instruction interpreter (kept as the reference and
+for tests). `Cpu::step_block` is what the machine runs:
+
+- **Block cache** (`crates/core/src/block.rs`): runs of instructions on one
+  physical page, RVC-expanded and predecoded, keyed by physical address so
+  aliases share a block. A block ends after a jump, SYSTEM or FENCE, at the
+  page end, or at 32 ops; not-taken branches stay inside it. Integer ALU,
+  loads/stores, branches and jumps take a tight fast path; everything else
+  calls the full `execute`. Coherency follows the architecture: blocks drop on
+  `fence.i` and SBI fences, not on ordinary stores. Interrupts are checked
+  between blocks (at most 32 instructions late).
+- **Wasm JIT** (`crates/core/src/jit.rs`, wasm32 only): WebAssembly cannot
+  patch its own code, so the emulator *writes* a wasm module for a hot block
+  (1000 hits) into an outbox, and the host compiles it between `run()` slices
+  and puts the function in the emulator's own exported function table
+  (`--export-table --growable-table`). The emulator then calls it with
+  `call_indirect`. The module still has no imports; compiled code imports the
+  emulator's memory and two helpers (`sm_jit_ld`/`sm_jit_st`) so the MMU, MMIO
+  and faults behave exactly as in the interpreter. Compiled blocks keep guest
+  registers in wasm locals, write back on every exit and are position
+  independent (pc is an argument). Only the leading run of fast ops is
+  compiled; the interpreter carries on from the first slow op. JS enables it
+  with `Subimago.enableJit()` (the page does, `?nojit` turns it off).
+
+Measured (Node 25, this machine): cold Linux boot is about break-even, because
+boot is mostly cold code, MMIO and traps; a hot ALU loop goes 144 → 246 MIPS
+and a mixed kernel+userland `sha256sum` 109 → 130 MIPS. Known limits, in order
+of likely payoff: every load/store still calls a helper (no inline TLB), each
+block returns to the dispatcher instead of looping or linking inside wasm,
+and each block is its own module (instantiation is the main cost on cold code).
 
 ## Why our own core
 

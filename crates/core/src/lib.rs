@@ -6,6 +6,7 @@
 
 pub mod bus;
 mod block;
+mod jit;
 pub mod cpu;
 pub mod csr;
 mod fpu;

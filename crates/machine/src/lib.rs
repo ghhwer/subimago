@@ -15,4 +15,5 @@ mod virtio;
 
 pub use machine::{Machine, MachineConfig, Stop};
 pub use soc::{Soc, RAM_BASE};
+pub use subimago_core::Cpu;
 pub use subimago_vfs as vfs;

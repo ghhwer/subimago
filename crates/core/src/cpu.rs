@@ -61,6 +61,7 @@ pub struct Cpu<B: Bus> {
     pub(crate) reservation: Option<u64>,
     pub(crate) tlb: Box<crate::mmu::Tlb>,
     pub(crate) blocks: crate::block::BlockCache,
+    pub(crate) jit: crate::jit::Jit,
     /// When set, `ecall` from S-mode does not trap: it sets `host_call` and
     /// retires, so the embedder can act as the M-mode firmware (SBI).
     pub sbi_intercept: bool,
@@ -79,7 +80,7 @@ fn sext32(v: u32) -> u64 {
 
 impl<B: Bus> Cpu<B> {
     pub fn new(bus: B, pc: u64) -> Self {
-        Self { regs: [0; 32], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
+        Self { regs: [0; 32], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), jit: crate::jit::Jit::new(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
     }
 
     /// Drop all cached translations (an embedder acting as firmware needs this for SBI fences).

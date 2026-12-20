@@ -272,7 +272,7 @@ $('boot').onclick = async () => {
       own ?? fetchBytes(fs ? 'guest/initramfs-9p.cpio.gz' : 'guest/initramfs.cpio.gz').catch(() => null),
     ]);
     spawn({
-      msg: { type: 'start', wasm, kernel, initrd, cmdline: $('cmdline').value, ramMib: 256, fs },
+      msg: { type: 'start', wasm, kernel, initrd, cmdline: $('cmdline').value, ramMib: 256, fs, nojit: new URLSearchParams(location.search).has('nojit') },
       transfer: [wasm, kernel, ...(initrd ? [initrd] : [])],
     });
     $('commit').disabled = !fs;
