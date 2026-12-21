@@ -132,8 +132,18 @@ for tests). `Cpu::step_block` is what the machine runs:
   that runs while a whole further pass fits in the instruction budget, so
   counts and interrupt timing stay the interpreter's. Only the leading run of
   fast ops is compiled; the interpreter carries on from the first slow op.
-  JS enables it with `Subimago.enableJit()` (the page does, `?nojit` turns it
-  off).
+  Compiled blocks reach each other without going back through the interpreter
+  loop: a static exit to a compiled block on the same page checks that block's
+  header in memory and tail-calls its table slot (`return_call_indirect`, when the
+  host supports tail calls), and other exits ask `sm_jit_lookup`. A hot block also
+  pulls in the blocks its branches lead to on the same page (up to 8, already
+  decoded): they compile into one function with a dispatch loop, so moving
+  between them is a jump and the registers stay in locals. After a `fence.i`, a
+  block that decodes to the same instructions keeps its compiled code (Linux
+  fences whenever it maps an executable page; a region is not kept, since only its
+  first block is compared). Lowering the 1000-hit threshold made things slower:
+  the cost is in moving between blocks, not in compiling. JS enables it with
+  `Subimago.enableJit()` (the page does, `?nojit` turns it off).
 - **Native x86-64 JIT** (`crates/core/src/x64.rs`, Linux only, the CLI): the same
   ops and the same contract as the wasm JIT, but the generated machine code runs
   in place, so there is no outbox or host step: a block is compiled the moment it
