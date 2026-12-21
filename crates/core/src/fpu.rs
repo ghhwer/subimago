@@ -67,6 +67,60 @@ fn arith<F: Float>(f5: u32, a: u64, b: u64, rm: Round) -> Out {
     })
 }
 
+/// Veltkamp split and Dekker's exact product: `p + e == a * b` when nothing over- or underflows.
+#[inline(always)]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let split = |x: f64| {
+        let c = 134217729.0 * x;
+        let hi = c - (c - x);
+        (hi, x - hi)
+    };
+    let ((ah, al), (bh, bl)) = (split(a), split(b));
+    (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+}
+
+/// Double add, sub, mul and div in round-to-nearest-even on the host's own FPU, for the plain
+/// cases: finite operands of moderate size and a finite result. The only flag that can be
+/// raised there is inexact, which an exact error term tells. Everything else is `None`, and
+/// the caller falls back to `arith`.
+#[inline(always)]
+fn arith_fast(f5: u32, a: u64, b: u64) -> Option<Out> {
+    let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+    let (ax, ay) = (x.abs(), y.abs());
+    const BIG: f64 = 1.0e300;
+    if !(ax < BIG && ay < BIG) {
+        return None; // infinities, NaNs and huge values
+    }
+    let (r, inexact) = match f5 {
+        0x00 | 0x01 => {
+            let y = if f5 == 0x01 { -y } else { y };
+            let s = x + y;
+            if !(s.abs() < BIG) {
+                return None;
+            }
+            let bb = s - x;
+            (s, (x - (s - bb)) + (y - bb) != 0.0)
+        }
+        _ => {
+            // Dekker's product needs both operands, the product and the error term to stay normal.
+            const LO: f64 = 1.0e-100;
+            if ax < LO || ay < LO || ax > 1.0e100 || ay > 1.0e100 {
+                return None;
+            }
+            if f5 == 0x02 {
+                let (p, e) = two_prod(x, y);
+                (p, e != 0.0)
+            } else {
+                let q = x / y;
+                let (p, e) = two_prod(q, y);
+                (q, (x - p) - e != 0.0)
+            }
+        }
+    };
+    Some((r.to_bits(), inexact as u8))
+}
+
 fn fma<F: Float>(a: u64, b: u64, c: u64, neg_prod: bool, neg_add: bool, rm: Round) -> Out {
     let (mut x, y, mut z) = (F::from_bits(a as u128), F::from_bits(b as u128), F::from_bits(c as u128));
     if neg_prod {
@@ -346,7 +400,13 @@ impl<B: Bus> Cpu<B> {
             0x00..=0x03 => {
                 let rm = self.rounding(f3, illegal)?;
                 let (x, y) = (self.fread(rs1, fmt), self.fread(rs2, fmt));
-                let out = if fmt == 0 { arith::<Single>(f5, x, y, rm) } else { arith::<Double>(f5, x, y, rm) };
+                let out = if fmt == 0 {
+                    arith::<Single>(f5, x, y, rm)
+                } else if let (Round::NearestTiesToEven, Some(out)) = (rm, arith_fast(f5, x, y)) {
+                    out
+                } else {
+                    arith::<Double>(f5, x, y, rm)
+                };
                 self.fput(rd, fmt, out);
             }
             0x0b => {
@@ -459,6 +519,38 @@ mod tests {
 
     fn s(f: f32) -> u64 { f.to_bits() as u64 }
     fn d(f: f64) -> u64 { f.to_bits() }
+
+    #[test]
+    fn fast_double_arith_matches_apfloat() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let pick = |r: u64, r2: u64| -> u64 {
+            match r % 6 {
+                0 => r2,                                         // anything, NaNs and infinities included
+                1 => ((r2 % 2000) as f64 - 1000.0).to_bits(),    // small integers
+                2 => (f64::from_bits(r2 >> 12 | 0x3ff0_0000_0000_0000) - 1.5).to_bits(), // fractions
+                3 => (((r2 % 1000) as f64) * 1e-3).to_bits(),
+                4 => (f64::from_bits(r2 >> 12 | 0x3ff0_0000_0000_0000) * 10f64.powi((r2 >> 60) as i32 * 20 - 150)).to_bits(),
+                _ => [0u64, 1 << 63, 1, f64::MAX.to_bits(), f64::MIN_POSITIVE.to_bits(), 1.0f64.to_bits()][(r2 % 6) as usize],
+            }
+        };
+        let mut hits = 0;
+        for _ in 0..400_000 {
+            let (a, b) = { let (r, r2, r3, r4) = (next(), next(), next(), next()); (pick(r, r2), pick(r3, r4)) };
+            for f5 in 0..4 {
+                if let Some(got) = arith_fast(f5, a, b) {
+                    hits += 1;
+                    assert_eq!(got, arith::<Double>(f5, a, b, Round::NearestTiesToEven), "f5 {f5} {a:#x} {b:#x}");
+                }
+            }
+        }
+        assert!(hits > 400_000, "fast path barely used: {hits}");
+    }
 
     #[test]
     fn sqrt_matches_host_for_single_and_double() {
