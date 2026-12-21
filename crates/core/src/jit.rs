@@ -100,7 +100,9 @@ pub(crate) struct Offsets {
 
 /// How many leading ops of `ops` can be compiled.
 pub(crate) fn compilable_prefix(ops: &[Op]) -> usize {
-    ops.iter().position(|o| o.kind == k::SLOW).unwrap_or(ops.len())
+    // The native x86-64 JIT does not compile floating point (yet); the wasm one calls the emulator.
+    let native = cfg!(not(any(target_arch = "wasm32", target_arch = "wasm64")));
+    ops.iter().position(|o| o.kind == k::SLOW || (native && o.kind == k::FP)).unwrap_or(ops.len())
 }
 
 // ---- wasm encoding ----
@@ -206,7 +208,8 @@ const RETURN_CALL_INDIRECT: u8 = 0x13;
 // Function indices: imports first.
 const F_LD: u32 = 0;
 const F_ST: u32 = 1;
-const F_LOOKUP: u32 = 2; // only when chaining
+const F_FP: u32 = 2;
+const F_LOOKUP: u32 = 3; // only when chaining
 
 // Parameters of the compiled function: (cpu: i64, pc: i64, budget: i32, retired: i32) -> i32.
 // `retired` is what the blocks that tail-called this one already retired (0 from the interpreter).
@@ -793,6 +796,24 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
                     g.set_va(o.rs1, imm);
                     g.mem_access(Some(o.rs2), size, at, i);
                 }
+                k::FP => {
+                    // The emulator runs it on the hart's own state, so integer inputs go there first.
+                    if o.rs1 != 0 {
+                        g.cpu_addr();
+                        g.reg(o.rs1);
+                        g.mem(I64_STORE, g.off.regs + 8 * o.rs1 as u32);
+                    }
+                    g.get(L_CPU);
+                    g.i32c(o.inst as i32);
+                    g.i32c(o.raw as i32);
+                    g.call(F_FP);
+                    g.fault_check(at, i);
+                    if o.rd != 0 {
+                        g.cpu_addr();
+                        g.mem(I64_LOAD, g.off.regs + 8 * o.rd as u32);
+                        g.put(o.rd);
+                    }
+                }
                 k::BEQ | k::BNE | k::BLT | k::BGE | k::BLTU | k::BGEU => {
                     g.reg(o.rs1);
                     g.reg(o.rs2);
@@ -978,21 +999,25 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     // types (the cpu pointer travels as i64 in every build):
     // 0 = (i64,i64,i32)->i32, 1 = (i64,i64,i32)->i64, 2 = (i64,i64,i64,i32)->()
     let mut ty = Vec::new();
-    uleb(&mut ty, 4);
+    uleb(&mut ty, 5);
     ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f]); // 0: the compiled function
     ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7e]); // 1: ld
     ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 0]); // 2: st
     ty.extend_from_slice(&[0x60, 2, 0x7e, 0x7e, 1, 0x7e]); // 3: lookup
+    ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7f, 0x7f, 0]); // 4: fp
     section(&mut m, 1, &ty);
     // imports: env.ld, env.st, env.memory
     let mut im = Vec::new();
-    uleb(&mut im, if chain { 5 } else { 3 });
+    uleb(&mut im, if chain { 6 } else { 4 });
     name(&mut im, "env");
     name(&mut im, "ld");
     im.extend_from_slice(&[0x00, 1]);
     name(&mut im, "env");
     name(&mut im, "st");
     im.extend_from_slice(&[0x00, 2]);
+    name(&mut im, "env");
+    name(&mut im, "fp");
+    im.extend_from_slice(&[0x00, 4]);
     name(&mut im, "env");
     name(&mut im, "memory");
     // memory limits: flag 0x04 = 64-bit memory, min 1 page
@@ -1011,7 +1036,7 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     let mut ex = Vec::new();
     uleb(&mut ex, 1);
     name(&mut ex, "f");
-    ex.extend_from_slice(&[0x00, if chain { 3 } else { 2 }]); // after the imported functions
+    ex.extend_from_slice(&[0x00, if chain { 4 } else { 3 }]); // after the imported functions
     section(&mut m, 7, &ex);
     let mut code = Vec::new();
     uleb(&mut code, 1);
@@ -1278,6 +1303,15 @@ impl<B: Bus> Cpu<B> {
     /// For wasm compiled code: the function table slot of the block at `pc`, or -1.
     pub fn jit_lookup(&mut self, pc: u64) -> i64 {
         self.jit_find(pc).map_or(-1, |idx| (self.jit.base + idx) as i64)
+    }
+
+    /// Run one floating-point instruction for compiled code. A fault is reported the way the
+    /// memory helpers do: `jit.fault` is set and the code leaves the block.
+    pub fn jit_fp(&mut self, inst: u32, raw: u32) {
+        if let Err(e) = self.exec_fp(inst, raw) {
+            self.jit.fault = 1;
+            self.jit.exc = e;
+        }
     }
 
     /// Memory helpers called from compiled code. A fault sets `jit.fault` and the

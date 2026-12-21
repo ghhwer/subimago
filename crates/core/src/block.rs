@@ -79,6 +79,10 @@ pub(crate) mod k {
     pub const BGEU: u8 = 49;
     pub const JAL: u8 = 50;
     pub const JALR: u8 = 51;
+    /// A floating-point instruction. The JIT compiles it as a call into the emulator; the block
+    /// interpreter runs it like a slow op. `rs1` is its integer source register and `rd` its
+    /// integer destination, or 0 (the F registers live in the `Cpu`, outside compiled code).
+    pub const FP: u8 = 52;
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +121,8 @@ fn predecode(inst: u32, raw: u32, len: u8) -> Op {
     };
     let sh = imm_i & 0x3f;
     let (kind, rd, imm) = match inst & 0x7f {
+        0x07 | 0x27 if f3 == 2 || f3 == 3 => (k::FP, rd, 0),
+        0x43 | 0x47 | 0x4b | 0x4f | 0x53 => (k::FP, rd, 0),
         0x37 => (k::LUI, rd, imm_u),
         0x17 => (k::AUIPC, rd, imm_u),
         0x6f => (k::JAL, rd, imm_j),
@@ -191,6 +197,14 @@ fn predecode(inst: u32, raw: u32, len: u8) -> Op {
         },
         _ => (k::SLOW, 0, 0),
     };
+    if kind == k::FP {
+        // Which of rs1 and rd name integer registers, for the JIT to spill and reload.
+        let f5 = inst >> 27;
+        let op = inst & 0x7f;
+        let reads = op == 0x07 || op == 0x27 || (op == 0x53 && (f5 == 0x1a || f5 == 0x1e));
+        let writes = op == 0x53 && (f5 == 0x14 || f5 == 0x18 || f5 == 0x1c);
+        return Op { kind, rd: if writes { rd } else { 0 }, rs1: if reads { rs1 } else { 0 }, rs2: 0, len, imm, inst, raw };
+    }
     Op { kind, rd, rs1, rs2, len, imm, inst, raw }
 }
 

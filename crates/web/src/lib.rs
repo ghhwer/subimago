@@ -320,6 +320,13 @@ pub unsafe extern "C" fn sm_jit_st(cpu: u64, addr: u64, val: u64, size: u32) {
     (*(cpu as usize as *mut Cpu<Soc>)).jit_store(addr, val, size)
 }
 
+/// # Safety
+/// As for `sm_jit_ld`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_jit_fp(cpu: u64, inst: u32, raw: u32) {
+    (*(cpu as usize as *mut Cpu<Soc>)).jit_fp(inst, raw)
+}
+
 /// For compiled code that is about to leave towards `pc`: the function table slot of the compiled
 /// block there (to tail-call), or -1.
 ///
