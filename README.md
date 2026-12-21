@@ -27,7 +27,7 @@ Working:
 - **Layered filesystem**: an immutable base plus content-addressed diff layers, served
   over virtio-9p. File data streams in as the guest reads it, and a session's changes
   can be committed as a new layer. See [docs/STORAGE.md](docs/STORAGE.md).
-- **Speed**: a block-cached interpreter and a WebAssembly JIT. See
+- **Speed**: a block-cached interpreter, a WebAssembly JIT for the page and an x86-64 JIT for the CLI (`--no-jit` turns it off). See
   [docs/DESIGN.md](docs/DESIGN.md#execution-engine) for measurements and limits.
 - **64-bit build** (memory64) for more than 4 GiB of guest RAM.
 - **Side panels** while a machine runs (toggled from the right edge): what it has changed on disk, and live CPU time, JIT, cache, memory and disk streaming figures.
@@ -106,11 +106,32 @@ UDP and `ping` are on by default. The person running the relay can turn them off
 
 A guest image built before networking existed needs `make linux layer` again.
 
+### Building layers from a recipe
+
+`subimago build` boots a base, runs a short Dockerfile-like recipe in the guest and saves what
+changed as one new layer:
+
+```sh
+cargo build --release -p subimago-cli                # needs `make linux layer` first
+target/release/subimago build recipes/python.recipe  # prints the new layer's digest
+```
+
+```
+FROM alpine                     # alpine, hello or a digest, then any layers to stack on it
+COPY hello.sh /usr/local/bin/   # from the recipe's directory; only before the first RUN
+RUN apk add --no-cache python3  # stops at the first failure; `\` continues a line
+```
+
+The layer goes into the page's store (`--store` to change it), so it appears on the **Machine**
+view under its base. A recipe has networking unless you pass `--no-net`. There is no build cache:
+every run does all the steps again. Two layers built separately on `alpine` cannot be stacked on
+each other; to get both, put the first one's digest on the second recipe's `FROM` line.
+
 ### Page options
 
 | URL parameter | Effect |
 |---|---|
-| `?wasm32` | use the 32-bit module even if the browser supports memory64 |
+| `?wasm64` | use the 64-bit-memory module (guest RAM beyond 4 GiB) when the browser supports memory64; the default 32-bit one is 12-20% faster |
 | `?nojit` | interpret everything |
 | `?netprivate` | let the guest ask the relay for private addresses |
 

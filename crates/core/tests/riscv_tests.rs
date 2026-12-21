@@ -44,13 +44,18 @@ fn load(elf: &[u8], ram: &mut Ram) -> (u64, u64) {
     (entry, tohost.expect("no tohost symbol"))
 }
 
-fn run_one(path: &PathBuf, blocks: bool) -> Result<(), String> {
+/// mode 0: `step`, 1: `step_block`, 2: `step_block` with the native JIT compiling every block it can.
+fn run_one(path: &PathBuf, mode: u8) -> Result<(), String> {
     let elf = fs::read(path).unwrap();
     let mut ram = Ram::new(BASE, RAM_SIZE);
     let (entry, tohost) = load(&elf, &mut ram);
     let mut cpu = Cpu::new(ram, entry);
+    if mode == 2 {
+        cpu.jit_enable(0);
+        cpu.jit_set_threshold(1);
+    }
     for step in 0..MAX_STEPS {
-        if blocks { cpu.step_block(64); } else { cpu.step(); }
+        if mode > 0 { cpu.step_block(64); } else { cpu.step(); }
         // Cheap enough: one aligned RAM read per instruction.
         let v = cpu.bus.load(tohost, 8).unwrap();
         if v != 0 {
@@ -75,10 +80,11 @@ fn official_isa_tests() {
     for f in files {
         let name = f.file_name().unwrap().to_string_lossy().to_string();
         if !name.starts_with("rv64") || name.contains('.') || skip(&name) { continue; }
-        for blocks in [false, true] {
-            match run_one(&f, blocks) {
+        // Mode 2 only does something where the native JIT exists (elsewhere it is mode 1 again).
+        for mode in [0, 1, 2] {
+            match run_one(&f, mode) {
                 Ok(()) => pass += 1,
-                Err(e) => failures.push(format!("{name} (blocks={blocks}): {e}")),
+                Err(e) => failures.push(format!("{name} (mode {mode}): {e}")),
             }
         }
     }

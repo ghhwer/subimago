@@ -4,7 +4,7 @@ NODE  ?= node
 RELAY_ARGS ?=
 
 
-.PHONY: help build wasm web serve test-web test test-rust test-relay isa fetch-isa baremetal linux layer boot relay check fmt clean distclean
+.PHONY: help build wasm web serve test-web bench test test-rust test-relay isa fetch-isa baremetal linux layer boot relay check fmt clean distclean
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z_-]+:.*## /{printf "  \033[1m%-12s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -67,6 +67,12 @@ linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initra
 
 layer: ## Package the guest userland as a content-addressed base layer + the 9p-root initramfs (needs `make linux`)
 	scripts/build-layer.sh
+
+image/cache/linux/%.digest: recipes/%.recipe
+	$(CARGO) run --release -p subimago-cli -- build $< > $@.tmp && mv $@.tmp $@
+
+bench: web image/cache/linux/python.digest image/cache/linux/node.digest ## Time guest workloads in the wasm build (BENCH_ARGS, see scripts/bench.mjs)
+	$(NODE) scripts/bench.mjs $(BENCH_ARGS)
 
 boot: ## Boot the guest in this terminal (Ctrl-A x quits); run `make linux` first
 	@test -s image/cache/linux/Image -a -s image/cache/linux/initramfs.cpio.gz || { echo "no guest image yet: run 'make linux' first" >&2; exit 1; }

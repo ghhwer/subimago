@@ -7,7 +7,7 @@
                            │ JS shim (thin, in a Worker)
  ┌─────────────────────────▼───────────────────────────────────┐
  │ subimago.wasm (Rust)                                         │
- │  core    RV64 hart: block-cached interpreter + wasm block JIT │
+ │  core    RV64 hart: block-cached interpreter + block JITs (wasm, x86-64) │
  │  devices CLINT/PLIC, UART|virtio-console, virtio-9p, virtio-net │
  │  netstack  userspace gateway: DHCP, DNS, TCP/UDP termination │
  └───────────────────────────────┬──────────────────────────────┘
@@ -112,8 +112,9 @@ for tests). `Cpu::step_block` is what the machine runs:
   page end, or at 32 ops; not-taken branches stay inside it. Integer ALU,
   loads/stores, branches and jumps take a tight fast path; everything else
   calls the full `execute`. Coherency follows the architecture: blocks drop on
-  `fence.i` and SBI fences, not on ordinary stores. Interrupts are checked
-  between blocks (at most 32 instructions late).
+  `fence.i` and SBI fences, not on ordinary stores. Blocks chain across plain
+  branches and jumps, and the machine polls devices every 4096 instructions, so a
+  device or timer interrupt arrives up to that much late.
 - **Wasm JIT** (`crates/core/src/jit.rs`, wasm only): WebAssembly cannot
   patch its own code, so the emulator *writes* a wasm module for a hot block
   (1000 hits) into an outbox, and the host compiles it between `run()` slices
@@ -131,16 +132,48 @@ for tests). `Cpu::step_block` is what the machine runs:
   that runs while a whole further pass fits in the instruction budget, so
   counts and interrupt timing stay the interpreter's. Only the leading run of
   fast ops is compiled; the interpreter carries on from the first slow op.
-  JS enables it with `Subimago.enableJit()` (the page does, `?nojit` turns it
-  off).
+  Compiled blocks reach each other without going back through the interpreter
+  loop: a static exit to a compiled block on the same page checks that block's
+  header in memory and tail-calls its table slot (`return_call_indirect`, when the
+  host supports tail calls), and other exits ask `sm_jit_lookup`. A hot block also
+  pulls in the blocks its branches lead to on the same page (up to 8, already
+  decoded): they compile into one function with a dispatch loop, so moving
+  between them is a jump and the registers stay in locals. After a `fence.i`, a
+  block that decodes to the same instructions keeps its compiled code (Linux
+  fences whenever it maps an executable page; a region is not kept, since only its
+  first block is compared). Lowering the 1000-hit threshold made things slower:
+  the cost is in moving between blocks, not in compiling. JS enables it with
+  `Subimago.enableJit()` (the page does, `?nojit` turns it off).
+- **Native x86-64 JIT** (`crates/core/src/x64.rs`, Linux only, the CLI): the same
+  ops and the same contract as the wasm JIT, but the generated machine code runs
+  in place, so there is no outbox or host step: a block is compiled the moment it
+  gets hot (50 hits) into an executable arena. It is a template compiler: guest
+  registers stay in memory (no register allocation), loads and stores probe the
+  TLB inline and call helpers otherwise. Compiled blocks jump straight into each
+  other: a static exit that stays on the page goes through a patchable cell that
+  is filled in when its target is compiled, and any other exit (indirect jumps,
+  other pages) asks `native_lookup`, which probes the fetch TLB and the block
+  cache. Each block has a second entry that skips the prologue and checks that
+  the whole block fits in the instruction budget, so counts and interrupt timing
+  stay the interpreter's. `fence.i` throws all native code away. `--no-jit`
+  turns it off. `crates/machine/tests/jit_native.rs` runs Linux in lock step
+  with and without it, and the riscv-tests run in a third, JIT, mode.
+
+  Measured against QEMU 10.0.13 (TCG, one core) booting the same kernel and
+  Alpine userland, boot time subtracted (seconds): shell loop 6.5 (QEMU) / 17.2
+  (interpreter) / 5.9 (JIT); `sha256sum` of 32 MiB 10.6 / 18.4 / 5.2; Python
+  integer loop 2.2 / 8.2 / 2.4; Python JSON decode of a 0.8 MB document 20 times
+  9.9 / 33.3 / 12.1. Without the JIT the interpreter spent about 75 host
+  instructions per guest instruction, 2.4 per cycle, so it was instruction-bound
+  rather than stalled.
 - **32- and 64-bit builds.** The same source builds for `wasm32` and for
   `wasm64` (memory64, tier-3 Rust target: `make web` needs the `rust-src`
   component and skips it with a note otherwise). The wasm64 build lets guest
   RAM exceed 4 GiB (`sm_create` refuses a size the build cannot address
   rather than wrapping). Every integer crossing the JS boundary is 64-bit in
   both builds, so JS sees one ABI (BigInt); `web/machine.js` adapts it to
-  numbers. The page loads `subimago64.wasm` when `hasMemory64()` and falls
-  back to `subimago.wasm` (`?wasm32` forces that). The tests run against both
+  numbers. The page loads `subimago.wasm` (the 32-bit build runs 12-20% faster:
+  the 64-bit one needs explicit bounds checks) and `subimago64.wasm` only for `?wasm64`. The tests run against both
   (`WASM_TARGET=wasm64-unknown-unknown`).
 
 Measured (Node 25, this machine, wasm32 / wasm64), interpreter → JIT: cold
@@ -153,6 +186,20 @@ and lost their hit counts and compiled code. Known limits: each block still
 returns to the dispatcher instead of linking to its successor inside wasm, the
 fast ops behind a slow op in a block are interpreted (about 9% of
 `sha256sum`), and each block is its own module.
+
+Guest workloads are measured with `make bench` (`scripts/bench.mjs`). Polling every
+4096 instructions instead of 128, and hashing the block cache's slots instead of
+XORing in the page number, made them 1.2 to 1.6 times as fast on wasm64 (Node 25, median
+of 3): a shell loop 56 → 82 MIPS, `sha256sum` 157 → 246, a Python integer loop 80 → 140,
+a Node one 119 → 157. The figures above predate both changes.
+
+Tried and dropped, because they made no measurable difference: a tight loop from one
+compiled block to the next, compiling blocks of one or two instructions, and doubling the
+block cache.
+
+Python is slow mostly because it executes many instructions: about 260 for one pass of an
+empty `for` loop. Alpine's build is already optimized (PGO, LTO, computed gotos). About a
+tenth of that loop is `__tls_get_addr`, a cost of libpython being a shared library.
 
 ## Seeing inside
 

@@ -1,0 +1,354 @@
+//! `subimago build RECIPE`: boot a base layer, carry out the recipe in the guest and commit
+//! what changed as one new layer. The recipe is a small subset of a Dockerfile:
+//!
+//! ```text
+//! FROM alpine [LAYER-DIGEST]...   # a base ("alpine", "hello" or a digest), plus layers on top
+//! COPY src /dest                  # from the recipe's directory; only before the first RUN
+//! RUN apk add --no-cache python3  # sh, stops at the first failing command; `\` continues a line
+//! ```
+
+use super::net;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+use subimago_machine::net::NetConfig;
+use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Quota, Vfs};
+use subimago_machine::{Machine, MachineConfig, Stop};
+
+/// Printed by the guest after each step, followed by the exit status.
+const DONE: &str = "@@subimago ";
+/// The tty's line buffer: longer input lines are silently cut.
+const MAX_LINE: usize = 4000;
+
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    Copy(String, String),
+    Run(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Recipe {
+    pub base: String,
+    pub layers: Vec<String>,
+    pub steps: Vec<Step>,
+}
+
+pub fn parse(text: &str) -> Result<Recipe, String> {
+    let mut lines = Vec::new();
+    let mut pending = String::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with('#') || (line.is_empty() && pending.is_empty()) {
+            continue;
+        }
+        match line.strip_suffix('\\') {
+            Some(head) => pending.push_str(head),
+            None => {
+                pending.push_str(line);
+                lines.push((i + 1, std::mem::take(&mut pending)));
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err("the last line ends in `\\`".into());
+    }
+    let mut lines = lines.into_iter();
+    let from = lines.next().ok_or("empty recipe")?.1;
+    let mut words = from.split_whitespace();
+    if words.next() != Some("FROM") {
+        return Err("a recipe starts with FROM".into());
+    }
+    let base = words.next().ok_or("FROM needs a base")?.to_string();
+    let mut r = Recipe { base, layers: words.map(String::from).collect(), steps: Vec::new() };
+    for (n, line) in lines {
+        let (op, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
+        let rest = rest.trim();
+        match op {
+            "RUN" if rest.is_empty() => return Err(format!("line {n}: RUN needs a command")),
+            "RUN" if rest.len() > MAX_LINE => return Err(format!("line {n}: command is too long (COPY a script instead)")),
+            "RUN" => r.steps.push(Step::Run(rest.to_string())),
+            // The guest caches the filesystem and would not notice files added under it.
+            "COPY" if r.steps.iter().any(|s| matches!(s, Step::Run(_))) => return Err(format!("line {n}: COPY must come before the first RUN")),
+            "COPY" => match rest.split_whitespace().collect::<Vec<_>>()[..] {
+                [src, dest] => r.steps.push(Step::Copy(src.into(), dest.into())),
+                _ => return Err(format!("line {n}: COPY takes a source and a destination")),
+            },
+            _ => return Err(format!("line {n}: unknown instruction {op:?}")),
+        }
+    }
+    Ok(r)
+}
+
+/// The components of an absolute guest path that a layer can hold.
+fn guest_path(dest: &str) -> Result<Vec<&[u8]>, String> {
+    let rest = dest.strip_prefix('/').ok_or_else(|| format!("{dest}: COPY destination must be absolute"))?;
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.iter().any(|p| *p == "." || *p == "..") {
+        return Err(format!("{dest}: `.` and `..` are not allowed"));
+    }
+    if matches!(parts.first(), Some(&("tmp" | "run" | "dev" | "proc" | "sys"))) {
+        return Err(format!("{dest}: not part of the filesystem that gets committed"));
+    }
+    Ok(parts.into_iter().map(str::as_bytes).collect())
+}
+
+fn fs_err(what: &Path, errno: impl std::fmt::Display) -> String {
+    format!("COPY {}: errno {errno}", what.display())
+}
+
+/// Copy the host file, directory or symlink `src` to `name` in the guest directory `dir`.
+/// A directory is merged into an existing one.
+fn copy_into(fs: &mut Vfs, src: &Path, dir: u64, name: &[u8]) -> Result<(), String> {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let io = |e: std::io::Error| format!("COPY {}: {e}", src.display());
+    let md = std::fs::symlink_metadata(src).map_err(io)?;
+    let old = fs.lookup(dir, name).ok();
+    let old_is_dir = old.is_some_and(|i| fs.readdir(i, 0, 1).is_ok());
+    if md.is_dir() {
+        let ino = match old {
+            Some(i) if old_is_dir => i,
+            Some(_) => return Err(format!("COPY {}: the destination is not a directory", src.display())),
+            None => fs.mkdir(dir, name, md.permissions().mode(), 0, 0).map_err(|e| fs_err(src, e))?,
+        };
+        let mut names: Vec<_> = std::fs::read_dir(src).map_err(io)?.map(|e| e.map(|e| e.file_name())).collect::<Result<_, _>>().map_err(io)?;
+        names.sort();
+        for n in names {
+            copy_into(fs, &src.join(&n), ino, n.as_bytes())?;
+        }
+        return Ok(());
+    }
+    if old.is_some() {
+        fs.remove(dir, name, false).map_err(|e| fs_err(src, e))?;
+    }
+    if md.is_symlink() {
+        let target = std::fs::read_link(src).map_err(io)?;
+        fs.symlink(dir, name, target.as_os_str().as_bytes(), 0, 0).map_err(|e| fs_err(src, e))?;
+    } else {
+        let data = std::fs::read(src).map_err(io)?;
+        let ino = fs.create(dir, name, md.permissions().mode(), 0, 0).map_err(|e| fs_err(src, e))?;
+        fs.write(ino, 0, &data).map_err(|e| fs_err(src, e))?;
+    }
+    Ok(())
+}
+
+fn copy(fs: &mut Vfs, context: &Path, src: &str, dest: &str) -> Result<(), String> {
+    if Path::new(src).components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+        return Err(format!("COPY {src}: the source must be inside the recipe's directory"));
+    }
+    let src = context.join(src);
+    let mut parts = guest_path(dest)?;
+    let root = fs.lookup(1, b".").map_err(|e| fs_err(&src, e))?;
+    let src_is_dir = std::fs::metadata(&src).map_err(|e| format!("COPY {}: {e}", src.display()))?.is_dir();
+    // A file copied to `dir/`, or onto an existing directory, keeps its own name.
+    if !src_is_dir {
+        let existing = parts.iter().try_fold(root, |d, p| fs.lookup(d, p));
+        if dest.ends_with('/') || existing.is_ok_and(|i| fs.readdir(i, 0, 1).is_ok()) {
+            parts.push(src.file_name().map(std::os::unix::ffi::OsStrExt::as_bytes).ok_or("COPY: the source has no name")?);
+        }
+    }
+    let name = parts.pop().ok_or("COPY: cannot replace /")?;
+    let mut dir = root;
+    for p in parts {
+        dir = match fs.lookup(dir, p) {
+            Ok(i) => i,
+            Err(_) => fs.mkdir(dir, p, 0o755, 0, 0).map_err(|e| fs_err(&src, e))?,
+        };
+    }
+    copy_into(fs, &src, dir, name)
+}
+
+/// A booted machine whose console we drive.
+struct Guest<F: Fn(Vec<u8>) + Clone + Send + 'static> {
+    m: Machine,
+    sockets: net::Host<F>,
+    net: Receiver<Vec<u8>>,
+    /// Console output not yet consumed.
+    console: Vec<u8>,
+}
+
+impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
+    /// Run a slice of the guest and do its networking.
+    fn step(&mut self) -> Result<(), String> {
+        let stop = self.m.run(2_000_000);
+        self.console.extend(self.m.take_output());
+        self.sockets.run(&self.m.net_commands());
+        match stop {
+            Stop::Exit(c) => return Err(format!("the guest powered off (status {c})")),
+            Stop::Reboot => return Err("the guest rebooted".into()),
+            Stop::Fetch => return Err("the store is missing chunks of the base".into()),
+            Stop::Sleep(ticks) => {
+                // 10 MHz timebase. Wake early for the network; tell the guest how long it slept.
+                let began = Instant::now();
+                if let Ok(frames) = self.net.recv_timeout(Duration::from_nanos(ticks.saturating_mul(100))) {
+                    self.m.net_deliver(&frames).expect("frames from our own sockets");
+                }
+                self.m.skip_time((began.elapsed().as_nanos() as u64 / 100).min(ticks));
+            }
+            Stop::Idle => {
+                if let Ok(frames) = self.net.recv_timeout(Duration::from_millis(10)) {
+                    self.m.net_deliver(&frames).expect("frames from our own sockets");
+                }
+            }
+            Stop::Budget => {}
+        }
+        for frames in self.net.try_iter() {
+            self.m.net_deliver(&frames).expect("frames from our own sockets");
+        }
+        Ok(())
+    }
+
+    /// Run until the shell shows a prompt: busybox asks the terminal where the cursor is.
+    fn wait_for_prompt(&mut self, deadline: Instant) -> Result<(), String> {
+        while !self.console.windows(4).any(|w| w == b"\x1b[6n") {
+            if Instant::now() > deadline {
+                return Err("timed out waiting for a shell".into());
+            }
+            self.step()?;
+        }
+        self.console.clear();
+        Ok(())
+    }
+
+    /// Type `input` and run until it reports its exit status, echoing its output.
+    fn command(&mut self, input: &str, deadline: Instant, echo: bool) -> Result<i32, String> {
+        let input = format!("{input}\necho \"{DONE}$?\"\n");
+        self.m.push_input(input.as_bytes());
+        let mut out = std::io::stderr();
+        loop {
+            while let Some(end) = self.console.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.console.drain(..=end).collect();
+                let text = String::from_utf8_lossy(&line);
+                match text.find(DONE) {
+                    Some(at) => {
+                        if echo {
+                            out.write_all(&line[..at]).ok();
+                        }
+                        return text[at + DONE.len()..].trim().parse().map_err(|_| format!("bad status line {text:?}"));
+                    }
+                    None if echo => drop(out.write_all(&line)),
+                    None => {}
+                }
+            }
+            if Instant::now() > deadline {
+                return Err("timed out".into());
+            }
+            self.step()?;
+        }
+    }
+}
+
+pub struct Options {
+    pub recipe: PathBuf,
+    /// Where `make linux layer` put the kernel, initramfs and base digests.
+    pub images: PathBuf,
+    pub store: PathBuf,
+    pub mem: usize,
+    pub network: bool,
+    pub step_timeout: Duration,
+}
+
+/// Returns the new layer's digest, or `None` if the recipe changed nothing.
+pub fn build(o: &Options) -> Result<Option<String>, String> {
+    let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
+    let text = read(o.recipe.clone())?;
+    let recipe = parse(&String::from_utf8_lossy(&text)).map_err(|e| format!("{}: {e}", o.recipe.display()))?;
+    let context = o.recipe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+
+    let digest = |s: &str| parse_hex(s).ok_or_else(|| format!("bad digest {s:?}"));
+    let base = match recipe.base.as_str() {
+        "alpine" | "hello" => {
+            let file = if recipe.base == "alpine" { "base.digest" } else { "demo.digest" };
+            digest(String::from_utf8_lossy(&read(o.images.join(file))?).trim())?
+        }
+        d => digest(d)?,
+    };
+    let layers = recipe.layers.iter().map(|l| digest(l)).collect::<Result<Vec<_>, _>>()?;
+    let store = Rc::new(DirStore(o.store.clone()));
+    let mut fs = Vfs::mount(store, &base, &layers, Quota::default(), Limits::default()).map_err(|e| format!("mount: {e}"))?;
+    for step in &recipe.steps {
+        if let Step::Copy(src, dest) = step {
+            eprintln!("subimago: COPY {src} {dest}");
+            copy(&mut fs, context, src, dest)?;
+        }
+    }
+
+    let mut m = Machine::new(MachineConfig { ram_mib: o.mem, sbi: true, fast_forward: false, ..Default::default() });
+    if !crate::NO_JIT.load(std::sync::atomic::Ordering::Relaxed) {
+        m.cpu.jit_enable(0);
+    }
+    m.attach_fs("root", fs);
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let mut cmdline = "console=ttyS0 earlycon=sbi panic=-1 quiet rdinit=/init".to_string();
+    if o.network {
+        m.attach_net(NetConfig { seed: since.as_nanos() as u64, ..Default::default() });
+        cmdline += &format!(" subimago.epoch={}", since.as_secs());
+    }
+    let mut seed = [0u8; 64];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)).map_err(|e| format!("no entropy: {e}"))?;
+    m.seed_rng(&seed);
+    let initrd = read(o.images.join("initramfs-9p.cpio.gz"))?;
+    m.boot_linux(&read(o.images.join("Image"))?, Some(&initrd), &cmdline)?;
+
+    let (tx, rx) = channel();
+    let sockets = net::Host::new(true, move |frames| {
+        let _ = tx.send(frames);
+    });
+    let mut g = Guest { m, sockets, net: rx, console: Vec::new() };
+    eprintln!("subimago: booting");
+    g.wait_for_prompt(Instant::now() + Duration::from_secs(300))?;
+    let soon = || Instant::now() + Duration::from_secs(60);
+    // No echo or prompts, so that the console carries only what the steps print.
+    g.command("stty -echo; PS1=; PS2=", soon(), false)?;
+
+    for step in &recipe.steps {
+        let Step::Run(cmd) = step else { continue };
+        eprintln!("subimago: RUN {cmd}");
+        let began = Instant::now();
+        let status = g.command(&format!("(set -e\n{cmd}\n) </dev/null"), began + o.step_timeout, true)?;
+        if status != 0 {
+            return Err(format!("RUN {cmd}: exit status {status}; nothing committed"));
+        }
+        eprintln!("subimago: done in {:.1}s", began.elapsed().as_secs_f64());
+    }
+    // The guest caches writes (9p cache=loose): flush before reading its changes.
+    if g.command("sync", Instant::now() + o.step_timeout, false)? != 0 {
+        return Err("sync failed".into());
+    }
+    let fs = g.m.fs_mut().expect("attached above");
+    let layer = fs.commit().map_err(|e| format!("commit failed (errno {e})"))?;
+    Ok(layer.map(|d| vfs::hex(&d)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipes_parse() {
+        let r = parse("# python\nFROM alpine\n\nCOPY a.py /usr/bin/a\nRUN apk add \\\n  python3\n").unwrap();
+        assert_eq!(r.base, "alpine");
+        assert_eq!(r.steps, [Step::Copy("a.py".into(), "/usr/bin/a".into()), Step::Run("apk add python3".into())]);
+        for bad in ["", "RUN ls", "FROM alpine\nRUN", "FROM alpine\nENV A=1", "FROM alpine\nRUN ls\nCOPY a /a", "FROM alpine\nRUN ls \\"] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn copy_stays_inside_the_context_and_the_committed_tree() {
+        let mut fs = Vfs::empty(Rc::new(vfs::MemStore::default()));
+        let context = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(copy(&mut fs, context, "../vfs", "/x").is_err());
+        assert!(copy(&mut fs, context, "/etc/passwd", "/x").is_err());
+        assert!(copy(&mut fs, context, "Cargo.toml", "relative").is_err());
+        assert!(copy(&mut fs, context, "Cargo.toml", "/tmp/x").is_err());
+        assert!(copy(&mut fs, context, "Cargo.toml", "/a/../x").is_err());
+        copy(&mut fs, context, "src", "/opt/src").unwrap();
+        copy(&mut fs, context, "Cargo.toml", "/opt/").unwrap();
+        let paths: Vec<_> = fs.changes().into_iter().map(|c| String::from_utf8(c.1).unwrap()).collect();
+        for p in ["opt/Cargo.toml", "opt/src/main.rs"] {
+            assert!(paths.iter().any(|q| q == p), "{p} in {paths:?}");
+        }
+    }
+}

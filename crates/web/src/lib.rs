@@ -262,9 +262,11 @@ pub unsafe extern "C" fn sm_net_deliver(ptr: u64, len: u64) -> i64 {
 // ---- JIT (see crates/core/src/jit.rs) ----
 //
 // JS grows the exported function table by `sm_jit_slots()`, passes the first new index to
-// `sm_jit_enable`, then after every `sm_run` slice installs whatever `sm_jit_outbox_*`
+// `sm_jit_enable` (with whether the host can tail-call, which lets compiled blocks jump to each
+// other), then after every `sm_run` slice installs whatever `sm_jit_outbox_*`
 // holds (records of `idx: u32, len: u32, wasm`) at slot `base + idx` and calls `sm_jit_ack`.
-// The module it compiles imports `env.memory`, `env.ld` and `env.st` (the two helpers below).
+// The module it compiles imports `env.memory`, `env.ld` and `env.st` (the helpers below), and when
+// chaining also `env.lookup` and the function table as `env.table`.
 
 #[no_mangle]
 pub extern "C" fn sm_jit_slots() -> u64 {
@@ -272,10 +274,11 @@ pub extern "C" fn sm_jit_slots() -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn sm_jit_enable(base: u64) -> i64 {
+pub extern "C" fn sm_jit_enable(base: u64, chain: u64) -> i64 {
     with(|st| match st.machine.as_mut() {
         Some(m) => {
             m.cpu.jit_enable(base as usize);
+            m.cpu.jit_set_chain(chain != 0);
             0
         }
         None => fail(st, "no machine"),
@@ -315,6 +318,26 @@ pub unsafe extern "C" fn sm_jit_ld(cpu: u64, addr: u64, size: u32) -> u64 {
 #[no_mangle]
 pub unsafe extern "C" fn sm_jit_st(cpu: u64, addr: u64, val: u64, size: u32) {
     (*(cpu as usize as *mut Cpu<Soc>)).jit_store(addr, val, size)
+}
+
+/// For compiled code that is about to leave towards `pc`: the function table slot of the compiled
+/// block there (to tail-call), or -1.
+///
+/// # Safety
+/// As for `sm_jit_ld`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_jit_lookup(cpu: u64, pc: u64) -> i64 {
+    (*(cpu as usize as *mut Cpu<Soc>)).jit_lookup(pc)
+}
+
+/// Most blocks compiled into one function (tuning).
+#[no_mangle]
+pub extern "C" fn sm_jit_region(n: u64) {
+    with(|st| {
+        if let Some(m) = st.machine.as_mut() {
+            m.cpu.jit_set_region(n.min(64) as usize);
+        }
+    })
 }
 
 /// Hits before a block is compiled (tuning).

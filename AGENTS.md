@@ -13,6 +13,7 @@ filesystem and the relay.
 | `make test` | everything |
 | `make test-rust` / `test-web` / `test-relay` | one part |
 | `make web` | rebuild the wasm modules the page serves |
+| `make bench` | time guest workloads in wasm (builds the Python and Node layers first) |
 
 - `cargo build` and `make test-web` do **not** update `web/*.wasm`. Run `make web`
   before trying a change in the browser.
@@ -46,7 +47,9 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 - After any change to `block.rs`, `jit.rs`, `mmu.rs` or trap handling, run
   `tests/jit.test.mjs` (lock-step Linux boot with and without the JIT) on **both** wasm
   targets (`WASM_TARGET=wasm64-unknown-unknown`), and the riscv-tests.
-- The JIT only runs in wasm, so native tests don't cover it.
+- There are two JITs: wasm (the browser) and native x86-64 on Linux (the CLI, `x64.rs`).
+  Native `cargo test` covers the second one (`crates/machine/tests/jit_native.rs`, and the
+  riscv-tests in JIT mode); the wasm one is covered only by the Node tests.
 - Compiled code reads the TLB and `Jit` fields by memory offset. `Tlb` and `TlbEntry`
   are `repr(C)` for that reason.
 - Blocks are keyed by physical address and are only dropped by `fence.i` and SBI
@@ -69,7 +72,8 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 
 ## Measuring speed
 
-Measure before optimizing, and again after. Single runs vary by about 10% on the
+Measure before optimizing, and again after. `scripts/bench.mjs` compares several builds
+(`--build old=a.wasm --build new=b.wasm --runs 3`). Single runs vary by about 10% on the
 development machine, so compare several alternating runs of old and new builds.
 
 ## Commits

@@ -1,0 +1,5 @@
+# Python 3 on the Alpine base, with `python` pointing at it.
+FROM alpine
+RUN apk add --no-cache python3
+RUN ln -sf python3 /usr/bin/python
+RUN python -V

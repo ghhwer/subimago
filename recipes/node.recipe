@@ -1,0 +1,4 @@
+# Node.js and npm on the Alpine base.
+FROM alpine
+RUN apk add --no-cache nodejs npm
+RUN node -v && npm -v

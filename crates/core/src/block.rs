@@ -13,8 +13,8 @@
 //!
 //! Coherency follows the architecture: stores to code (or DMA into it) are
 //! not seen until `fence.i`, which drops every block. Interrupts are checked
-//! between blocks, so delivery can be up to `MAX_OPS` instructions later than
-//! with `step`, which the spec allows.
+//! when `step_block` is entered, not between the blocks it chains, so delivery
+//! can be up to `max` instructions later than with `step`, which the spec allows.
 
 use crate::bus::Bus;
 use crate::cpu::{Access, Cpu};
@@ -194,20 +194,29 @@ fn predecode(inst: u32, raw: u32, len: u8) -> Op {
     Op { kind, rd, rs1, rs2, len, imm, inst, raw }
 }
 
+/// The fields a block lookup and entry touch come first, so they share one cache line with each
+/// other (the ops that follow are 768 bytes, and the cache is far bigger than the CPU's).
 #[derive(Clone)]
+#[repr(C)]
 pub(crate) struct Block {
     pub gen: u32,
-    pub pa: u64,
     pub n: u8,
-    pub ops: [Op; MAX_OPS],
-    /// Executions so far, until it is compiled.
-    pub hot: u16,
     /// Leading ops the installed JIT code covers (0: none).
     pub jit_n: u8,
     /// Bytes of guest code those ops span.
     pub jit_bytes: u8,
     /// Handed to the host and not yet installed.
     pub queued: bool,
+    /// Executions so far, until it is compiled.
+    pub hot: u16,
+    /// The compiled code spans other blocks too (so it is not kept across a flush).
+    pub region: bool,
+    pub pa: u64,
+    /// Native build: address of the compiled code for the first `jit_n` ops ...
+    pub native: usize,
+    /// ... and the entry other compiled blocks jump to.
+    pub chain: usize,
+    pub ops: [Op; MAX_OPS],
 }
 
 pub(crate) struct BlockCache {
@@ -217,7 +226,7 @@ pub(crate) struct BlockCache {
 
 impl BlockCache {
     pub(crate) fn new() -> Self {
-        let empty = Block { gen: 0, pa: 0, n: 0, ops: [NOP; MAX_OPS], hot: 0, jit_n: 0, jit_bytes: 0, queued: false };
+        let empty = Block { gen: 0, pa: 0, n: 0, ops: [NOP; MAX_OPS], hot: 0, region: false, jit_n: 0, jit_bytes: 0, queued: false, native: 0, chain: 0 };
         Self { gen: 1, blocks: vec![empty; BLOCKS] }
     }
     /// (live blocks, of which compiled, bytes the cache occupies)
@@ -249,8 +258,10 @@ fn ends_block(inst: u32) -> bool {
     matches!(inst & 0x7f, 0x6f | 0x67 | 0x73 | 0x0f)
 }
 
-fn slot(pa: u64) -> usize {
-    ((pa >> 1) ^ (pa >> 12)) as usize & (BLOCKS - 1)
+/// Multiplicative hashing: XORing the page number into the offset made blocks of different pages
+/// evict each other, losing their hit counts and compiled code.
+pub(crate) fn slot(pa: u64) -> usize {
+    ((pa >> 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BLOCKS.trailing_zeros())) as usize
 }
 
 impl<B: Bus> Cpu<B> {
@@ -350,6 +361,9 @@ impl<B: Bus> Cpu<B> {
             }
         }
         let mut slow = false;
+        // SAFETY: `blocks` is never resized, `idx` is in range, `i < limit <= n <= MAX_OPS`, and nothing
+        // rebuilds this slot until the loop is left (`build_block` runs only on entry).
+        let ops = self.blocks.blocks[idx].ops.as_ptr();
         macro_rules! leave {
             ($chain:expr) => {{
                 self.pc = pc;
@@ -368,7 +382,7 @@ impl<B: Bus> Cpu<B> {
             }};
         }
         while i < limit {
-            let op = self.blocks.blocks[idx].ops[i];
+            let op = unsafe { *ops.add(i) };
             let a = self.regs[op.rs1 as usize & 31];
             let b = self.regs[op.rs2 as usize & 31];
             let imm = op.imm as i64 as u64;
@@ -531,12 +545,21 @@ impl<B: Bus> Cpu<B> {
         }
         self.stats.decodes += 1;
         let b = &mut self.blocks.blocks[idx];
+        // A fence.i drops every block, but most of the code behind them has not changed (Linux
+        // fences whenever it maps an executable page). The wasm JIT cannot cheaply recompile, so
+        // keep the compiled code of a block that decodes to exactly what it was.
+        #[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
+        let keep = b.pa == pa && b.n as usize == n && b.jit_n != 0 && !b.region && !b.queued && b.ops[..n].iter().zip(&ops[..n]).all(|(a, c)| a.inst == c.inst && a.raw == c.raw && a.len == c.len);
+        #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
+        let keep = false;
         b.gen = self.blocks.gen;
         b.pa = pa;
         b.n = n as u8;
         b.ops = ops;
         b.hot = 0;
-        b.jit_n = 0;
+        if !keep {
+            b.jit_n = 0;
+        }
         b.queued = false;
     }
 }
