@@ -1,6 +1,6 @@
 // Time guest workloads in the wasm build, the way the page runs them.
 //
-//   node scripts/bench.mjs [--build NAME=FILE.wasm]... [--only SUBSTRING[,SUBSTRING]] [--runs N] [--threshold HITS] [--nojit] [--stats]
+//   node scripts/bench.mjs [--build NAME=FILE.wasm]... [--only SUBSTRING[,SUBSTRING]] [--runs N] [--threshold HITS] [--region BLOCKS] [--nojit] [--stats]
 //
 // Give several --build options to compare them: runs alternate between the builds, and the table
 // shows each case's median seconds. Without one it measures web/subimago.wasm (`make web`).
@@ -35,7 +35,7 @@ const SUITES = {
 
 const args = process.argv.slice(2);
 const builds = [];
-let only = '', runs = 1, jit = true, showStats = false, threshold = 0;
+let only = '', runs = 1, jit = true, showStats = false, threshold = 0, region = 0;
 while (args.length) {
   const a = args.shift();
   if (a === '--build') {
@@ -44,6 +44,7 @@ while (args.length) {
   } else if (a === '--only') only = args.shift();
   else if (a === '--runs') runs = +args.shift();
   else if (a === '--threshold') threshold = +args.shift();
+  else if (a === '--region') region = +args.shift();
   else if (a === '--nojit') jit = false;
   else if (a === '--stats') showStats = true;
   else throw new Error(`unknown option ${a}`);
@@ -70,6 +71,7 @@ async function boot(wasm, layers) {
   if (jit) {
     sm.enableJit();
     if (threshold) sm.x.sm_jit_threshold(threshold);
+    if (region) sm.x.sm_jit_region(region);
   }
   sm.attachFs(base, layers);
   sm.seedRng(); // without entropy Node never starts

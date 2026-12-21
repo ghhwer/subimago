@@ -209,6 +209,8 @@ pub(crate) struct Block {
     pub queued: bool,
     /// Executions so far, until it is compiled.
     pub hot: u16,
+    /// The compiled code spans other blocks too (so it is not kept across a flush).
+    pub region: bool,
     pub pa: u64,
     /// Native build: address of the compiled code for the first `jit_n` ops ...
     pub native: usize,
@@ -224,7 +226,7 @@ pub(crate) struct BlockCache {
 
 impl BlockCache {
     pub(crate) fn new() -> Self {
-        let empty = Block { gen: 0, pa: 0, n: 0, ops: [NOP; MAX_OPS], hot: 0, jit_n: 0, jit_bytes: 0, queued: false, native: 0, chain: 0 };
+        let empty = Block { gen: 0, pa: 0, n: 0, ops: [NOP; MAX_OPS], hot: 0, region: false, jit_n: 0, jit_bytes: 0, queued: false, native: 0, chain: 0 };
         Self { gen: 1, blocks: vec![empty; BLOCKS] }
     }
     /// (live blocks, of which compiled, bytes the cache occupies)
@@ -547,7 +549,7 @@ impl<B: Bus> Cpu<B> {
         // fences whenever it maps an executable page). The wasm JIT cannot cheaply recompile, so
         // keep the compiled code of a block that decodes to exactly what it was.
         #[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
-        let keep = b.pa == pa && b.n as usize == n && b.jit_n != 0 && !b.queued && b.ops[..n].iter().zip(&ops[..n]).all(|(a, c)| a.inst == c.inst && a.raw == c.raw && a.len == c.len);
+        let keep = b.pa == pa && b.n as usize == n && b.jit_n != 0 && !b.region && !b.queued && b.ops[..n].iter().zip(&ops[..n]).all(|(a, c)| a.inst == c.inst && a.raw == c.raw && a.len == c.len);
         #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
         let keep = false;
         b.gen = self.blocks.gen;

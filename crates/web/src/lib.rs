@@ -330,6 +330,16 @@ pub unsafe extern "C" fn sm_jit_lookup(cpu: u64, pc: u64) -> i64 {
     (*(cpu as usize as *mut Cpu<Soc>)).jit_lookup(pc)
 }
 
+/// Most blocks compiled into one function (tuning).
+#[no_mangle]
+pub extern "C" fn sm_jit_region(n: u64) {
+    with(|st| {
+        if let Some(m) = st.machine.as_mut() {
+            m.cpu.jit_set_region(n.min(64) as usize);
+        }
+    })
+}
+
 /// Hits before a block is compiled (tuning).
 #[no_mangle]
 pub extern "C" fn sm_jit_threshold(n: u64) {

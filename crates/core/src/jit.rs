@@ -26,6 +26,9 @@ use crate::cpu::Exception;
 
 /// Hits before a block is compiled.
 pub(crate) const THRESHOLD: u16 = 1000;
+/// Most guest ops compiled into one function.
+#[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
+const REGION_OPS: usize = 160;
 
 /// A block waiting for the host to install it.
 pub(crate) struct Pending {
@@ -35,6 +38,8 @@ pub(crate) struct Pending {
     pub n: u8,
     /// Bytes of guest code the compiled prefix covers.
     pub bytes: u8,
+    /// Compiled together with other blocks.
+    pub region: bool,
 }
 
 pub(crate) struct Jit {
@@ -49,6 +54,8 @@ pub(crate) struct Jit {
     pub pending: Vec<Pending>,
     /// Hits before a block is queued for compilation.
     pub threshold: u16,
+    /// Most blocks compiled into one function (1: never).
+    pub region: usize,
     /// Compiled blocks tail-call each other (the host supports it: see `jit_set_chain`).
     pub chain: bool,
     /// Translation state handed to compiled code, refreshed before every call.
@@ -67,7 +74,7 @@ pub(crate) struct Jit {
 
 impl Jit {
     pub(crate) fn new() -> Self {
-        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, chain: false, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] arena: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] links: Default::default() }
+        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, region: 8, chain: false, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] arena: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] links: Default::default() }
     }
 }
 
@@ -179,6 +186,7 @@ const I64_EXT32_S: u8 = 0xc4;
 const LOOP: u8 = 0x03;
 const ELSE: u8 = 0x05;
 const BR_IF: u8 = 0x0d;
+const BR_TABLE: u8 = 0x0e;
 const I64_LOAD8_U: u8 = 0x31;
 const I64_LOAD16_U: u8 = 0x33;
 const I64_LOAD32_U: u8 = 0x35;
@@ -235,6 +243,13 @@ struct Gen<'a> {
     nest: u32,
     loop_nest: u32,
     chain: bool,
+    /// Offset of the block being compiled from the region's first, and its physical address.
+    base: i64,
+    cur_pa: u64,
+    /// The local holding which block of the region runs next.
+    state: u32,
+    /// (physical address, op count) of each block of the region.
+    region: Vec<(u64, usize)>,
 }
 
 impl Gen<'_> {
@@ -319,6 +334,7 @@ impl Gen<'_> {
     /// pc + `at` as an i64 on the stack.
     fn pc_plus(&mut self, at: i64) {
         self.get(L_PC);
+        let at = at + self.base;
         if at != 0 {
             self.i64c(at);
             self.op(I64_ADD);
@@ -352,6 +368,44 @@ impl Gen<'_> {
         self.set(L_LNK);
         self.i64c(tpa as i64);
         self.set(L_TPA);
+    }
+    /// Leave through a static exit to the code at `rel` bytes from this block's start, having
+    /// retired `done` ops of it: straight into the block that follows if the region has it, else
+    /// out of the function (always a branch).
+    fn to_static(&mut self, rel: i64, done: usize) {
+        let o = (self.cur_pa & 0xfff) as i64 + rel;
+        if self.region.len() > 1 && (0..4096).contains(&o) {
+            let tpa = (self.cur_pa & !0xfff) | o as u64;
+            if let Some(t) = self.region.iter().position(|r| r.0 == tpa) {
+                let len = self.region[t].1;
+                // retired += done; a whole pass over the target must fit in the budget
+                self.get(self.retired);
+                self.i32c(done as i32);
+                self.op(I32_ADD);
+                self.set(self.retired);
+                self.get(self.retired);
+                self.i32c(len as i32);
+                self.op(I32_ADD);
+                self.get(L_MAX);
+                self.op(I32_GT_U);
+                self.open(IF);
+                self.get(L_PC);
+                self.i64c(tpa as i64 - self.region[0].0 as i64);
+                self.op(I64_ADD);
+                self.set(L_NPC);
+                self.get(self.retired);
+                self.set(self.ret);
+                self.br_exit();
+                self.close();
+                self.i32c(t as i32);
+                self.set(self.state);
+                self.br_to(1); // the dispatch loop
+                return;
+            }
+        }
+        self.set_exit(rel, done);
+        self.link(self.cur_pa, rel);
+        self.br_exit();
     }
     /// After a helper call: leave the block if it reported a fault.
     fn fault_check(&mut self, at: i64, n: usize) {
@@ -516,10 +570,12 @@ fn is_mem(kind: u8) -> bool {
 /// retired. If a conditional branch jumps back to the block's first op, that part becomes a wasm
 /// loop that keeps going while a whole further pass fits in the budget (the third argument), so
 /// instruction counts and interrupt timing stay those of the interpreter.
-pub(crate) fn compile(ops: &[Op], off: &Offsets, chain: bool, pa: u64) -> Vec<u8> {
-    // Which registers does the block touch?
+pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> Vec<u8> {
+    let ops: &[Op] = &blocks[0].1;
+    let multi = blocks.len() > 1;
+    // Which registers does the region touch?
     let mut used = [false; 32];
-    for o in ops {
+    for o in blocks.iter().flat_map(|b| b.1.iter()) {
         if reads_rs1(o.kind) {
             used[o.rs1 as usize & 31] = true;
         }
@@ -529,7 +585,7 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets, chain: bool, pa: u64) -> Vec<u8
         used[o.rd as usize & 31] = true;
     }
     used[0] = false;
-    let mut g = Gen { c: Vec::new(), off, local: [None; 32], written: [false; 32], ret: 0, retired: 0, mem64: usize::BITS == 64, nest: 0, loop_nest: 0, chain };
+    let mut g = Gen { c: Vec::new(), off, local: [None; 32], written: [false; 32], ret: 0, retired: 0, mem64: usize::BITS == 64, nest: 0, loop_nest: 0, chain, base: 0, state: 0, cur_pa: 0, region: blocks.iter().map(|b| (b.0, b.1.len())).collect() };
     let mut next_local = L_REG0;
     for r in 1..32 {
         if used[r] {
@@ -539,16 +595,7 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets, chain: bool, pa: u64) -> Vec<u8
     }
     g.ret = next_local; // the i32 locals come last
     g.retired = next_local + 1;
-
-    // Byte offset of each op from the start of the block, and the loop's back edge, if any.
-    let mut ats = Vec::with_capacity(ops.len());
-    let mut at = 0i64;
-    for o in ops {
-        ats.push(at);
-        at += o.len as i64;
-    }
-    let total = at;
-    let back = ops.iter().enumerate().position(|(i, o)| matches!(o.kind, k::BEQ..=k::BGEU) && ats[i] + o.imm as i64 == 0);
+    g.state = next_local + 2;
 
     // A block entered by a tail call from another one must fit what is left of the budget, as it
     // must when the interpreter chains; if not, hand the pc back and stop.
@@ -577,7 +624,7 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets, chain: bool, pa: u64) -> Vec<u8
             g.set(l);
         }
     }
-    if ops.iter().any(|o| is_mem(o.kind)) {
+    if blocks.iter().any(|b| b.1.iter().any(|o| is_mem(o.kind))) {
         for (local, field) in [(L_CTX, off.ctx), (L_TLB, off.tlb), (L_RPTR, off.ram_ptr), (L_RLEN, off.ram_len), (L_RBASE, off.ram_base)] {
             g.cpu_addr();
             g.mem(I64_LOAD, field);
@@ -587,204 +634,242 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets, chain: bool, pa: u64) -> Vec<u8
     g.op(BLOCK); // the exit block: not counted in `nest`
     g.op(0x40);
 
-    let mut ended = false;
-    for (i, o) in ops.iter().enumerate() {
-        let imm = o.imm;
-        let len = o.len as i64;
-        let at = ats[i];
-        if i == 0 && back.is_some() {
-            g.loop_nest = g.open(LOOP);
+    if multi {
+        // Several blocks in one function: a loop that dispatches on `state`, one wasm block per
+        // guest block, so a branch between them is a jump and the registers stay in locals.
+        g.op(LOOP);
+        g.op(0x40);
+        for _ in blocks {
+            g.op(BLOCK);
+            g.op(0x40);
         }
-        match o.kind {
-            k::ADDI | k::SLTI | k::SLTIU | k::XORI | k::ORI | k::ANDI | k::SLLI | k::SRLI | k::SRAI => {
-                g.reg(o.rs1);
-                match o.kind {
-                    k::SLLI | k::SRLI | k::SRAI => g.i64c((imm & 63) as i64),
-                    _ => g.i64c(imm as i64),
-                }
-                match o.kind {
-                    k::ADDI => g.op(I64_ADD),
-                    k::SLTI => {
-                        g.op(I64_LT_S);
-                        g.op(I64_EXT_I32_U);
-                    }
-                    k::SLTIU => {
-                        g.op(I64_LT_U);
-                        g.op(I64_EXT_I32_U);
-                    }
-                    k::XORI => g.op(I64_XOR),
-                    k::ORI => g.op(I64_OR),
-                    k::ANDI => g.op(I64_AND),
-                    k::SLLI => g.op(I64_SHL),
-                    k::SRLI => g.op(I64_SHR_U),
-                    _ => g.op(I64_SHR_S),
-                }
-                g.put(o.rd);
+        g.get(g.state);
+        g.op(BR_TABLE);
+        uleb(&mut g.c, blocks.len() as u64);
+        for k in 0..blocks.len() {
+            uleb(&mut g.c, k as u64);
+        }
+        uleb(&mut g.c, 0);
+    }
+    for (bk, (pa, ops)) in blocks.iter().enumerate() {
+        let (pa, ops) = (*pa, ops.as_slice());
+        let base_nest = if multi { (blocks.len() - bk) as u32 } else { 0 };
+        if multi {
+            g.op(END);
+            g.nest = base_nest;
+        }
+        g.cur_pa = pa;
+        g.base = pa as i64 - blocks[0].0 as i64;
+        // Byte offset of each op from the start of the block, and the loop's back edge, if any.
+        let mut ats = Vec::with_capacity(ops.len());
+        let mut at = 0i64;
+        for o in ops {
+            ats.push(at);
+            at += o.len as i64;
+        }
+        let total = at;
+        let back = if multi { None } else { ops.iter().enumerate().position(|(i, o)| matches!(o.kind, k::BEQ..=k::BGEU) && ats[i] + o.imm as i64 == 0) };
+
+        let mut ended = false;
+        for (i, o) in ops.iter().enumerate() {
+            let imm = o.imm;
+            let len = o.len as i64;
+            let at = ats[i];
+            if i == 0 && back.is_some() {
+                g.loop_nest = g.open(LOOP);
             }
-            k::ADDIW | k::SLLIW | k::SRLIW | k::SRAIW => {
-                g.reg(o.rs1);
-                g.op(I32_WRAP);
-                g.i32c(if o.kind == k::ADDIW { imm } else { imm & 31 });
-                g.op(match o.kind {
-                    k::ADDIW => I32_ADD,
-                    k::SLLIW => I32_SHL,
-                    k::SRLIW => I32_SHR_U,
-                    _ => I32_SHR_S,
-                });
-                g.op(I64_EXT_I32_S);
-                g.put(o.rd);
-            }
-            k::ADD | k::SUB | k::SLL | k::SLT | k::SLTU | k::XOR | k::SRL | k::SRA | k::OR | k::AND | k::MUL => {
-                g.reg(o.rs1);
-                g.reg(o.rs2);
-                match o.kind {
-                    k::ADD => g.op(I64_ADD),
-                    k::SUB => g.op(I64_SUB),
-                    k::SLL => g.op(I64_SHL),
-                    k::SLT => {
-                        g.op(I64_LT_S);
-                        g.op(I64_EXT_I32_U);
-                    }
-                    k::SLTU => {
-                        g.op(I64_LT_U);
-                        g.op(I64_EXT_I32_U);
-                    }
-                    k::XOR => g.op(I64_XOR),
-                    k::SRL => g.op(I64_SHR_U),
-                    k::SRA => g.op(I64_SHR_S),
-                    k::OR => g.op(I64_OR),
-                    k::AND => g.op(I64_AND),
-                    _ => g.op(I64_MUL),
-                }
-                g.put(o.rd);
-            }
-            k::ADDW | k::SUBW | k::SLLW | k::SRLW | k::SRAW | k::MULW => {
-                g.reg(o.rs1);
-                g.op(I32_WRAP);
-                g.reg(o.rs2);
-                g.op(I32_WRAP);
-                g.op(match o.kind {
-                    k::ADDW => I32_ADD,
-                    k::SUBW => I32_SUB,
-                    k::SLLW => I32_SHL,
-                    k::SRLW => I32_SHR_U,
-                    k::SRAW => I32_SHR_S,
-                    _ => I32_MUL,
-                });
-                g.op(I64_EXT_I32_S);
-                g.put(o.rd);
-            }
-            k::LUI => {
-                g.i64c(imm as i64);
-                g.put(o.rd);
-            }
-            k::AUIPC => {
-                g.pc_plus(at + imm as i64);
-                g.put(o.rd);
-            }
-            k::LB | k::LH | k::LW | k::LD | k::LBU | k::LHU | k::LWU => {
-                let size = match o.kind {
-                    k::LB | k::LBU => 1,
-                    k::LH | k::LHU => 2,
-                    k::LW | k::LWU => 4,
-                    _ => 8,
-                };
-                g.set_va(o.rs1, imm);
-                g.mem_access(None, size, at, i);
-                g.get(L_TMP);
-                match o.kind {
-                    k::LB => g.op(I64_EXT8_S),
-                    k::LH => g.op(I64_EXT16_S),
-                    k::LW => g.op(I64_EXT32_S),
-                    _ => {}
-                }
-                g.put(o.rd);
-            }
-            k::SB | k::SH | k::SW | k::SD => {
-                let size = match o.kind {
-                    k::SB => 1,
-                    k::SH => 2,
-                    k::SW => 4,
-                    _ => 8,
-                };
-                g.set_va(o.rs1, imm);
-                g.mem_access(Some(o.rs2), size, at, i);
-            }
-            k::BEQ | k::BNE | k::BLT | k::BGE | k::BLTU | k::BGEU => {
-                g.reg(o.rs1);
-                g.reg(o.rs2);
-                g.op(match o.kind {
-                    k::BEQ => I64_EQ,
-                    k::BNE => I64_NE,
-                    k::BLT => I64_LT_S,
-                    k::BGE => I64_GE_S,
-                    k::BLTU => I64_LT_U,
-                    _ => I64_GE_U,
-                });
-                if back == Some(i) {
-                    // Back edge: go round again if a whole further pass fits in the budget.
-                    g.open(IF);
-                    g.get(g.retired);
-                    g.i32c(i as i32 + 1);
-                    g.op(I32_ADD);
-                    g.set(g.retired);
-                    g.get(g.retired);
-                    g.i32c(ops.len() as i32);
-                    g.op(I32_ADD);
-                    g.get(L_MAX);
-                    g.op(I32_LE_U);
-                    g.open(IF);
-                    g.br_to(g.loop_nest);
-                    g.close();
-                    // Out of budget: resume at the top of the loop.
-                    g.get(L_PC);
-                    g.set(L_NPC);
-                    g.get(g.retired);
-                    g.set(g.ret);
-                    g.br_exit();
-                    g.close();
-                    // Not taken: the loop is over.
-                    g.close(); // loop
-                } else {
-                    g.open(IF);
-                    g.set_exit(at + imm as i64, i + 1);
-                    g.link(pa, at + imm as i64);
-                    g.br_exit();
-                    g.close();
-                }
-            }
-            k::JAL | k::JALR => {
-                if o.kind == k::JALR {
+            match o.kind {
+                k::ADDI | k::SLTI | k::SLTIU | k::XORI | k::ORI | k::ANDI | k::SLLI | k::SRLI | k::SRAI => {
                     g.reg(o.rs1);
-                    g.i64c(imm as i64);
-                    g.op(I64_ADD);
-                    g.i64c(-2);
-                    g.op(I64_AND);
-                    g.set(L_NPC);
-                } else {
-                    g.pc_plus(at + imm as i64);
-                    g.set(L_NPC);
-                    g.link(pa, at + imm as i64);
-                }
-                if o.rd != 0 {
-                    g.pc_plus(at + len);
+                    match o.kind {
+                        k::SLLI | k::SRLI | k::SRAI => g.i64c((imm & 63) as i64),
+                        _ => g.i64c(imm as i64),
+                    }
+                    match o.kind {
+                        k::ADDI => g.op(I64_ADD),
+                        k::SLTI => {
+                            g.op(I64_LT_S);
+                            g.op(I64_EXT_I32_U);
+                        }
+                        k::SLTIU => {
+                            g.op(I64_LT_U);
+                            g.op(I64_EXT_I32_U);
+                        }
+                        k::XORI => g.op(I64_XOR),
+                        k::ORI => g.op(I64_OR),
+                        k::ANDI => g.op(I64_AND),
+                        k::SLLI => g.op(I64_SHL),
+                        k::SRLI => g.op(I64_SHR_U),
+                        _ => g.op(I64_SHR_S),
+                    }
                     g.put(o.rd);
                 }
-                g.set_ret(i + 1);
-                g.br_exit();
-                ended = true;
-                break;
+                k::ADDIW | k::SLLIW | k::SRLIW | k::SRAIW => {
+                    g.reg(o.rs1);
+                    g.op(I32_WRAP);
+                    g.i32c(if o.kind == k::ADDIW { imm } else { imm & 31 });
+                    g.op(match o.kind {
+                        k::ADDIW => I32_ADD,
+                        k::SLLIW => I32_SHL,
+                        k::SRLIW => I32_SHR_U,
+                        _ => I32_SHR_S,
+                    });
+                    g.op(I64_EXT_I32_S);
+                    g.put(o.rd);
+                }
+                k::ADD | k::SUB | k::SLL | k::SLT | k::SLTU | k::XOR | k::SRL | k::SRA | k::OR | k::AND | k::MUL => {
+                    g.reg(o.rs1);
+                    g.reg(o.rs2);
+                    match o.kind {
+                        k::ADD => g.op(I64_ADD),
+                        k::SUB => g.op(I64_SUB),
+                        k::SLL => g.op(I64_SHL),
+                        k::SLT => {
+                            g.op(I64_LT_S);
+                            g.op(I64_EXT_I32_U);
+                        }
+                        k::SLTU => {
+                            g.op(I64_LT_U);
+                            g.op(I64_EXT_I32_U);
+                        }
+                        k::XOR => g.op(I64_XOR),
+                        k::SRL => g.op(I64_SHR_U),
+                        k::SRA => g.op(I64_SHR_S),
+                        k::OR => g.op(I64_OR),
+                        k::AND => g.op(I64_AND),
+                        _ => g.op(I64_MUL),
+                    }
+                    g.put(o.rd);
+                }
+                k::ADDW | k::SUBW | k::SLLW | k::SRLW | k::SRAW | k::MULW => {
+                    g.reg(o.rs1);
+                    g.op(I32_WRAP);
+                    g.reg(o.rs2);
+                    g.op(I32_WRAP);
+                    g.op(match o.kind {
+                        k::ADDW => I32_ADD,
+                        k::SUBW => I32_SUB,
+                        k::SLLW => I32_SHL,
+                        k::SRLW => I32_SHR_U,
+                        k::SRAW => I32_SHR_S,
+                        _ => I32_MUL,
+                    });
+                    g.op(I64_EXT_I32_S);
+                    g.put(o.rd);
+                }
+                k::LUI => {
+                    g.i64c(imm as i64);
+                    g.put(o.rd);
+                }
+                k::AUIPC => {
+                    g.pc_plus(at + imm as i64);
+                    g.put(o.rd);
+                }
+                k::LB | k::LH | k::LW | k::LD | k::LBU | k::LHU | k::LWU => {
+                    let size = match o.kind {
+                        k::LB | k::LBU => 1,
+                        k::LH | k::LHU => 2,
+                        k::LW | k::LWU => 4,
+                        _ => 8,
+                    };
+                    g.set_va(o.rs1, imm);
+                    g.mem_access(None, size, at, i);
+                    g.get(L_TMP);
+                    match o.kind {
+                        k::LB => g.op(I64_EXT8_S),
+                        k::LH => g.op(I64_EXT16_S),
+                        k::LW => g.op(I64_EXT32_S),
+                        _ => {}
+                    }
+                    g.put(o.rd);
+                }
+                k::SB | k::SH | k::SW | k::SD => {
+                    let size = match o.kind {
+                        k::SB => 1,
+                        k::SH => 2,
+                        k::SW => 4,
+                        _ => 8,
+                    };
+                    g.set_va(o.rs1, imm);
+                    g.mem_access(Some(o.rs2), size, at, i);
+                }
+                k::BEQ | k::BNE | k::BLT | k::BGE | k::BLTU | k::BGEU => {
+                    g.reg(o.rs1);
+                    g.reg(o.rs2);
+                    g.op(match o.kind {
+                        k::BEQ => I64_EQ,
+                        k::BNE => I64_NE,
+                        k::BLT => I64_LT_S,
+                        k::BGE => I64_GE_S,
+                        k::BLTU => I64_LT_U,
+                        _ => I64_GE_U,
+                    });
+                    if back == Some(i) {
+                        // Back edge: go round again if a whole further pass fits in the budget.
+                        g.open(IF);
+                        g.get(g.retired);
+                        g.i32c(i as i32 + 1);
+                        g.op(I32_ADD);
+                        g.set(g.retired);
+                        g.get(g.retired);
+                        g.i32c(ops.len() as i32);
+                        g.op(I32_ADD);
+                        g.get(L_MAX);
+                        g.op(I32_LE_U);
+                        g.open(IF);
+                        g.br_to(g.loop_nest);
+                        g.close();
+                        // Out of budget: resume at the top of the loop.
+                        g.get(L_PC);
+                        g.set(L_NPC);
+                        g.get(g.retired);
+                        g.set(g.ret);
+                        g.br_exit();
+                        g.close();
+                        // Not taken: the loop is over.
+                        g.close(); // loop
+                    } else {
+                        g.open(IF);
+                        g.to_static(at + imm as i64, i + 1);
+                        g.close();
+                    }
+                }
+                k::JAL | k::JALR => {
+                    if o.kind == k::JALR {
+                        g.reg(o.rs1);
+                        g.i64c(imm as i64);
+                        g.op(I64_ADD);
+                        g.i64c(-2);
+                        g.op(I64_AND);
+                        g.set(L_NPC);
+                    }
+                    if o.rd != 0 {
+                        g.pc_plus(at + len);
+                        g.put(o.rd);
+                    }
+                    if o.kind == k::JALR {
+                        g.set_ret(i + 1);
+                        g.br_exit();
+                    } else {
+                        g.to_static(at + imm as i64, i + 1);
+                    }
+                    ended = true;
+                    break;
+                }
+                _ => unreachable!("slow op in a compiled block"),
             }
-            _ => unreachable!("slow op in a compiled block"),
+        }
+        if g.nest != base_nest {
+            // The loop never closed (its back edge is not a conditional branch we compiled).
+            unreachable!("unbalanced nesting");
+        }
+        if !ended {
+            g.to_static(total, ops.len());
         }
     }
-    if g.nest != 0 {
-        // The loop never closed (its back edge is not a conditional branch we compiled).
-        unreachable!("unbalanced nesting");
-    }
-    if !ended {
-        g.set_exit(total, ops.len());
-        g.link(pa, total);
+    if multi {
+        g.op(END); // the dispatch loop
+        g.nest = 0;
     }
     g.op(END); // exit block
 
@@ -885,7 +970,7 @@ pub(crate) fn compile(ops: &[Op], off: &Offsets, chain: bool, pa: u64) -> Vec<u8
     uleb(&mut body, 2); // two local groups
     uleb(&mut body, (L_REG0 - 4) as u64 + nregs); // i64: scratch + registers
     body.push(0x7e);
-    uleb(&mut body, 2); // i32: ret, retired
+    uleb(&mut body, 3); // i32: ret, retired, state
     body.push(0x7f);
     body.extend_from_slice(&g.c);
 
@@ -985,6 +1070,11 @@ impl<B: Bus> Cpu<B> {
     }
 
     /// Hits before a block is compiled (tuning).
+    /// Most blocks compiled into one function (tuning).
+    pub fn jit_set_region(&mut self, n: usize) {
+        self.jit.region = n.max(1);
+    }
+
     pub fn jit_set_threshold(&mut self, n: u16) {
         self.jit.threshold = n.max(1);
     }
@@ -1001,10 +1091,51 @@ impl<B: Bus> Cpu<B> {
             if b.gen == p.gen && b.pa == p.pa && b.queued {
                 b.jit_n = p.n;
                 b.jit_bytes = p.bytes;
+                b.region = p.region;
             }
             b.queued = false;
         }
     }
+
+    /// Add to `region` the blocks that its static exits lead to on the same page (each one
+    /// already decoded and compilable whole), breadth first, up to the limits.
+    #[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
+    fn grow_region(&self, region: &mut Vec<(u64, Vec<Op>)>) {
+        let mut i = 0;
+        let mut ops_total = region[0].1.len();
+        while i < region.len() {
+            let (pa, ops) = (region[i].0, region[i].1.clone());
+            let mut targets = Vec::new();
+            let mut at = 0i64;
+            for o in &ops {
+                if matches!(o.kind, k::BEQ..=k::BGEU | k::JAL) {
+                    targets.push(at + o.imm as i64);
+                }
+                at += o.len as i64;
+            }
+            if !matches!(ops.last().map(|o| o.kind), Some(k::JAL | k::JALR)) {
+                targets.push(at);
+            }
+            for rel in targets {
+                let o = (pa & 0xfff) as i64 + rel;
+                if !(0..4096).contains(&o) || region.len() >= self.jit.region || ops_total >= REGION_OPS {
+                    continue;
+                }
+                let tpa = (pa & !0xfff) | o as u64;
+                if region.iter().any(|r| r.0 == tpa) {
+                    continue;
+                }
+                let t = &self.blocks.blocks[crate::block::slot(tpa)];
+                if t.gen == self.blocks.gen && t.pa == tpa && t.n != 0 && compilable_prefix(&t.ops[..t.n as usize]) == t.n as usize {
+                    ops_total += t.n as usize;
+                    region.push((tpa, t.ops[..t.n as usize].to_vec()));
+                }
+            }
+            i += 1;
+        }
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
+    fn grow_region(&self, _region: &mut Vec<(u64, Vec<Op>)>) {}
 
     /// Queue block `idx` for compilation, if it has a compilable prefix.
     pub(crate) fn jit_queue(&mut self, idx: usize) {
@@ -1086,14 +1217,19 @@ impl<B: Bus> Cpu<B> {
             return;
         }
         #[allow(unreachable_code)]
-        let wasm = compile(&b.ops[..n], &off, self.jit.chain, b.pa);
+        let mut region = vec![(b.pa, b.ops[..n].to_vec())];
+        if self.jit.region > 1 && n == b.n as usize {
+            self.grow_region(&mut region);
+        }
+        let wasm = compile(&region, &off, self.jit.chain);
+        let b = &mut self.blocks.blocks[idx];
         b.queued = true;
         let (pa, gen) = (b.pa, b.gen);
         let j = &mut self.jit;
         j.outbox.extend_from_slice(&(idx as u32).to_le_bytes());
         j.outbox.extend_from_slice(&(wasm.len() as u32).to_le_bytes());
         j.outbox.extend_from_slice(&wasm);
-        j.pending.push(Pending { idx, pa, gen, n: n as u8, bytes: bytes as u8 });
+        j.pending.push(Pending { idx, pa, gen, n: n as u8, bytes: bytes as u8, region: region.len() > 1 });
     }
 
     /// Call the compiled code of block `idx` for a block starting at `pc`, with room for `budget`
