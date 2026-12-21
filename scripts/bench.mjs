@@ -92,12 +92,13 @@ async function boot(wasm, layers) {
 
   return (command) => {
     out = '';
-    const instret = sm.instret, before = sm.stats(), began = performance.now();
+    const instret = sm.instret, before = sm.stats(), began = performance.now(), j0 = sm.jit ? { ...sm.jit } : null;
     sm.pushInput(`${command} >/dev/null; echo "END $?"\n`);
     const status = until(/END (\d+)\r?\n/)[1];
     if (status !== '0') throw new Error(`${command}: exit status ${status}`);
     const secs = (performance.now() - began) / 1000, stats = sm.stats();
     for (const k of Object.keys(stats)) stats[k] -= before[k];
+    if (j0) stats.installed = sm.jit.installed - j0.installed, stats.installMs = Math.round(sm.jit.installMs - j0.installMs);
     return { secs, minstr: (sm.instret - instret) / 1e6, stats };
   };
 }

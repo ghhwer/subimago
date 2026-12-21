@@ -543,12 +543,21 @@ impl<B: Bus> Cpu<B> {
         }
         self.stats.decodes += 1;
         let b = &mut self.blocks.blocks[idx];
+        // A fence.i drops every block, but most of the code behind them has not changed (Linux
+        // fences whenever it maps an executable page). The wasm JIT cannot cheaply recompile, so
+        // keep the compiled code of a block that decodes to exactly what it was.
+        #[cfg(any(target_arch = "wasm32", target_arch = "wasm64"))]
+        let keep = b.pa == pa && b.n as usize == n && b.jit_n != 0 && !b.queued && b.ops[..n].iter().zip(&ops[..n]).all(|(a, c)| a.inst == c.inst && a.raw == c.raw && a.len == c.len);
+        #[cfg(not(any(target_arch = "wasm32", target_arch = "wasm64")))]
+        let keep = false;
         b.gen = self.blocks.gen;
         b.pa = pa;
         b.n = n as u8;
         b.ops = ops;
         b.hot = 0;
-        b.jit_n = 0;
+        if !keep {
+            b.jit_n = 0;
+        }
         b.queued = false;
     }
 }
