@@ -384,7 +384,7 @@ pub extern "C" fn sm_pc() -> u64 {
 /// Integer register `i` (0..31); out of range reads as 0.
 #[no_mangle]
 pub extern "C" fn sm_reg(i: u64) -> u64 {
-    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.regs.get(i as usize).copied().unwrap_or(0)))
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.regs[..32].get(i as usize).copied().unwrap_or(0)))
 }
 
 #[no_mangle]

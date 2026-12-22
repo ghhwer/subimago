@@ -95,6 +95,9 @@ pub(crate) struct Op {
     pub rs1: u8,
     pub rs2: u8,
     pub len: u8,
+    /// Register the interpreter writes: `rd`, or 32 (a slot nothing reads) for x0 and for ops with no
+    /// result.
+    pub dst: u8,
     /// Sign-extended immediate (I, S, B, U or J form depending on `kind`).
     pub imm: i32,
     /// The (RVC-expanded) 32-bit instruction, for the slow path.
@@ -103,7 +106,7 @@ pub(crate) struct Op {
     pub raw: u32,
 }
 
-const NOP: Op = Op { kind: k::SLOW, rd: 0, rs1: 0, rs2: 0, len: 0, imm: 0, inst: 0, raw: 0 };
+const NOP: Op = Op { kind: k::SLOW, rd: 0, rs1: 0, rs2: 0, len: 0, dst: 32, imm: 0, inst: 0, raw: 0 };
 
 fn predecode(inst: u32, raw: u32, len: u8) -> Op {
     let rd = ((inst >> 7) & 31) as u8;
@@ -206,9 +209,14 @@ fn predecode(inst: u32, raw: u32, len: u8) -> Op {
         let op = inst & 0x7f;
         let reads = op == 0x07 || op == 0x27 || (op == 0x53 && (f5 == 0x1a || f5 == 0x1e));
         let writes = op == 0x53 && (f5 == 0x14 || f5 == 0x18 || f5 == 0x1c);
-        return Op { kind, rd: if writes { rd } else { 0 }, rs1: if reads { rs1 } else { 0 }, rs2: 0, len, imm, inst, raw };
+        let rd = if writes { rd } else { 0 };
+        return Op { kind, rd, rs1: if reads { rs1 } else { 0 }, rs2: 0, len, dst: dst_of(rd), imm, inst, raw };
     }
-    Op { kind, rd, rs1, rs2, len, imm, inst, raw }
+    Op { kind, rd, rs1, rs2, len, dst: dst_of(rd), imm, inst, raw }
+}
+
+fn dst_of(rd: u8) -> u8 {
+    if rd == 0 { 32 } else { rd }
 }
 
 /// The fields a block lookup and entry touch come first, so they share one cache line with each
@@ -341,8 +349,6 @@ impl<B: Bus> Cpu<B> {
         }
         let limit = n.min(max) as usize;
         let mut pc = self.pc;
-        // Instructions retired on the fast path but not yet added to `instret`.
-        let mut pending = 0u64;
         let mut i = 0usize;
         if self.jit.enabled {
             let blk = &mut self.blocks.blocks[idx];
@@ -384,14 +390,18 @@ impl<B: Bus> Cpu<B> {
                 }
             }
         }
-        let mut slow = false;
+        // The loop below counts a retired instruction by advancing `i`: `instret` is brought up to date
+        // (by `i - flushed`) whenever the loop is left or something needs it exact.
+        let mut flushed = i;
+        // `i` just after the last slow op, if that is the op the loop ends on (no chaining then).
+        let mut slow_end = usize::MAX;
         // SAFETY: `blocks` is never resized, `idx` is in range, `i < limit <= n <= MAX_OPS`, and nothing
         // rebuilds this slot until the loop is left (`build_block` runs only on entry).
         let ops = self.blocks.blocks[idx].ops.as_ptr();
         macro_rules! leave {
             ($chain:expr) => {{
                 self.pc = pc;
-                self.csr.instret = self.csr.instret.wrapping_add(pending);
+                self.csr.instret = self.csr.instret.wrapping_add((i - flushed) as u64);
                 return (i as u64, $chain);
             }};
         }
@@ -399,123 +409,135 @@ impl<B: Bus> Cpu<B> {
             ($e:expr) => {{
                 let e = $e;
                 self.pc = pc;
-                self.csr.instret = self.csr.instret.wrapping_add(pending);
+                self.csr.instret = self.csr.instret.wrapping_add((i - flushed) as u64);
                 self.instret_written = false;
                 self.take_trap(e.cause, e.tval, false);
                 return (i as u64 + 1, false);
             }};
         }
         while i < limit {
-            let op = unsafe { *ops.add(i) };
-            let a = self.regs[op.rs1 as usize & 31];
-            let b = self.regs[op.rs2 as usize & 31];
-            let imm = op.imm as i64 as u64;
-            let next = pc.wrapping_add(op.len as u64);
-            let mut npc = next;
-            let v: u64 = match op.kind {
-                k::ADDI => a.wrapping_add(imm),
-                k::SLTI => ((a as i64) < imm as i64) as u64,
-                k::SLTIU => (a < imm) as u64,
-                k::XORI => a ^ imm,
-                k::ORI => a | imm,
-                k::ANDI => a & imm,
-                k::SLLI => a << (imm & 63),
-                k::SRLI => a >> (imm & 63),
-                k::SRAI => ((a as i64) >> (imm & 63)) as u64,
-                k::ADDIW => sext32((a as u32).wrapping_add(imm as u32)),
-                k::SLLIW => sext32((a as u32) << (imm & 31)),
-                k::SRLIW => sext32((a as u32) >> (imm & 31)),
-                k::SRAIW => sext32(((a as i32) >> (imm & 31)) as u32),
-                k::ADD => a.wrapping_add(b),
-                k::SUB => a.wrapping_sub(b),
-                k::SLL => a << (b & 63),
-                k::SLT => ((a as i64) < (b as i64)) as u64,
-                k::SLTU => (a < b) as u64,
-                k::XOR => a ^ b,
-                k::SRL => a >> (b & 63),
-                k::SRA => ((a as i64) >> (b & 63)) as u64,
-                k::OR => a | b,
-                k::AND => a & b,
-                k::MUL => a.wrapping_mul(b),
-                k::ADDW => sext32((a as u32).wrapping_add(b as u32)),
-                k::SUBW => sext32((a as u32).wrapping_sub(b as u32)),
-                k::SLLW => sext32((a as u32) << (b & 31)),
-                k::SRLW => sext32((a as u32) >> (b & 31)),
-                k::SRAW => sext32(((a as i32) >> (b & 31)) as u32),
-                k::MULW => sext32((a as u32).wrapping_mul(b as u32)),
-                k::LUI => imm,
-                k::AUIPC => pc.wrapping_add(imm),
-                k::LB | k::LH | k::LW | k::LD | k::LBU | k::LHU | k::LWU => {
+            let op = unsafe { &*ops.add(i) };
+            macro_rules! rs1 {
+                () => {
+                    self.regs[op.rs1 as usize & 31]
+                };
+            }
+            macro_rules! rs2 {
+                () => {
+                    self.regs[op.rs2 as usize & 31]
+                };
+            }
+            macro_rules! imm {
+                () => {
+                    op.imm as i64 as u64
+                };
+            }
+            macro_rules! load {
+                ($n:literal, $conv:expr) => {{
                     self.pc = pc;
-                    let addr = a.wrapping_add(imm);
-                    let r = match op.kind {
-                        k::LB => self.load_fast::<1>(addr).map(|x| x as i8 as i64 as u64),
-                        k::LH => self.load_fast::<2>(addr).map(|x| x as i16 as i64 as u64),
-                        k::LW => self.load_fast::<4>(addr).map(|x| x as i32 as i64 as u64),
-                        k::LD => self.load_fast::<8>(addr),
-                        k::LBU => self.load_fast::<1>(addr),
-                        k::LHU => self.load_fast::<2>(addr),
-                        _ => self.load_fast::<4>(addr),
-                    };
-                    match r {
-                        Ok(x) => x,
+                    let addr = rs1!().wrapping_add(imm!());
+                    match self.load_fast::<$n>(addr) {
+                        Ok(x) => $conv(x),
                         Err(e) => trap!(e),
                     }
-                }
-                k::SB | k::SH | k::SW | k::SD => {
+                }};
+            }
+            macro_rules! store {
+                ($n:literal) => {{
                     self.pc = pc;
-                    let addr = a.wrapping_add(imm);
-                    let r = match op.kind {
-                        k::SB => self.store_fast::<1>(addr, b),
-                        k::SH => self.store_fast::<2>(addr, b),
-                        k::SW => self.store_fast::<4>(addr, b),
-                        _ => self.store_fast::<8>(addr, b),
-                    };
-                    if let Err(e) = r {
+                    let addr = rs1!().wrapping_add(imm!());
+                    if let Err(e) = self.store_fast::<$n>(addr, rs2!()) {
                         trap!(e);
                     }
                     0
-                }
-                k::BEQ | k::BNE | k::BLT | k::BGE | k::BLTU | k::BGEU => {
-                    let taken = match op.kind {
-                        k::BEQ => a == b,
-                        k::BNE => a != b,
-                        k::BLT => (a as i64) < (b as i64),
-                        k::BGE => (a as i64) >= (b as i64),
-                        k::BLTU => a < b,
-                        _ => a >= b,
-                    };
-                    if taken {
-                        npc = pc.wrapping_add(imm);
+                }};
+            }
+            let next = pc.wrapping_add(op.len as u64);
+            let mut npc = next;
+            macro_rules! branch {
+                ($cond:expr) => {{
+                    if $cond {
+                        npc = pc.wrapping_add(imm!());
                     }
                     0
-                }
+                }};
+            }
+            let v: u64 = match op.kind {
+                k::ADDI => rs1!().wrapping_add(imm!()),
+                k::SLTI => ((rs1!() as i64) < imm!() as i64) as u64,
+                k::SLTIU => (rs1!() < imm!()) as u64,
+                k::XORI => rs1!() ^ imm!(),
+                k::ORI => rs1!() | imm!(),
+                k::ANDI => rs1!() & imm!(),
+                k::SLLI => rs1!() << (imm!() & 63),
+                k::SRLI => rs1!() >> (imm!() & 63),
+                k::SRAI => ((rs1!() as i64) >> (imm!() & 63)) as u64,
+                k::ADDIW => sext32((rs1!() as u32).wrapping_add(imm!() as u32)),
+                k::SLLIW => sext32((rs1!() as u32) << (imm!() & 31)),
+                k::SRLIW => sext32((rs1!() as u32) >> (imm!() & 31)),
+                k::SRAIW => sext32(((rs1!() as i32) >> (imm!() & 31)) as u32),
+                k::ADD => rs1!().wrapping_add(rs2!()),
+                k::SUB => rs1!().wrapping_sub(rs2!()),
+                k::SLL => rs1!() << (rs2!() & 63),
+                k::SLT => ((rs1!() as i64) < (rs2!() as i64)) as u64,
+                k::SLTU => (rs1!() < rs2!()) as u64,
+                k::XOR => rs1!() ^ rs2!(),
+                k::SRL => rs1!() >> (rs2!() & 63),
+                k::SRA => ((rs1!() as i64) >> (rs2!() & 63)) as u64,
+                k::OR => rs1!() | rs2!(),
+                k::AND => rs1!() & rs2!(),
+                k::MUL => rs1!().wrapping_mul(rs2!()),
+                k::ADDW => sext32((rs1!() as u32).wrapping_add(rs2!() as u32)),
+                k::SUBW => sext32((rs1!() as u32).wrapping_sub(rs2!() as u32)),
+                k::SLLW => sext32((rs1!() as u32) << (rs2!() & 31)),
+                k::SRLW => sext32((rs1!() as u32) >> (rs2!() & 31)),
+                k::SRAW => sext32(((rs1!() as i32) >> (rs2!() & 31)) as u32),
+                k::MULW => sext32((rs1!() as u32).wrapping_mul(rs2!() as u32)),
+                k::LUI => imm!(),
+                k::AUIPC => pc.wrapping_add(imm!()),
+                k::LB => load!(1, |x: u64| x as i8 as i64 as u64),
+                k::LH => load!(2, |x: u64| x as i16 as i64 as u64),
+                k::LW => load!(4, |x: u64| x as i32 as i64 as u64),
+                k::LD => load!(8, |x: u64| x),
+                k::LBU => load!(1, |x: u64| x),
+                k::LHU => load!(2, |x: u64| x),
+                k::LWU => load!(4, |x: u64| x),
+                k::SB => store!(1),
+                k::SH => store!(2),
+                k::SW => store!(4),
+                k::SD => store!(8),
+                k::BEQ => branch!(rs1!() == rs2!()),
+                k::BNE => branch!(rs1!() != rs2!()),
+                k::BLT => branch!((rs1!() as i64) < (rs2!() as i64)),
+                k::BGE => branch!((rs1!() as i64) >= (rs2!() as i64)),
+                k::BLTU => branch!(rs1!() < rs2!()),
+                k::BGEU => branch!(rs1!() >= rs2!()),
                 k::JAL => {
-                    npc = pc.wrapping_add(imm);
+                    npc = pc.wrapping_add(imm!());
                     next
                 }
                 k::JALR => {
-                    npc = a.wrapping_add(imm) & !1;
+                    npc = rs1!().wrapping_add(imm!()) & !1;
                     next
                 }
                 k::STEP => {
                     self.pc = pc;
-                    self.csr.instret = self.csr.instret.wrapping_add(pending);
+                    self.csr.instret = self.csr.instret.wrapping_add((i - flushed) as u64);
                     self.step_exec();
                     return (i as u64 + 1, false);
                 }
                 _ => {
                     // Anything else: the full interpreter, with state made exact first.
                     self.pc = pc;
-                    self.csr.instret = self.csr.instret.wrapping_add(pending);
-                    pending = 0;
-                    slow = true;
+                    self.csr.instret = self.csr.instret.wrapping_add((i - flushed) as u64);
                     match self.execute(op.inst, op.raw, op.len as u64) {
                         Ok(()) => {
                             if !std::mem::take(&mut self.instret_written) {
                                 self.csr.instret = self.csr.instret.wrapping_add(1);
                             }
                             i += 1;
+                            flushed = i;
+                            slow_end = i;
                             pc = self.pc;
                             if pc != next {
                                 return (i as u64, false);
@@ -530,17 +552,17 @@ impl<B: Bus> Cpu<B> {
                     }
                 }
             };
-            self.regs[op.rd as usize & 31] = v;
-            self.regs[0] = 0;
-            pending += 1;
+            // `dst` is x0's replacement (a slot nothing reads) when the op has no destination, so
+            // there is nothing to zero afterwards.
+            debug_assert!((op.dst as usize) < self.regs.len());
+            unsafe { *self.regs.get_unchecked_mut(op.dst as usize) = v };
             i += 1;
             pc = npc;
-            slow = false;
             if npc != next {
                 leave!(true);
             }
         }
-        leave!(!slow)
+        leave!(slow_end != i)
     }
 
     fn build_block(&mut self, idx: usize, pa: u64) {
@@ -566,7 +588,7 @@ impl<B: Bus> Cpu<B> {
             } else {
                 if n == 0 {
                     // Straddles the page: fetched and run the plain way, as a block of its own.
-                    ops[0] = Op { kind: k::STEP, rd: 0, rs1: 0, rs2: 0, len: 4, imm: 0, inst: 0, raw: 0 };
+                    ops[0] = Op { kind: k::STEP, rd: 0, rs1: 0, rs2: 0, len: 4, dst: 32, imm: 0, inst: 0, raw: 0 };
                     n = 1;
                 }
                 break;
