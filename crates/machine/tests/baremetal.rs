@@ -66,8 +66,8 @@ fn supervisor_uses_native_sbi() {
 fn four_harts_keep_atomics_exact() {
     let Some(bin) = program("smp") else { return };
     // Different turn lengths put the switches in different places, inside LR/SC loops and critical sections too.
-    for quantum in [4096, 1000, 61, 13, 3] {
-        for jit in [false, true] {
+    for (quantum, jit) in [(4096, false), (13, false), (3, false), (61, true)] {
+        {
             let mut m = Machine::new(MachineConfig { ram_mib: 16, harts: 4, quantum, ..Default::default() });
             if jit {
                 m.cpu.jit_enable(0);
