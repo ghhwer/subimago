@@ -64,3 +64,54 @@ x86-64 with the JIT, seconds from first to last:
 | 4 | 11.2 | 2.8 |
 | 8 | | 2.7 |
 
+
+## Threads in the browser (wasm)
+
+The same `mt.rs` runs in WebAssembly, built with shared memory and atomics (`make web-threads`,
+which needs `rust-src` as the wasm64 build does). Differences from native:
+
+- The module **imports** its memory (shared memory must be created by the host). The ordinary
+  modules still import nothing, and the test that says so is unchanged; this is a separate build.
+- One instance of the module per hart, each in its own Worker, all on the same memory. The
+  device thread (the page's emulator Worker) boots the machine, calls `sm_mt_prepare`, then
+  `sm_run` as before. A hart's Worker gives its instance a stack and TLS block from the shared
+  heap (`__stack_pointer`, `__wasm_init_tls`), calls `sm_mt_hart_new(h)`, then
+  `sm_mt_hart_slice()` in a loop. `scripts/threads-wasm.mjs` is a working driver in Node.
+- Each hart installs its own compiled code (`sm_mt_jit_*`) into its own instance's function
+  table, the same way the page does between `sm_run` slices.
+- Sleeping is `memory.atomic.wait32`/`notify`. No clock can be read (the module has no
+  imports), so guest time is the busiest hart's retired instructions plus idle time the device
+  thread skips, as in the interleaved mode.
+- Serving the page needs `Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Embedder-Policy: require-corp` (for `SharedArrayBuffer`). **Not done:** the
+  page and `web/worker.js` do not start hart Workers yet.
+
+Measured in Node (v25) with the same eight shell loops as above, wall-clock seconds:
+
+| harts | no JIT | JIT |
+|---|---|---|
+| 1 | 32.7 | 28.8 |
+| 2 | 16.9 | 16.0 |
+| 4 | 9.2 | 10.0 |
+
+Scaling is 3.5x at four harts; the JIT helps little on this workload with or without threads
+(shell loops spend their time in fork, exec and page faults).
+
+## Threads or processes
+
+- **Host level.** A process per hart would need shared RAM across processes (shared memory
+  plus an RPC to whichever process owns the devices) for no gain over threads, and a browser has
+  no equivalent at all. Threads share RAM for free, and CAS on it gives the atomics.
+- **Inside the guest** (what a program like Claude Code does with Node): `worker_threads`
+  beat `child_process.fork` on every run with more than one hart (heavy indexing, 4 harts:
+  10.4 s against 11.8 s), because each forked Node costs about 270M instructions to start.
+  With one hart, neither helps the total (14.9 s single-threaded, 16.9 s and 18.1 s with
+  workers and processes), but both keep the TUI responsive: a keystroke echoed in about
+  0.3-0.5 s during indexing, against about 15 s when the work runs on the main thread.
+
+## Recommendation
+
+- Keep interleaved as the default (deterministic, and the only mode with lock-step tests).
+- `--threads` for speed on the CLI.
+- Wasm threads are proven to work; the page needs the hart Workers and the two headers, and
+  hosts that cannot send them keep using the interleaved module.

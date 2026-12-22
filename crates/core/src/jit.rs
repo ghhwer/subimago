@@ -1111,8 +1111,14 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     im.extend_from_slice(&[0x00, 5]);
     name(&mut im, "env");
     name(&mut im, "memory");
-    // memory limits: flag 0x04 = 64-bit memory, min 1 page
-    im.extend_from_slice(&[0x02, if g.mem64 { 0x04 } else { 0x00 }, 1]);
+    // memory limits: flag 0x04 = 64-bit memory, min 1 page. A build with threads has shared memory,
+    // which the import must say so too (and give a maximum).
+    if cfg!(target_feature = "atomics") {
+        im.extend_from_slice(&[0x02, if g.mem64 { 0x07 } else { 0x03 }, 1]);
+        uleb(&mut im, 65536);
+    } else {
+        im.extend_from_slice(&[0x02, if g.mem64 { 0x04 } else { 0x00 }, 1]);
+    }
     if chain {
         // the emulator's own function table (64-bit indices in the wasm64 build), for tail calls
         name(&mut im, "env");

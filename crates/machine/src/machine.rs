@@ -88,7 +88,6 @@ pub struct Machine {
     /// Index of the hart whose state is in `cpu`.
     pub(crate) cur: usize,
     pub(crate) slots: Vec<Slot>,
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) mt: Option<crate::mt::Mt>,
     /// Time skipped while the guest was idle.
     skipped: u64,
@@ -108,7 +107,7 @@ impl Machine {
         cfg.harts = cfg.harts.clamp(1, MAX_HARTS);
         cfg.quantum = cfg.quantum.max(1);
         let slots = (0..cfg.harts).map(|h| Slot { hart: Hart::new(h as u64), stimecmp: u64::MAX, running: h == 0, parked: false }).collect();
-        Self { cpu, cfg, cur: 0, slots, #[cfg(not(target_family = "wasm"))] mt: None, skipped: 0, clock: 0, stop: None, rng_seed: Vec::new() }
+        Self { cpu, cfg, cur: 0, slots, mt: None, skipped: 0, clock: 0, stop: None, rng_seed: Vec::new() }
     }
 
     /// Attach a guest filesystem, shown to Linux as a virtio-9p device with this mount
@@ -266,7 +265,6 @@ impl Machine {
 
     /// Current guest time in `time` ticks.
     pub fn now(&self) -> u64 {
-        #[cfg(not(target_family = "wasm"))]
         if let Some(m) = &self.mt {
             return m.sh.now();
         }
@@ -276,7 +274,6 @@ impl Machine {
 
     /// Instructions retired by all harts.
     pub fn retired(&self) -> u64 {
-        #[cfg(not(target_family = "wasm"))]
         if let Some(m) = &self.mt {
             return m.sh.retired();
         }
@@ -286,6 +283,11 @@ impl Machine {
     /// Advance guest time by `ticks` without executing anything (the host
     /// waited while the guest slept).
     pub fn skip_time(&mut self, ticks: u64) {
+        #[cfg(target_family = "wasm")]
+        if let Some(m) = &self.mt {
+            m.sh.skip(ticks);
+            return;
+        }
         self.skipped += ticks;
     }
 
@@ -387,8 +389,7 @@ impl Machine {
             if left == 0 {
                 return Stop::Budget;
             }
-            #[cfg(not(target_family = "wasm"))]
-            if self.cfg.threads {
+            if self.cfg.threads || self.mt.is_some() {
                 return self.run_mt(left);
             }
             self.poll();
@@ -522,12 +523,5 @@ mod tests {
         let mut m = Machine::new(MachineConfig { ram_mib: 1, instr_per_tick: 10, ..Default::default() });
         m.cpu.csr.instret = 1000;
         assert_eq!(m.now(), 100);
-    }
-}
-
-#[cfg(target_family = "wasm")]
-impl Machine {
-    pub(crate) fn with_devices<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        f(self)
     }
 }

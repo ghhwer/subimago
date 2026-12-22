@@ -47,18 +47,21 @@ const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(''
 const unhex = (s) => Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16));
 
 export class Subimago {
-  /** @param {BufferSource | Response | string} source wasm bytes, a fetch Response, or a URL */
-  static async load(source) {
+  /**
+   * @param {BufferSource | Response | string} source wasm bytes, a fetch Response, or a URL
+   * @param {WebAssembly.Imports} [imports] none for the ordinary module; the build with threads imports its shared memory
+   */
+  static async load(source, imports = {}) {
     let bytes = source;
     if (typeof source === 'string') bytes = await fetch(source);
     if (typeof Response !== 'undefined' && bytes instanceof Response) bytes = await bytes.arrayBuffer();
-    const { instance } = await WebAssembly.instantiate(bytes, {});
-    return new Subimago(instance.exports);
+    const { instance } = await WebAssembly.instantiate(bytes, imports);
+    return new Subimago(instance.exports, imports.env?.memory);
   }
 
-  constructor(exports) {
-    this.raw = exports; // untouched exports (memory, the function table, helpers other modules import)
-    this.x = adapt(exports);
+  constructor(exports, memory) {
+    this.raw = memory && !exports.memory ? { ...exports, memory } : exports; // untouched exports (memory, the function table, helpers other modules import)
+    this.x = adapt(this.raw);
     this.jit = null;
   }
 

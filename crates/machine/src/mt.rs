@@ -1,5 +1,7 @@
-//! Harts on threads of their own (native builds): real parallelism, with guest time following the
-//! host clock. The thread that calls [`Machine::run`] stays the "device thread": it services the
+//! Harts on threads of their own: real parallelism. Native builds use OS threads and the host
+//! clock; wasm builds with shared memory (`+atomics`) run each hart in a Worker that calls the
+//! `sm_mt_*` exports (crates/web), and keep time by instructions retired. The thread that calls
+//! [`Machine::run`] stays the "device thread": it services the
 //! virtio devices and the network, feeds interrupt lines to the harts, and returns to its caller
 //! whenever there is something for the embedder to do.
 //!
@@ -11,13 +13,19 @@
 //!
 //! Not deterministic: this mode is for speed, the interleaved mode (the default) is for tests.
 
+// A wasm build without shared memory cannot start harts; it carries this code unused.
+#![cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), allow(dead_code))]
+
 use crate::machine::{supervisor_csrs, Machine, Stop, TIMEBASE_HZ};
 use crate::sbi::{sbi_call, SbiEnv};
 use crate::soc::{Soc, NET_BASE, NET_IRQ, RAM_BASE, UART_IRQ, VIRTIO_BASE, VIRTIO_IRQ, VIRTIO_SIZE};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle, Thread};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_family = "wasm"))]
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
 use subimago_core::csr::Csr;
 use subimago_core::{Bus, BusError, Cpu, Hart, Prv};
 
@@ -36,6 +44,7 @@ const SLICE: u64 = 8192;
 /// Guest time from the host. Reading the OS clock can cost microseconds (some hosts have only a
 /// slow clock source), and a hart looks at it every slice, so on x86-64 the time-stamp counter
 /// is calibrated once against the OS clock and read from there.
+#[cfg(not(target_family = "wasm"))]
 struct Clock {
     t0: Instant,
     #[cfg(target_arch = "x86_64")]
@@ -45,6 +54,7 @@ struct Clock {
     per_tick: u64,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Clock {
     fn new() -> Self {
         let t0 = Instant::now();
@@ -75,6 +85,62 @@ impl Clock {
     }
 }
 
+/// Sleep until woken or a timeout, without losing a wake that comes first (like `thread::park`).
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct Parker {
+    woken: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Parker {
+    fn park_timeout(&self, d: Duration) {
+        let g = self.woken.lock().unwrap();
+        let mut g = self.cv.wait_timeout_while(g, d, |w| !*w).unwrap().0;
+        *g = false;
+    }
+    fn unpark(&self) {
+        *self.woken.lock().unwrap() = true;
+        self.cv.notify_one();
+    }
+}
+
+/// Without shared memory there is only one thread, and nothing to wait for.
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+#[derive(Default)]
+struct Parker;
+
+#[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+impl Parker {
+    fn park_timeout(&self, _d: Duration) {}
+    fn unpark(&self) {}
+}
+
+/// The same on a futex word (WebAssembly `memory.atomic.wait32` and `notify`, which a Worker may block in).
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+#[derive(Default)]
+struct Parker {
+    word: AtomicU32,
+}
+
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+impl Parker {
+    fn park_timeout(&self, d: Duration) {
+        if self.word.swap(0, SeqCst) == 1 {
+            return;
+        }
+        let ns = d.as_nanos().min(i64::MAX as u128) as i64;
+        // Returns at once if the word is no longer 0 (a wake came in), after `ns` otherwise.
+        unsafe { core::arch::wasm32::memory_atomic_wait32(self.word.as_ptr() as *mut i32, 0, ns) };
+        self.word.store(0, SeqCst);
+    }
+    fn unpark(&self) {
+        self.word.store(1, SeqCst);
+        unsafe { core::arch::wasm32::memory_atomic_notify(self.word.as_ptr() as *mut i32, 1) };
+    }
+}
+
 pub(crate) struct HartCtl {
     /// Started (SBI hart_start), not stopped.
     running: AtomicBool,
@@ -93,42 +159,59 @@ pub(crate) struct HartCtl {
     start: Mutex<Option<(u64, u64)>>,
     fence_req: AtomicU32,
     fence_ack: AtomicU32,
-    thread: Mutex<Option<Thread>>,
+    parker: Parker,
     retired: AtomicU64,
 }
 
-pub(crate) struct Shared {
+pub struct Shared {
     soc: *mut Soc,
     /// Taken for every touch of the devices.
     lock: Mutex<()>,
     ctl: Vec<HartCtl>,
+    #[cfg(not(target_family = "wasm"))]
     clock: Clock,
     base_ticks: u64,
+    /// Guest time that passed while every hart slept (wasm: the host's idle skipping; native: unused).
+    skipped: AtomicU64,
+    /// Retired instructions per `time` tick.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    ipt: u64,
     sbi: bool,
     jit: bool,
     slice: u64,
     stop: Mutex<Option<Stop>>,
     quit: AtomicBool,
-    dev: (Mutex<bool>, Condvar),
+    dev: Parker,
+    /// Hart states waiting for their threads to pick them up.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    boot: Mutex<Vec<Option<Hart>>>,
 }
 
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
+    /// Guest time in ticks. Native: the host clock. Wasm has no clock to read (the module has
+    /// no imports), so time is what the busiest hart has retired, plus idle time skipped.
     pub(crate) fn now(&self) -> u64 {
-        self.base_ticks + self.clock.ticks()
+        #[cfg(not(target_family = "wasm"))]
+        return self.base_ticks + self.clock.ticks();
+        #[cfg(target_family = "wasm")]
+        return self.base_ticks + self.ctl.iter().map(|c| c.retired.load(Relaxed)).max().unwrap_or(0) / self.ipt + self.skipped.load(Relaxed);
     }
 
     fn wake(&self, h: usize) {
-        if let Some(t) = self.ctl[h].thread.lock().unwrap().as_ref() {
-            t.unpark();
-        }
+        self.ctl[h].parker.unpark();
     }
 
     fn kick_device(&self) {
-        *self.dev.0.lock().unwrap() = true;
-        self.dev.1.notify_one();
+        self.dev.unpark();
+    }
+
+    /// Let guest time pass while nothing runs (the embedder slept, or idle time is skipped).
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    pub(crate) fn skip(&self, ticks: u64) {
+        self.skipped.fetch_add(ticks, SeqCst);
     }
 
     fn set_stop(&self, s: Stop) {
@@ -332,7 +415,10 @@ impl SbiEnv for MtEnv<'_> {
             // Serve our own requests meanwhile: two harts fencing each other must not deadlock.
             while (c.fence_ack.load(SeqCst).wrapping_sub(req) as i32) < 0 && c.running.load(SeqCst) && self.sh.stopped().is_none() {
                 serve_fence(self.sh, self.h, self.cpu);
+                #[cfg(not(target_family = "wasm"))]
                 thread::yield_now();
+                #[cfg(target_family = "wasm")]
+                std::hint::spin_loop();
             }
         }
     }
@@ -433,26 +519,73 @@ fn park(sh: &Shared, h: usize, cpu: &mut Cpu<HartBus>) {
         }
         c.wake_at.store(wake, SeqCst);
         let dur = if wake == u64::MAX { Duration::from_millis(20) } else { Duration::from_nanos((wake - now).saturating_mul(100)).min(Duration::from_millis(20)) };
-        thread::park_timeout(dur);
+        c.parker.park_timeout(dur);
     }
     c.wake_at.store(u64::MAX, SeqCst);
     c.parked.store(false, SeqCst);
 }
 
-struct SendCpu(Cpu<HartBus>);
-unsafe impl Send for SendCpu {} // compiled code and block caches are only ever used by the thread that owns the hart
+/// One hart's thread of control: its CPU, and the loop body that runs it a slice at a time.
+pub struct HartRunner {
+    sh: Arc<Shared>,
+    h: usize,
+    cpu: Cpu<HartBus>,
+}
 
-fn hart_main(sh: Arc<Shared>, h: usize, cpu: SendCpu) {
-    let mut cpu = cpu.0;
-    let c = &sh.ctl[h];
-    *c.thread.lock().unwrap() = Some(thread::current());
-    loop {
+impl HartRunner {
+    /// Make the CPU for hart `h`, taking its starting state (hart 0: the machine's, as booted).
+    pub fn new(sh: Arc<Shared>, h: usize) -> Self {
+        let (ram, ram_len) = {
+            let soc = unsafe { &mut *sh.soc };
+            (soc.ram.as_mut_ptr(), soc.ram.len())
+        };
+        let mut cpu = Cpu::new(HartBus { sh: sh.clone(), ram, ram_len }, RAM_BASE);
+        cpu.sbi_intercept = sh.sbi;
+        if let Some(mut hart) = sh.boot.lock().unwrap().get_mut(h).and_then(|s| s.take()) {
+            cpu.swap_hart(&mut hart);
+        }
+        Self { sh, h, cpu }
+    }
+
+    /// Compiled code (wasm): see `Cpu::jit_enable`.
+    pub fn jit_enable(&mut self, base: usize, chain: bool) {
+        self.cpu.jit_enable(base);
+        self.cpu.jit_set_chain(chain);
+    }
+
+    pub fn jit_outbox(&self) -> &[u8] {
+        self.cpu.jit_outbox()
+    }
+
+    pub fn jit_ack(&mut self) {
+        self.cpu.jit_ack();
+    }
+
+    pub fn jit_set_threshold(&mut self, n: u16) {
+        self.cpu.jit_set_threshold(n);
+    }
+
+    /// The CPU's address, as compiled code is handed it.
+    pub fn cpu_ptr(&mut self) -> u64 {
+        &mut self.cpu as *mut Cpu<HartBus> as usize as u64
+    }
+
+    /// Instructions this hart has retired.
+    pub fn instret(&self) -> u64 {
+        self.cpu.csr.instret
+    }
+
+    /// Run for about one slice, or wait if the hart is stopped or asleep. False: the machine is going away.
+    pub fn slice(&mut self) -> bool {
+        let (sh, h) = (&*self.sh.clone(), self.h);
+        let cpu = &mut self.cpu;
+        let c = &sh.ctl[h];
         if sh.quit.load(SeqCst) || sh.stopped().is_some() {
-            return;
+            return false;
         }
         if !c.running.load(SeqCst) {
-            thread::park_timeout(Duration::from_millis(20));
-            continue;
+            c.parker.park_timeout(Duration::from_millis(20));
+            return true;
         }
         if let Some((pc, opaque)) = c.start.lock().unwrap().take() {
             cpu.regs = [0; 33];
@@ -467,8 +600,8 @@ fn hart_main(sh: Arc<Shared>, h: usize, cpu: SendCpu) {
             c.stimecmp.store(u64::MAX, SeqCst);
             c.ssip.store(false, SeqCst);
         }
-        serve_fence(&sh, h, &mut cpu);
-        refresh(&sh, h, &mut cpu);
+        serve_fence(sh, h, cpu);
+        refresh(sh, h, cpu);
         let slice = sh.slice;
         let mut done = 0;
         while done < slice {
@@ -476,7 +609,7 @@ fn hart_main(sh: Arc<Shared>, h: usize, cpu: SendCpu) {
             if cpu.host_call {
                 cpu.host_call = false;
                 let regs = cpu.regs;
-                let (err, val, legacy) = sbi_call(&mut MtEnv { sh: &sh, cpu: &mut cpu, h }, &regs);
+                let (err, val, legacy) = sbi_call(&mut MtEnv { sh, cpu, h }, &regs);
                 cpu.regs[10] = err as u64;
                 if !legacy {
                     cpu.regs[11] = val;
@@ -492,17 +625,24 @@ fn hart_main(sh: Arc<Shared>, h: usize, cpu: SendCpu) {
         c.retired.fetch_add(done, Relaxed);
         if cpu.wfi {
             cpu.wfi = false;
-            refresh(&sh, h, &mut cpu);
+            refresh(sh, h, cpu);
             if cpu.csr.mip & cpu.csr.mie == 0 {
-                park(&sh, h, &mut cpu);
+                park(sh, h, cpu);
             }
         }
+        true
     }
 }
+
+#[cfg(not(target_family = "wasm"))]
+struct SendRunner(HartRunner);
+#[cfg(not(target_family = "wasm"))]
+unsafe impl Send for SendRunner {} // compiled code and block caches are only ever used by the thread that owns the hart
 
 /// The running threads.
 pub(crate) struct Mt {
     pub sh: Arc<Shared>,
+    #[cfg(not(target_family = "wasm"))]
     joins: Vec<JoinHandle<()>>,
 }
 
@@ -512,6 +652,7 @@ impl Drop for Mt {
         for h in 0..self.sh.ctl.len() {
             self.sh.wake(h);
         }
+        #[cfg(not(target_family = "wasm"))]
         for j in self.joins.drain(..) {
             let _ = j.join();
         }
@@ -519,19 +660,15 @@ impl Drop for Mt {
 }
 
 impl Machine {
-    /// Start a thread per hart (once), moving hart 0's state out of `self.cpu`.
-    fn ensure_threads(&mut self) {
-        if self.mt.is_some() {
-            return;
-        }
+    /// What the hart threads share, built from the machine as it stands (booted, not yet running):
+    /// hart 0's state moves out of `self.cpu` into `boot`.
+    pub(crate) fn build_shared(&mut self) -> Arc<Shared> {
         self.switch_to(0);
         let mut h0 = Hart::new(0);
         self.cpu.swap_hart(&mut h0);
         let n = self.slots.len();
         let base_ticks = self.now();
         let soc: *mut Soc = &mut self.cpu.bus;
-        let ram = self.cpu.bus.ram.as_mut_ptr();
-        let ram_len = self.cpu.bus.ram.len();
         let ctl = (0..n)
             .map(|h| HartCtl {
                 running: AtomicBool::new(h == 0),
@@ -545,46 +682,84 @@ impl Machine {
                 start: Mutex::new(None),
                 fence_req: AtomicU32::new(0),
                 fence_ack: AtomicU32::new(0),
-                thread: Mutex::new(None),
+                parker: Parker::default(),
                 retired: AtomicU64::new(0),
             })
             .collect();
-        let sh = Arc::new(Shared {
+        let mut boot: Vec<Option<Hart>> = (1..n).map(|h| Some(Hart::new(h as u64))).collect();
+        boot.insert(0, Some(h0));
+        Arc::new(Shared {
             soc,
             lock: Mutex::new(()),
             ctl,
+            #[cfg(not(target_family = "wasm"))]
             clock: Clock::new(),
             base_ticks,
+            skipped: AtomicU64::new(0),
+            ipt: self.cfg.instr_per_tick,
             sbi: self.cfg.sbi,
             jit: self.cpu.jit_enabled(),
             slice: std::env::var("SUBIMAGO_SLICE").ok().and_then(|v| v.parse().ok()).unwrap_or(SLICE),
             stop: Mutex::new(None),
             quit: AtomicBool::new(false),
-            dev: (Mutex::new(false), Condvar::new()),
-        });
+            dev: Parker::default(),
+            boot: Mutex::new(boot),
+        })
+    }
+
+    /// Start a thread per hart (once).
+    #[cfg(not(target_family = "wasm"))]
+    fn ensure_threads(&mut self) {
+        if self.mt.is_some() {
+            return;
+        }
+        let sh = self.build_shared();
         let mut joins = Vec::new();
-        for h in 0..n {
-            let mut cpu = Cpu::new(HartBus { sh: sh.clone(), ram, ram_len }, RAM_BASE);
-            cpu.sbi_intercept = self.cfg.sbi;
+        for h in 0..sh.ctl.len() {
+            let mut runner = HartRunner::new(sh.clone(), h);
             if sh.jit {
-                cpu.jit_enable(0);
+                runner.cpu.jit_enable(0);
             }
-            if h == 0 {
-                cpu.swap_hart(&mut h0);
-            } else {
-                let mut fresh = Hart::new(h as u64);
-                cpu.swap_hart(&mut fresh);
-            }
-            let sh2 = sh.clone();
-            joins.push(thread::Builder::new().name(format!("hart{h}")).stack_size(8 << 20).spawn({ let cpu = SendCpu(cpu); move || hart_main(sh2, h, cpu) }).expect("spawn hart"));
+            let runner = SendRunner(runner);
+            joins.push(
+                thread::Builder::new()
+                    .name(format!("hart{h}"))
+                    .stack_size(8 << 20)
+                    .spawn(move || {
+                        let mut r = runner;
+                        while r.0.slice() {}
+                    })
+                    .expect("spawn hart"),
+            );
         }
         self.mt = Some(Mt { sh, joins });
+    }
+
+    /// Wasm: the Workers are started by the embedder (`sm_mt_hart_*`), after `sm_mt_prepare`.
+    #[cfg(target_family = "wasm")]
+    fn ensure_threads(&mut self) {
+        assert!(self.mt.is_some(), "harts on threads need sm_mt_prepare first");
+    }
+
+    /// Wasm: build what the harts share and let the embedder start them.
+    #[cfg(target_family = "wasm")]
+    pub fn mt_prepare(&mut self) -> usize {
+        let sh = self.build_shared();
+        let n = sh.ctl.len();
+        self.mt = Some(Mt { sh });
+        n
+    }
+
+    /// The shared state, for a hart's Worker to attach to.
+    #[cfg(target_family = "wasm")]
+    pub fn mt_shared(&self) -> Option<Arc<Shared>> {
+        self.mt.as_ref().map(|m| m.sh.clone())
     }
 
     pub(crate) fn run_mt(&mut self, budget: u64) -> Stop {
         self.ensure_threads();
         let sh = self.mt.as_ref().unwrap().sh.clone();
-        let began = Instant::now();
+        let began = sh.now();
         let start = sh.retired();
         let mut quiet = 0;
         loop {
@@ -609,7 +784,7 @@ impl Machine {
             if parked_for_fetch {
                 return Stop::Fetch;
             }
-            if output || net || sh.retired() - start >= budget || began.elapsed() >= Duration::from_millis(5) {
+            if output || net || sh.retired() - start >= budget || sh.now() - began >= 5_000 * TICKS_PER_US {
                 return Stop::Budget;
             }
             // While every hart sleeps there is nothing to run, but a hart that was just woken has not
@@ -628,13 +803,21 @@ impl Machine {
                     return Stop::Idle;
                 }
                 if wake != u64::MAX {
+                    // Wasm keeps time by instructions, and no hart is retiring any: idle time passes by decree.
+                    #[cfg(target_family = "wasm")]
+                    if wake > now {
+                        if self.cfg.fast_forward && !self.net_waiting() {
+                            sh.skipped.fetch_add(wake - now, SeqCst);
+                            continue;
+                        }
+                        return Stop::Sleep(wake - now);
+                    }
                     wait = Duration::from_nanos(wake.saturating_sub(now).saturating_mul(100)).clamp(Duration::from_micros(100), Duration::from_millis(2));
                 } else {
                     wait = Duration::from_millis(1);
                 }
             }
-            let g = sh.dev.0.lock().unwrap();
-            let _ = sh.dev.1.wait_timeout_while(g, wait, |kicked| !std::mem::take(kicked)).unwrap();
+            sh.dev.park_timeout(wait);
         }
     }
 

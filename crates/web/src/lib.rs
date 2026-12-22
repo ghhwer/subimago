@@ -8,7 +8,17 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{Digest, Limits, MemStore, Quota, Store, Vfs};
-use subimago_machine::{Cpu, Machine, MachineConfig, Soc, Stop, RAM_BASE};
+use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
+#[cfg(not(target_feature = "atomics"))]
+use subimago_machine::{Cpu, Soc};
+#[cfg(target_feature = "atomics")]
+use subimago_machine::{HartBus, HartRunner};
+
+/// The CPU type compiled code calls back into: in the build with threads, a hart's own.
+#[cfg(not(target_feature = "atomics"))]
+type JitCpu = Cpu<Soc>;
+#[cfg(target_feature = "atomics")]
+type JitCpu = subimago_machine::Cpu<HartBus>;
 
 #[derive(Default)]
 struct State {
@@ -285,7 +295,7 @@ pub unsafe extern "C" fn sm_net_deliver(ptr: u64, len: u64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn sm_jit_slots() -> u64 {
-    Cpu::<Soc>::jit_slots() as u64
+    JitCpu::jit_slots() as u64
 }
 
 #[no_mangle]
@@ -325,28 +335,28 @@ pub extern "C" fn sm_jit_ack() {
 /// `cpu` is the hart pointer the emulator itself passed to the compiled function.
 #[no_mangle]
 pub unsafe extern "C" fn sm_jit_ld(cpu: u64, addr: u64, size: u32) -> u64 {
-    (*(cpu as usize as *mut Cpu<Soc>)).jit_load(addr, size)
+    (*(cpu as usize as *mut JitCpu)).jit_load(addr, size)
 }
 
 /// # Safety
 /// As for `sm_jit_ld`.
 #[no_mangle]
 pub unsafe extern "C" fn sm_jit_st(cpu: u64, addr: u64, val: u64, size: u32) {
-    (*(cpu as usize as *mut Cpu<Soc>)).jit_store(addr, val, size)
+    (*(cpu as usize as *mut JitCpu)).jit_store(addr, val, size)
 }
 
 /// # Safety
 /// As for `sm_jit_ld`.
 #[no_mangle]
 pub unsafe extern "C" fn sm_jit_fp(cpu: u64, inst: u32, raw: u32) {
-    (*(cpu as usize as *mut Cpu<Soc>)).jit_fp(inst, raw)
+    (*(cpu as usize as *mut JitCpu)).jit_fp(inst, raw)
 }
 
 /// # Safety
 /// As for `sm_jit_ld`.
 #[no_mangle]
 pub unsafe extern "C" fn sm_jit_step(cpu: u64) -> u32 {
-    (*(cpu as usize as *mut Cpu<Soc>)).jit_step()
+    (*(cpu as usize as *mut JitCpu)).jit_step()
 }
 
 /// For compiled code that is about to leave towards `pc`: the function table slot of the compiled
@@ -356,7 +366,7 @@ pub unsafe extern "C" fn sm_jit_step(cpu: u64) -> u32 {
 /// As for `sm_jit_ld`.
 #[no_mangle]
 pub unsafe extern "C" fn sm_jit_lookup(cpu: u64, pc: u64) -> i64 {
-    (*(cpu as usize as *mut Cpu<Soc>)).jit_lookup(pc)
+    (*(cpu as usize as *mut JitCpu)).jit_lookup(pc)
 }
 
 /// Most blocks compiled into one function (tuning).
@@ -608,4 +618,101 @@ pub extern "C" fn sm_stats() -> u64 {
         st.ret = v.iter().flat_map(|x| x.to_le_bytes()).collect();
         v.len() as u64
     })
+}
+
+// ---- harts on threads (the build with shared memory and `+atomics`) ----
+//
+// One instance of this module runs per hart, each in its own Worker, all on the same shared
+// memory. The page's own instance is the device thread: it boots the machine, calls `sm_mt_prepare`
+// and then `sm_run` as usual (which services devices and waits). Each hart's Worker calls
+// `sm_mt_hart_new(h)` once, then `sm_mt_hart_slice()` over and over, installing what
+// `sm_mt_jit_*` hands out between slices exactly as the page does for `sm_run`.
+
+#[cfg(all(target_family = "wasm", target_feature = "atomics"))]
+mod threads {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+    use subimago_machine::Shared;
+
+    static SHARED: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        static HART: RefCell<Option<HartRunner>> = const { RefCell::new(None) };
+    }
+
+    /// Build what the harts share. Returns how many harts there are.
+    #[no_mangle]
+    pub extern "C" fn sm_mt_prepare() -> i64 {
+        with(|st| {
+            let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
+            let n = m.mt_prepare();
+            let sh = m.mt_shared().expect("just built");
+            SHARED.store(Arc::into_raw(sh) as usize, SeqCst);
+            n as i64
+        })
+    }
+
+    /// In a hart's Worker: make this instance's CPU for hart `h`.
+    #[no_mangle]
+    pub extern "C" fn sm_mt_hart_new(h: u64) -> i64 {
+        let p = SHARED.load(SeqCst) as *const Shared;
+        if p.is_null() {
+            return -1;
+        }
+        let sh = unsafe {
+            Arc::increment_strong_count(p);
+            Arc::from_raw(p)
+        };
+        HART.with(|c| *c.borrow_mut() = Some(HartRunner::new(sh, h as usize)));
+        0
+    }
+
+    /// Run the hart for a slice (or wait, if it is stopped or asleep). 0: the machine is going away.
+    #[no_mangle]
+    pub extern "C" fn sm_mt_hart_slice() -> i64 {
+        HART.with(|c| c.borrow_mut().as_mut().map_or(0, |r| r.slice() as i64))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sm_mt_hart_instret() -> u64 {
+        HART.with(|c| c.borrow().as_ref().map_or(0, |r| r.instret()))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sm_mt_jit_enable(base: u64, chain: u64) {
+        HART.with(|c| {
+            if let Some(r) = c.borrow_mut().as_mut() {
+                r.jit_enable(base as usize, chain != 0);
+            }
+        })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sm_mt_jit_threshold(n: u64) {
+        HART.with(|c| {
+            if let Some(r) = c.borrow_mut().as_mut() {
+                r.jit_set_threshold(n.min(65535) as u16);
+            }
+        })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sm_mt_jit_outbox_ptr() -> u64 {
+        HART.with(|c| c.borrow().as_ref().map_or(0, |r| r.jit_outbox().as_ptr() as usize as u64))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sm_mt_jit_outbox_len() -> u64 {
+        HART.with(|c| c.borrow().as_ref().map_or(0, |r| r.jit_outbox().len() as u64))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sm_mt_jit_ack() {
+        HART.with(|c| {
+            if let Some(r) = c.borrow_mut().as_mut() {
+                r.jit_ack();
+            }
+        })
+    }
 }
