@@ -20,7 +20,7 @@ use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
 const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--append CMDLINE] | --bare BIN) [--mem MiB]
-                     [--until TEXT] [--fast-forward] [--stats] [--no-jit]
+                     [--until TEXT] [--fast-forward] [--stats] [--no-jit] [--harts N] [--quantum INSTR]
                      [--store DIR --base DIGEST [--layer DIGEST]... [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
                      [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
        subimago build RECIPE [--images DIR] [--store DIR] [--mem MiB] [--no-net] [--no-jit] [--timeout SECONDS]   (a layer from FROM/COPY/RUN)
@@ -72,6 +72,7 @@ fn main() {
     let (mut until, mut fast_forward, mut stats) = (None::<String>, false, false);
     let (mut store, mut base, mut layers, mut commit) = (None::<String>, None::<String>, Vec::<String>::new(), false);
     let (mut networked, mut policy, mut allow_udp) = (false, Policy::default(), true);
+    let (mut harts, mut quantum) = (1usize, MachineConfig::default().quantum);
     let mut cmdline = "console=ttyS0 earlycon=sbi panic=-1 rdinit=/init".to_string();
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
@@ -81,6 +82,8 @@ fn main() {
             "--append" => cmdline = val(),
             "--bare" => bare = Some(val()),
             "--mem" => mem = val().parse().unwrap_or_else(|_| die("bad --mem")),
+            "--harts" => harts = val().parse().unwrap_or_else(|_| die("bad --harts")),
+            "--quantum" => quantum = val().parse().unwrap_or_else(|_| die("bad --quantum")),
             "--until" => until = Some(val()),
             "--fast-forward" => fast_forward = true,
             "--stats" => stats = true,
@@ -101,7 +104,7 @@ fn main() {
     }
     let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
 
-    let mut m = Machine::new(MachineConfig { ram_mib: mem, sbi: bare.is_none(), fast_forward, ..Default::default() });
+    let mut m = Machine::new(MachineConfig { ram_mib: mem, sbi: bare.is_none(), fast_forward, harts, quantum, ..Default::default() });
     if !NO_JIT.load(std::sync::atomic::Ordering::Relaxed) {
         m.cpu.jit_enable(0); // only does anything where a native JIT exists (x86-64 Linux)
     }
@@ -176,7 +179,7 @@ fn main() {
     let report = |m: &Machine| {
         if stats {
             let secs = started.elapsed().as_secs_f64();
-            let n = m.cpu.csr.instret;
+            let n = m.retired();
             eprintln!("\r\nsubimago: {:.1}M instructions in {:.2}s wall ({:.1} MIPS), guest time {:.2}s", n as f64 / 1e6, secs, n as f64 / secs / 1e6, m.now() as f64 / 10e6);
         }
     };

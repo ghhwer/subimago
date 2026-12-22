@@ -4,7 +4,9 @@ use crate::virtio::Virtio9p;
 use crate::virtio_net::VirtioNet;
 use subimago_net::{Gateway, NetConfig, NetStats};
 use subimago_vfs::{self as vfs, P9Server, Vfs};
-use subimago_core::{Cpu, Prv};
+use subimago_core::csr::Csr;
+use subimago_core::{Cpu, Hart, Prv};
+pub use crate::clint::MAX_HARTS;
 
 /// `time` ticks at this rate (matches QEMU virt).
 pub const TIMEBASE_HZ: u32 = 10_000_000;
@@ -33,11 +35,15 @@ pub struct MachineConfig {
     /// (deterministic and instant: tests, CI) or, if false, return
     /// [`Stop::Sleep`] so the host can wait in real time.
     pub fast_forward: bool,
+    /// Number of harts (1 to [`MAX_HARTS`]). Hart 0 starts running; the others wait for SBI `hart_start`.
+    pub harts: usize,
+    /// How many instructions a hart runs before the next one gets its turn.
+    pub quantum: u64,
 }
 
 impl Default for MachineConfig {
     fn default() -> Self {
-        Self { ram_mib: 256, sbi: true, instr_per_tick: 10, fast_forward: true }
+        Self { ram_mib: 256, sbi: true, instr_per_tick: 10, fast_forward: true, harts: 1, quantum: POLL_INTERVAL }
     }
 }
 
@@ -61,11 +67,24 @@ pub enum Stop {
     Fetch,
 }
 
+/// Where a hart other than the running one keeps its state, and what the machine knows about it.
+pub(crate) struct Slot {
+    /// The hart's registers while it is not the one in `Machine::cpu` (stale while it is).
+    pub hart: Hart,
+    /// SBI timer deadline for S-mode (`time` value).
+    pub stimecmp: u64,
+    /// Started by SBI (hart 0 from the beginning); a stopped hart does not run.
+    pub running: bool,
+    /// Executed `wfi` with nothing pending: skipped until something is.
+    pub parked: bool,
+}
+
 pub struct Machine {
     pub cpu: Cpu<Soc>,
     pub(crate) cfg: MachineConfig,
-    /// SBI timer deadline for S-mode (`time` value).
-    pub(crate) stimecmp: u64,
+    /// Index of the hart whose state is in `cpu`.
+    pub(crate) cur: usize,
+    pub(crate) slots: Vec<Slot>,
     /// Time skipped while the guest was idle.
     skipped: u64,
     pub(crate) stop: Option<Stop>,
@@ -77,7 +96,11 @@ impl Machine {
         let soc = Soc::new(cfg.ram_mib.checked_mul(1 << 20).expect("guest RAM size does not fit this build's address space"));
         let mut cpu = Cpu::new(soc, RAM_BASE);
         cpu.sbi_intercept = cfg.sbi;
-        Self { cpu, cfg, stimecmp: u64::MAX, skipped: 0, stop: None, rng_seed: Vec::new() }
+        let mut cfg = cfg;
+        cfg.harts = cfg.harts.clamp(1, MAX_HARTS);
+        cfg.quantum = cfg.quantum.max(1);
+        let slots = (0..cfg.harts).map(|h| Slot { hart: Hart::new(h as u64), stimecmp: u64::MAX, running: h == 0, parked: false }).collect();
+        Self { cpu, cfg, cur: 0, slots, skipped: 0, stop: None, rng_seed: Vec::new() }
     }
 
     /// Attach a guest filesystem, shown to Linux as a virtio-9p device with this mount
@@ -190,6 +213,7 @@ impl Machine {
             virtio_9p: self.cpu.bus.virtio.is_some(),
             virtio_net: self.cpu.bus.net.is_some(),
             rng_seed: &self.rng_seed,
+            harts: self.cfg.harts,
         });
         self.cpu.bus.write_ram(dtb_addr, &dtb);
 
@@ -206,17 +230,45 @@ impl Machine {
         let c = &mut self.cpu;
         c.pc = pc;
         c.prv = Prv::S;
-        c.csr.medeleg = 0xb3ff;
-        c.csr.mideleg = SSIP | STIP | SEIP;
-        // Like OpenSBI: open the counters to S-mode and leave user access (rdtime in the
-        // vDSO, so every clock_gettime) open too. The kernel narrows it itself if it wants.
-        c.csr.mcounteren = 7;
-        c.csr.scounteren = 7;
+        supervisor_csrs(&mut c.csr);
+    }
+
+    /// Number of harts.
+    pub fn harts(&self) -> usize {
+        self.cfg.harts
+    }
+
+    /// How many harts are running (not stopped).
+    pub fn harts_running(&self) -> usize {
+        self.slots.iter().filter(|s| s.running).count()
+    }
+
+    pub(crate) fn csr_of(&mut self, h: usize) -> &mut Csr {
+        if h == self.cur { &mut self.cpu.csr } else { &mut self.slots[h].hart.csr }
+    }
+
+    /// Make hart `h` the one in `cpu`.
+    pub(crate) fn switch_to(&mut self, h: usize) {
+        if h != self.cur {
+            self.cpu.swap_hart(&mut self.slots[self.cur].hart);
+            self.cpu.swap_hart(&mut self.slots[h].hart);
+            self.cur = h;
+        }
     }
 
     /// Current guest time in `time` ticks.
     pub fn now(&self) -> u64 {
-        self.cpu.csr.instret / self.cfg.instr_per_tick + self.skipped
+        // Time follows the instructions all harts retired together.
+        let mut n = self.cpu.csr.instret;
+        if self.slots.len() > 1 {
+            n += self.slots.iter().enumerate().filter(|(i, _)| *i != self.cur).map(|(_, s)| s.hart.csr.instret).sum::<u64>();
+        }
+        n / self.cfg.instr_per_tick + self.skipped
+    }
+
+    /// Instructions retired by all harts.
+    pub fn retired(&self) -> u64 {
+        self.cpu.csr.instret + self.slots.iter().enumerate().filter(|(i, _)| *i != self.cur).map(|(_, s)| s.hart.csr.instret).sum::<u64>()
     }
 
     /// Advance guest time by `ticks` without executing anything (the host
@@ -240,32 +292,39 @@ impl Machine {
         let now = self.now();
         let soc = &mut self.cpu.bus;
         soc.clint.mtime = now;
-        self.cpu.csr.time = now;
         soc.service_virtio(now / TIMEBASE_HZ as u64);
         soc.service_net(now / TICKS_PER_US);
         soc.plic.set_irq(UART_IRQ, soc.uart.irq());
         soc.plic.set_irq(NET_IRQ, soc.net.as_ref().is_some_and(|n| n.irq()));
         soc.plic.set_irq(VIRTIO_IRQ, soc.virtio.as_ref().is_some_and(|v| v.irq()));
-        let mut hw = 0;
-        if soc.clint.timer_pending() { hw |= MTIP }
-        if soc.clint.msip { hw |= MSIP }
-        if soc.plic.irq_for(0) { hw |= MEIP }
-        if soc.plic.irq_for(1) { hw |= SEIP }
-        let mut owned = MTIP | MSIP | MEIP | SEIP;
-        if self.cfg.sbi {
-            owned |= STIP; // S-mode timer belongs to the SBI timer
-            if now >= self.stimecmp { hw |= STIP }
+        let sbi = self.cfg.sbi;
+        for h in 0..self.slots.len() {
+            let soc = &self.cpu.bus;
+            let mut hw = 0;
+            if soc.clint.timer_pending(h) { hw |= MTIP }
+            if soc.clint.msip[h] { hw |= MSIP }
+            if soc.plic.irq_for(2 * h) { hw |= MEIP }
+            if soc.plic.irq_for(2 * h + 1) { hw |= SEIP }
+            let mut owned = MTIP | MSIP | MEIP | SEIP;
+            if sbi {
+                owned |= STIP; // S-mode timer belongs to the SBI timer
+                if now >= self.slots[h].stimecmp { hw |= STIP }
+            }
+            let c = self.csr_of(h);
+            c.time = now;
+            c.mip = (c.mip & !owned) | hw;
         }
-        self.cpu.csr.mip = (self.cpu.csr.mip & !owned) | hw;
     }
 
-    /// The soonest armed timer the guest could actually be woken by, if any.
+    /// The soonest armed timer some running hart could actually be woken by, if any.
     fn next_wakeup(&self, now: u64) -> Option<u64> {
-        let mie = self.cpu.csr.mie;
         let mut best = None;
-        for (t, bit) in [(self.cpu.bus.clint.mtimecmp, MTIP), (self.stimecmp, STIP)] {
-            if mie & bit != 0 && t != u64::MAX && t > now {
-                best = Some(best.map_or(t, |b: u64| b.min(t)));
+        for (h, s) in self.slots.iter().enumerate().filter(|(_, s)| s.running) {
+            let mie = if h == self.cur { self.cpu.csr.mie } else { s.hart.csr.mie };
+            for (t, bit) in [(self.cpu.bus.clint.mtimecmp[h], MTIP), (s.stimecmp, STIP)] {
+                if mie & bit != 0 && t != u64::MAX && t > now {
+                    best = Some(best.map_or(t, |b: u64| b.min(t)));
+                }
             }
         }
         if let Some(t) = self.cpu.bus.net.as_ref().and_then(|n| n.gateway.deadline()).map(|us| us * TICKS_PER_US) {
@@ -276,7 +335,34 @@ impl Machine {
         best
     }
 
-    /// Run for at most `budget` instructions.
+    /// Run hart `h` for at most `chunk` instructions (a little more if it is halfway through an
+    /// LR/SC pair: another hart must not get in between). Returns what it retired.
+    fn run_hart(&mut self, h: usize, chunk: u64) -> u64 {
+        self.switch_to(h);
+        let mut done = 0;
+        while done < chunk {
+            done += self.cpu.step_block(chunk - done);
+            if self.cpu.host_call {
+                self.cpu.host_call = false;
+                self.handle_sbi();
+                break;
+            }
+            if self.cpu.wfi || !self.slots[h].running {
+                break;
+            }
+        }
+        if self.slots.len() > 1 {
+            let mut extra = 0;
+            while self.cpu.reserved() && extra < 64 && self.slots[h].running && !self.cpu.wfi {
+                let n = self.cpu.step_block(8);
+                done += n;
+                extra += n;
+            }
+        }
+        done
+    }
+
+    /// Run for at most `budget` instructions (all harts together).
     pub fn run(&mut self, budget: u64) -> Stop {
         let mut left = budget;
         loop {
@@ -293,36 +379,79 @@ impl Machine {
             if self.cpu.bus.virtio.as_ref().is_some_and(|v| v.parked()) {
                 return Stop::Fetch;
             }
-            let chunk = left.min(POLL_INTERVAL);
-            let mut done = 0;
-            while done < chunk {
-                done += self.cpu.step_block(chunk - done);
-                if self.cpu.host_call {
-                    self.cpu.host_call = false;
-                    self.handle_sbi();
-                    break;
+            let chunk = left.min(self.cfg.quantum);
+            let mut ran = false;
+            let mut total = 0;
+            for h in 0..self.slots.len() {
+                if !self.slots[h].running {
+                    continue;
                 }
+                if self.slots[h].parked {
+                    let c = self.csr_of(h);
+                    if c.mip & c.mie == 0 {
+                        continue;
+                    }
+                    self.slots[h].parked = false;
+                }
+                ran = true;
+                total += self.run_hart(h, chunk.min(left - total));
                 if self.cpu.wfi {
+                    self.cpu.wfi = false;
+                    self.poll();
+                    if self.cpu.csr.mip & self.cpu.csr.mie == 0 {
+                        self.slots[h].parked = true;
+                    }
+                }
+                if self.stop.is_some() || total >= left {
                     break;
                 }
             }
-            left -= done;
-            if self.cpu.wfi {
-                self.cpu.wfi = false;
-                self.poll();
-                if self.cpu.csr.mip & self.cpu.csr.mie == 0 {
-                    // Nothing can wake the hart right now: skip ahead to the next timer, or yield.
-                    let now = self.now();
-                    match self.next_wakeup(now) {
-                        // Time is not skipped while the outside world may still answer: guest
-                        // timeouts would expire before a real reply could arrive.
-                        Some(t) if self.cfg.fast_forward && !self.net_waiting() => self.skipped += t - now,
-                        Some(t) => return Stop::Sleep(t - now),
-                        None => return Stop::Idle,
-                    }
+            left -= total.min(left);
+            if !ran {
+                // Nothing can run right now: skip ahead to the next timer, or yield.
+                let now = self.now();
+                match self.next_wakeup(now) {
+                    // Time is not skipped while the outside world may still answer: guest
+                    // timeouts would expire before a real reply could arrive.
+                    Some(t) if self.cfg.fast_forward && !self.net_waiting() => self.skipped += t - now,
+                    Some(t) => return Stop::Sleep(t - now),
+                    None => return Stop::Idle,
                 }
             }
         }
+    }
+}
+
+/// What firmware leaves a hart in when it enters the supervisor: everything delegable is
+/// delegated, and the counters are readable.
+fn supervisor_csrs(c: &mut Csr) {
+    c.medeleg = 0xb3ff;
+    c.mideleg = SSIP | STIP | SEIP;
+    // Like OpenSBI: open the counters to S-mode and leave user access (rdtime in the
+    // vDSO, so every clock_gettime) open too. The kernel narrows it itself if it wants.
+    c.mcounteren = 7;
+    c.scounteren = 7;
+}
+
+impl Machine {
+    /// SBI `hart_start`: hart `h` begins at `pc` in S-mode with a0 = its id, a1 = `opaque`,
+    /// paging off and interrupts disabled.
+    pub(crate) fn start_hart(&mut self, h: usize, pc: u64, opaque: u64) {
+        self.switch_to(h);
+        let hartid = h as u64;
+        let c = &mut self.cpu;
+        c.regs = [0; 33];
+        c.fregs = [0; 32];
+        c.csr = Csr { hartid, ..Csr::default() };
+        c.flush_tlb_local();
+        c.pc = pc;
+        c.prv = Prv::S;
+        c.regs[10] = hartid;
+        c.regs[11] = opaque;
+        supervisor_csrs(&mut c.csr);
+        self.slots[h].running = true;
+        self.slots[h].parked = false;
+        self.slots[h].stimecmp = u64::MAX;
     }
 }
 

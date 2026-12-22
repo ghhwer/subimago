@@ -93,6 +93,37 @@ pub struct Cpu<B: Bus> {
     pub(crate) instret_written: bool,
 }
 
+/// The state that belongs to one hart. A machine with several harts interleaves them on one
+/// [`Cpu`] by swapping a `Hart` in and out ([`Cpu::swap_hart`]): the bus, the decoded-block
+/// cache and compiled code are shared, as they are keyed by physical address.
+pub struct Hart {
+    pub regs: [u64; 33],
+    pub fregs: [u64; 32],
+    pub pc: u64,
+    pub prv: Prv,
+    pub csr: Csr,
+    pub(crate) reservation: Option<u64>,
+    pub(crate) tlb: Box<crate::mmu::Tlb>,
+    pub wfi: bool,
+}
+
+impl Hart {
+    pub fn new(hartid: u64) -> Self {
+        let csr = Csr { hartid, ..Csr::default() };
+        Self { regs: [0; 33], fregs: [0; 32], pc: 0, prv: Prv::M, csr, reservation: None, tlb: crate::mmu::Tlb::new(), wfi: false }
+    }
+
+    /// Forget cached translations (a remote `sfence.vma`).
+    pub fn flush_tlb(&mut self) {
+        self.tlb.flush();
+    }
+
+    /// Whether this hart sits between the load and the store of an LR/SC pair.
+    pub fn reserved(&self) -> bool {
+        self.reservation.is_some()
+    }
+}
+
 fn sext32(v: u32) -> u64 {
     v as i32 as i64 as u64
 }
@@ -102,9 +133,33 @@ impl<B: Bus> Cpu<B> {
         Self { regs: [0; 33], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), jit: crate::jit::Jit::new(), stats: Stats::default(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
     }
 
+    /// Exchange the running hart with `h`.
+    pub fn swap_hart(&mut self, h: &mut Hart) {
+        std::mem::swap(&mut self.regs, &mut h.regs);
+        std::mem::swap(&mut self.fregs, &mut h.fregs);
+        std::mem::swap(&mut self.pc, &mut h.pc);
+        std::mem::swap(&mut self.prv, &mut h.prv);
+        std::mem::swap(&mut self.csr, &mut h.csr);
+        std::mem::swap(&mut self.reservation, &mut h.reservation);
+        std::mem::swap(&mut self.tlb, &mut h.tlb);
+        std::mem::swap(&mut self.wfi, &mut h.wfi);
+    }
+
+    /// Whether the running hart sits between the load and the store of an LR/SC pair.
+    pub fn reserved(&self) -> bool {
+        self.reservation.is_some()
+    }
+
     /// Telemetry for an embedder. `blocks_valid`, `blocks_compiled` and `block_cache_bytes`.
     pub fn block_cache_usage(&self) -> (usize, usize, usize) {
         self.blocks.usage()
+    }
+
+    /// Forget this hart's cached translations and its LR reservation (it is being reset).
+    pub fn flush_tlb_local(&mut self) {
+        self.tlb.flush();
+        self.reservation = None;
+        self.wfi = false;
     }
 
     /// Drop all cached translations (an embedder acting as firmware needs this for SBI fences).

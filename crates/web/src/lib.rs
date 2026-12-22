@@ -71,6 +71,13 @@ pub unsafe extern "C" fn sm_free(ptr: u64, len: u64) {
 /// instantly instead of reporting it via `sm_run` = 4.
 #[no_mangle]
 pub extern "C" fn sm_create(ram_mib: u64, sbi: u64, fast_forward: u64) -> i64 {
+    sm_create_smp(ram_mib, sbi, fast_forward, 1, 0)
+}
+
+/// Like `sm_create`, with `harts` harts (1 to 16) taking turns of `quantum` instructions
+/// (0: the default).
+#[no_mangle]
+pub extern "C" fn sm_create_smp(ram_mib: u64, sbi: u64, fast_forward: u64, harts: u64, quantum: u64) -> i64 {
     with(|st| {
         if ram_mib.checked_mul(1 << 20).and_then(|b| usize::try_from(b).ok()).is_none() {
             return fail(st, format!("{ram_mib} MiB of guest RAM does not fit this {}-bit build; use the 64-bit module", usize::BITS));
@@ -79,6 +86,8 @@ pub extern "C" fn sm_create(ram_mib: u64, sbi: u64, fast_forward: u64) -> i64 {
             ram_mib: ram_mib as usize,
             sbi: sbi != 0,
             fast_forward: fast_forward != 0,
+            harts: harts.clamp(1, 16) as usize,
+            quantum: if quantum == 0 { MachineConfig::default().quantum } else { quantum },
             ..Default::default()
         }));
         st.out.clear();
@@ -202,7 +211,7 @@ pub extern "C" fn sm_skip_time(ticks: u64) {
 /// Retired instruction count (for MIPS readouts).
 #[no_mangle]
 pub extern "C" fn sm_instret() -> u64 {
-    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.csr.instret))
+    with(|st| st.machine.as_ref().map_or(0, |m| m.retired()))
 }
 
 /// Seed the guest's random pool with host randomness (see `Machine::seed_rng`). Call before booting.

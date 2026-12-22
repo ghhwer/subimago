@@ -111,3 +111,31 @@ test('Linux boots in lock step with and without the JIT', async (t) => {
   assert.equal(outA, outB);
   assert.ok(b.jit.installed > 1000, `compiled ${b.jit.installed} blocks`);
 });
+
+// Harts take turns on one thread, so the run is deterministic and the JIT can be checked the same way.
+test('Linux brings up four harts in lock step with and without the JIT', async (t) => {
+  const kernel = file('image/cache/linux/Image'), initrd = file('image/cache/linux/initramfs.cpio.gz');
+  if (!kernel || !initrd) return t.skip('run `make linux`');
+  const make = async (jit) => {
+    const sm = (await Subimago.load(wasm)).create({ ramMib: 256, sbi: true, fastForward: true, harts: 4 });
+    if (jit) {
+      assert.ok(sm.enableJit());
+      sm.x.sm_jit_threshold(40);
+    }
+    sm.bootLinux(kernel, initrd, 'console=ttyS0 earlycon=sbi');
+    return sm;
+  };
+  const [a, b] = [await make(false), await make(true)];
+  let outA = '', outB = '';
+  for (let s = 0; s < 6000; s++) {
+    const ra = a.run(9973), rb = b.run(9973);
+    outA += text(a.takeOutput());
+    outB += text(b.takeOutput());
+    const sa = a.state(), sb = b.state();
+    const bad = sa.findIndex((v, i) => v !== sb[i]);
+    assert.ok(bad < 0 && ra === rb, `diverged in slice ${s} (field ${bad}: pc, x0..x31, instret)`);
+  }
+  assert.equal(outA, outB);
+  assert.match(outA, /smp: Brought up 1 node, 4 CPUs/);
+  assert.ok(b.jit.installed > 500, `compiled ${b.jit.installed} blocks`);
+});

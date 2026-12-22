@@ -75,6 +75,8 @@ pub struct Csr {
     pub fcsr: u64,
     pub pmpcfg: [u64; 2],
     pub pmpaddr: [u64; 16],
+    /// What `mhartid` reads.
+    pub hartid: u64,
 }
 
 impl<B: Bus> Cpu<B> {
@@ -131,7 +133,8 @@ impl<B: Bus> Cpu<B> {
                 }
                 if addr == 0xc01 { c.time } else { c.instret }
             }
-            0xf11..=0xf14 => 0, // vendor/arch/imp ids, hartid
+            0xf11..=0xf13 => 0, // vendor/arch/imp ids
+            0xf14 => c.hartid,
             0x320 | 0xb03..=0xb1f | 0xc03..=0xc1f | 0x323..=0x33f => 0, // hpm counters: hardwired zero
             _ => return None,
         })

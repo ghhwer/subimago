@@ -130,12 +130,14 @@ export class Subimago {
   }
 
   /**
-   * @param {{ramMib?: number, sbi?: boolean, fastForward?: boolean}} [o]
+   * @param {{ramMib?: number, sbi?: boolean, fastForward?: boolean, harts?: number, quantum?: number}} [o]
    *   sbi: S-mode guest (Linux). fastForward: skip idle time instantly (tests); false: run() returns
    *   'sleep' and the host waits sleepTicks / TICKS_PER_MS milliseconds, then calls skipTime().
+   *   harts: how many cores the guest sees (1 to 16); they take turns on this thread, `quantum` instructions at a time.
    */
-  create({ ramMib = 256, sbi = true, fastForward = true } = {}) {
-    this._check(this.x.sm_create(ramMib, sbi ? 1 : 0, fastForward ? 1 : 0));
+  create({ ramMib = 256, sbi = true, fastForward = true, harts = 1, quantum = 0 } = {}) {
+    if (harts > 1 || quantum) this._check(this.x.sm_create_smp(ramMib, sbi ? 1 : 0, fastForward ? 1 : 0, harts, quantum));
+    else this._check(this.x.sm_create(ramMib, sbi ? 1 : 0, fastForward ? 1 : 0));
     return this;
   }
 
