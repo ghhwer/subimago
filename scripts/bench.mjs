@@ -33,9 +33,14 @@ const SUITES = {
   ],
 };
 
+// --kernels: scripts/pykernels.py, one invocation per kernel; each runs 20 times; compare it with `pk none` (python starting) for the net cost.
+const KERNELS = ['int_loop', 'float_loop', 'calls', 'listcomp', 'dict_ops', 'strings', 'sort', 'classes', 'json_rt', 'regex', 'sha256', 'bigint'];
+const kernelB64 = readFileSync(new URL('./pykernels.py', import.meta.url)).toString('base64');
+SUITES.pykernels = ['none', ...KERNELS].map((k) => [`pk ${k}`, `echo ${kernelB64} | base64 -d > /tmp/k.py; python /tmp/k.py ${k} 20`]);
+
 const args = process.argv.slice(2);
 const builds = [];
-let only = '', runs = 1, jit = true, showStats = false, threshold = 0, region = 0;
+let kernels = false, only = '', runs = 1, jit = true, showStats = false, threshold = 0, region = 0;
 while (args.length) {
   const a = args.shift();
   if (a === '--build') {
@@ -46,13 +51,14 @@ while (args.length) {
   else if (a === '--threshold') threshold = +args.shift();
   else if (a === '--region') region = +args.shift();
   else if (a === '--nojit') jit = false;
+  else if (a === '--kernels') kernels = true;
   else if (a === '--stats') showStats = true;
   else throw new Error(`unknown option ${a}`);
 }
 if (!builds.length) builds.push({ name: 'web', file: `${root}web/subimago.wasm` });
 
 const read = (p) => readFileSync(p);
-const digestFile = (name) => `${images}${name === 'alpine' ? 'base' : name}.digest`;
+const digestFile = (name) => `${images}${name === 'alpine' ? 'base' : name === 'pykernels' ? 'python' : name}.digest`;
 
 /** Boot Alpine with `layers` on top, and return a function that runs one command in its shell. */
 async function boot(wasm, layers) {
@@ -99,7 +105,8 @@ async function boot(wasm, layers) {
     const status = until(/END (\d+)\r?\n/)[1];
     if (status !== '0') throw new Error(`${command}: exit status ${status}`);
     const secs = (performance.now() - began) / 1000, stats = sm.stats();
-    for (const k of Object.keys(stats)) stats[k] -= before[k];
+    const GAUGES = ['blocksLive', 'blocksCompiled', 'blockCacheBytes']; // levels, not totals
+    for (const k of Object.keys(stats)) if (!GAUGES.includes(k)) stats[k] -= before[k];
     if (j0) stats.installed = sm.jit.installed - j0.installed, stats.installMs = Math.round(sm.jit.installMs - j0.installMs);
     return { secs, minstr: (sm.instret - instret) / 1e6, stats };
   };
@@ -108,6 +115,7 @@ async function boot(wasm, layers) {
 const results = new Map(); // case -> build -> [{secs, minstr, stats}]
 for (let run = 0; run < runs; run++) {
   for (const [suite, cases] of Object.entries(SUITES)) {
+    if ((suite === 'pykernels') !== kernels) continue;
     const wanted = cases.filter(([name]) => only.split(',').some((o) => name.includes(o)));
     if (!wanted.length) continue;
     if (!existsSync(digestFile(suite))) {

@@ -68,7 +68,9 @@ pub struct Stats {
 /// RV64IMAFDC hart with M/S/U privilege and Sv39.
 pub struct Cpu<B: Bus> {
     pub stats: Stats,
-    pub regs: [u64; 32],
+    /// x0..x31, and a slot after them that the block interpreter writes when an op has no
+    /// destination register (so x0 never needs zeroing); nothing reads it.
+    pub regs: [u64; 33],
     /// FP registers; singles are NaN-boxed in the low 32 bits.
     pub fregs: [u64; 32],
     pub pc: u64,
@@ -97,7 +99,7 @@ fn sext32(v: u32) -> u64 {
 
 impl<B: Bus> Cpu<B> {
     pub fn new(bus: B, pc: u64) -> Self {
-        Self { regs: [0; 32], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), jit: crate::jit::Jit::new(), stats: Stats::default(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
+        Self { regs: [0; 33], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), jit: crate::jit::Jit::new(), stats: Stats::default(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
     }
 
     /// Telemetry for an embedder. `blocks_valid`, `blocks_compiled` and `block_cache_bytes`.
@@ -121,7 +123,7 @@ impl<B: Bus> Cpu<B> {
 
     // ---- memory access through the MMU ----
 
-    fn fetch16(&mut self, va: u64) -> R<u16> {
+    pub(crate) fn fetch16(&mut self, va: u64) -> R<u16> {
         let pa = self.translate(va, Access::Fetch)?;
         self.bus.load(pa, 2).map(|v| v as u16).map_err(|_| Exception::new(CAUSE_FETCH_ACCESS, va))
     }
@@ -219,7 +221,7 @@ impl<B: Bus> Cpu<B> {
         }
     }
 
-    fn exec_one(&mut self) -> R<()> {
+    pub(crate) fn exec_one(&mut self) -> R<()> {
         let pc = self.pc;
         let off = pc & 0xfff;
         // Fast path: same code page as last time and the whole instruction is inside it.

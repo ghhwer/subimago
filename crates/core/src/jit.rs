@@ -56,6 +56,10 @@ pub(crate) struct Jit {
     pub threshold: u16,
     /// Most blocks compiled into one function (1: never).
     pub region: usize,
+    /// A compiled page-straddler left its instruction to the interpreter, or ended in a state the
+    /// interpreter must look at first (a trap, an interrupt): see `Cpu::jit_step`.
+    pub declined: bool,
+    pub nochain: bool,
     /// Compiled blocks tail-call each other (the host supports it: see `jit_set_chain`).
     pub chain: bool,
     /// Translation state handed to compiled code, refreshed before every call.
@@ -74,7 +78,7 @@ pub(crate) struct Jit {
 
 impl Jit {
     pub(crate) fn new() -> Self {
-        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, region: 8, chain: false, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] arena: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] links: Default::default() }
+        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, region: 8, declined: false, nochain: false, chain: false, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] arena: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] links: Default::default() }
     }
 }
 
@@ -100,7 +104,9 @@ pub(crate) struct Offsets {
 
 /// How many leading ops of `ops` can be compiled.
 pub(crate) fn compilable_prefix(ops: &[Op]) -> usize {
-    ops.iter().position(|o| o.kind == k::SLOW).unwrap_or(ops.len())
+    // The native x86-64 JIT does not compile floating point (yet); the wasm one calls the emulator.
+    let native = cfg!(not(any(target_arch = "wasm32", target_arch = "wasm64")));
+    ops.iter().position(|o| o.kind == k::SLOW || (native && (o.kind == k::FP || o.kind == k::STEP))).unwrap_or(ops.len())
 }
 
 // ---- wasm encoding ----
@@ -194,6 +200,7 @@ const I64_STORE8: u8 = 0x3c;
 const I64_STORE16: u8 = 0x3d;
 const I64_STORE32: u8 = 0x3e;
 const I32_EQZ: u8 = 0x45;
+const I64_EQZ: u8 = 0x50;
 const I32_LE_U: u8 = 0x4d;
 const I32_GT_U: u8 = 0x4b;
 const I32_EQ: u8 = 0x46;
@@ -206,7 +213,8 @@ const RETURN_CALL_INDIRECT: u8 = 0x13;
 // Function indices: imports first.
 const F_LD: u32 = 0;
 const F_ST: u32 = 1;
-const F_LOOKUP: u32 = 2; // only when chaining
+const F_FP: u32 = 2;
+const F_STEP: u32 = 3;
 
 // Parameters of the compiled function: (cpu: i64, pc: i64, budget: i32, retired: i32) -> i32.
 // `retired` is what the blocks that tail-called this one already retired (0 from the interpreter).
@@ -624,8 +632,12 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
             g.set(l);
         }
     }
-    if blocks.iter().any(|b| b.1.iter().any(|o| is_mem(o.kind))) {
+    let has_mem = blocks.iter().any(|b| b.1.iter().any(|o| is_mem(o.kind)));
+    if has_mem || chain {
         for (local, field) in [(L_CTX, off.ctx), (L_TLB, off.tlb), (L_RPTR, off.ram_ptr), (L_RLEN, off.ram_len), (L_RBASE, off.ram_base)] {
+            if !has_mem && (local == L_RPTR || local == L_RLEN || local == L_RBASE) {
+                continue;
+            }
             g.cpu_addr();
             g.mem(I64_LOAD, field);
             g.set(local);
@@ -793,6 +805,53 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
                     g.set_va(o.rs1, imm);
                     g.mem_access(Some(o.rs2), size, at, i);
                 }
+                k::FP => {
+                    // The emulator runs it on the hart's own state, so integer inputs go there first.
+                    if o.rs1 != 0 {
+                        g.cpu_addr();
+                        g.reg(o.rs1);
+                        g.mem(I64_STORE, g.off.regs + 8 * o.rs1 as u32);
+                    }
+                    g.get(L_CPU);
+                    g.i32c(o.inst as i32);
+                    g.i32c(o.raw as i32);
+                    g.call(F_FP);
+                    g.fault_check(at, i);
+                    if o.rd != 0 {
+                        g.cpu_addr();
+                        g.mem(I64_LOAD, g.off.regs + 8 * o.rd as u32);
+                        g.put(o.rd);
+                    }
+                }
+                k::STEP => {
+                    // Let the emulator fetch and run it (the second half is on another page), then
+                    // carry on at wherever it left the pc, unless it asks us not to.
+                    g.cpu_addr();
+                    g.pc_plus(at);
+                    g.mem(I64_STORE, g.off.pc);
+                    g.get(L_CPU);
+                    g.call(F_STEP);
+                    g.set(g.state); // bit 0: it retired one instruction; bit 1: do not chain
+                    g.get(g.retired);
+                    g.get(g.state);
+                    g.i32c(1);
+                    g.op(I32_AND);
+                    g.op(I32_ADD);
+                    g.set(g.ret);
+                    g.cpu_addr();
+                    g.mem(I64_LOAD, g.off.pc);
+                    g.set(L_NPC);
+                    g.get(g.state);
+                    g.i32c(2);
+                    g.op(I32_AND);
+                    g.open(IF);
+                    g.get(g.ret);
+                    g.op(RETURN);
+                    g.close();
+                    g.br_exit();
+                    ended = true;
+                    break;
+                }
                 k::BEQ | k::BNE | k::BLT | k::BGE | k::BLTU | k::BGEU => {
                     g.reg(o.rs1);
                     g.reg(o.rs2);
@@ -886,9 +945,79 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     g.get(L_NPC);
     g.mem(I64_STORE, off.pc);
     if chain {
-        // A static exit to a block on this page: check the block cache directly (it is right there in
-        // memory) and tail-call its table slot. Anything else asks the emulator, which says no after
-        // a fault. Either way, no compiled block there means returning to the interpreter loop.
+        // Exits to a block on this page are linked at compile time (L_LNK, L_TPA). For the others (an
+        // indirect jump, a return, another page) look the target up the way `Cpu::jit_find` does,
+        // inline: translate through the fetch half of the software TLB, then hash the physical
+        // address to its slot in the block cache. A miss leaves L_LNK at 0: back to the interpreter.
+        g.get(L_LNK);
+        g.op(I64_EQZ);
+        g.cpu_addr();
+        g.mem(I32_LOAD, off.fault); // after a fault the pc is the faulting instruction: never chain
+        g.op(I32_EQZ);
+        g.op(I32_AND);
+        g.open(IF);
+        g.i64c(-1);
+        g.set(L_TPA);
+        g.get(L_CTX);
+        g.i64c(-1);
+        g.op(I64_EQ);
+        g.open(IF);
+        g.get(L_NPC);
+        g.set(L_TPA);
+        g.op(ELSE);
+        // entry = tlb + ((npc >> 12) & mask) * 16; tag == (npc >> 12) << 4 | ctx
+        g.get(L_NPC);
+        g.i64c(12);
+        g.op(I64_SHR_U);
+        g.i64c(crate::mmu::TLB_SIZE as i64 - 1);
+        g.op(I64_AND);
+        g.i64c(4);
+        g.op(I64_SHL);
+        g.get(L_TLB);
+        g.op(I64_ADD);
+        g.set(L_PA);
+        g.get(L_PA);
+        g.host();
+        g.mem(I64_LOAD, 0);
+        g.get(L_NPC);
+        g.i64c(12);
+        g.op(I64_SHR_U);
+        g.i64c(4);
+        g.op(I64_SHL);
+        g.get(L_CTX);
+        g.op(I64_OR);
+        g.op(I64_EQ);
+        g.open(IF);
+        g.get(L_PA);
+        g.host();
+        g.mem(I64_LOAD, 8);
+        g.i64c(12);
+        g.op(I64_SHL);
+        g.get(L_NPC);
+        g.i64c(0xfff);
+        g.op(I64_AND);
+        g.op(I64_OR);
+        g.set(L_TPA);
+        g.close();
+        g.close(); // if/else
+        g.get(L_TPA);
+        g.i64c(-1);
+        g.op(I64_NE);
+        g.open(IF);
+        // L_LNK = 1 + slot(pa), as `block::slot`
+        g.get(L_TPA);
+        g.i64c(1);
+        g.op(I64_SHR_U);
+        g.i64c(0x9E37_79B9_7F4A_7C15u64 as i64);
+        g.op(I64_MUL);
+        g.i64c(64 - crate::block::BLOCKS.trailing_zeros() as i64);
+        g.op(I64_SHR_U);
+        g.i64c(1);
+        g.op(I64_ADD);
+        g.set(L_LNK);
+        g.close();
+        g.close();
+        // Is the block there compiled in full, and the one we want? Then tail-call it.
         g.get(L_LNK);
         g.i64c(0);
         g.op(I64_NE);
@@ -938,28 +1067,7 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
         uleb(&mut g.c, 0);
         uleb(&mut g.c, 0);
         g.close();
-        g.op(ELSE);
-        g.get(L_CPU);
-        g.get(L_NPC);
-        g.call(F_LOOKUP);
-        g.set(L_TMP);
-        g.get(L_TMP);
-        g.i64c(0);
-        g.op(I64_GE_S);
-        g.open(IF);
-        g.get(L_CPU);
-        g.get(L_NPC);
-        g.get(L_MAX);
-        g.get(g.ret);
-        g.get(L_TMP);
-        if !g.mem64 {
-            g.op(I32_WRAP);
-        }
-        g.op(RETURN_CALL_INDIRECT);
-        uleb(&mut g.c, 0);
-        uleb(&mut g.c, 0);
         g.close();
-        g.close(); // else
     }
     g.get(g.ret);
     g.op(END); // function
@@ -978,15 +1086,17 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     // types (the cpu pointer travels as i64 in every build):
     // 0 = (i64,i64,i32)->i32, 1 = (i64,i64,i32)->i64, 2 = (i64,i64,i64,i32)->()
     let mut ty = Vec::new();
-    uleb(&mut ty, 4);
+    uleb(&mut ty, 6);
     ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f]); // 0: the compiled function
     ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7e]); // 1: ld
     ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 0]); // 2: st
-    ty.extend_from_slice(&[0x60, 2, 0x7e, 0x7e, 1, 0x7e]); // 3: lookup
+    ty.extend_from_slice(&[0x60, 2, 0x7e, 0x7e, 1, 0x7e]); // 3: unused
+    ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7f, 0x7f, 0]); // 4: fp
+    ty.extend_from_slice(&[0x60, 1, 0x7e, 1, 0x7f]); // 5: step
     section(&mut m, 1, &ty);
     // imports: env.ld, env.st, env.memory
     let mut im = Vec::new();
-    uleb(&mut im, if chain { 5 } else { 3 });
+    uleb(&mut im, if chain { 6 } else { 5 });
     name(&mut im, "env");
     name(&mut im, "ld");
     im.extend_from_slice(&[0x00, 1]);
@@ -994,13 +1104,16 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     name(&mut im, "st");
     im.extend_from_slice(&[0x00, 2]);
     name(&mut im, "env");
+    name(&mut im, "fp");
+    im.extend_from_slice(&[0x00, 4]);
+    name(&mut im, "env");
+    name(&mut im, "step");
+    im.extend_from_slice(&[0x00, 5]);
+    name(&mut im, "env");
     name(&mut im, "memory");
     // memory limits: flag 0x04 = 64-bit memory, min 1 page
     im.extend_from_slice(&[0x02, if g.mem64 { 0x04 } else { 0x00 }, 1]);
     if chain {
-        name(&mut im, "env");
-        name(&mut im, "lookup");
-        im.extend_from_slice(&[0x00, 3]);
         // the emulator's own function table (64-bit indices in the wasm64 build), for tail calls
         name(&mut im, "env");
         name(&mut im, "table");
@@ -1011,13 +1124,26 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     let mut ex = Vec::new();
     uleb(&mut ex, 1);
     name(&mut ex, "f");
-    ex.extend_from_slice(&[0x00, if chain { 3 } else { 2 }]); // after the imported functions
+    ex.extend_from_slice(&[0x00, 4]); // after the imported functions
     section(&mut m, 7, &ex);
     let mut code = Vec::new();
     uleb(&mut code, 1);
     uleb(&mut code, body.len() as u64);
     code.extend_from_slice(&body);
     section(&mut m, 10, &code);
+    // A name for the function (the guest physical address of the region), so profilers show which
+    // guest code is hot instead of `wasm-function[3]`.
+    let fname = format!("g{:x}", blocks[0].0);
+    let mut sub = Vec::new();
+    uleb(&mut sub, 1);
+    uleb(&mut sub, 4);
+    name(&mut sub, &fname);
+    let mut names = Vec::new();
+    name(&mut names, "name");
+    names.push(1); // function names
+    uleb(&mut names, sub.len() as u64);
+    names.extend_from_slice(&sub);
+    section(&mut m, 0, &names);
     m
 }
 
@@ -1126,7 +1252,7 @@ impl<B: Bus> Cpu<B> {
                     continue;
                 }
                 let t = &self.blocks.blocks[crate::block::slot(tpa)];
-                if t.gen == self.blocks.gen && t.pa == tpa && t.n != 0 && compilable_prefix(&t.ops[..t.n as usize]) == t.n as usize {
+                if t.gen == self.blocks.gen && t.pa == tpa && t.n != 0 && t.ops[0].kind != k::STEP && compilable_prefix(&t.ops[..t.n as usize]) == t.n as usize {
                     ops_total += t.n as usize;
                     region.push((tpa, t.ops[..t.n as usize].to_vec()));
                 }
@@ -1218,7 +1344,7 @@ impl<B: Bus> Cpu<B> {
         }
         #[allow(unreachable_code)]
         let mut region = vec![(b.pa, b.ops[..n].to_vec())];
-        if self.jit.region > 1 && n == b.n as usize {
+        if self.jit.region > 1 && n == b.n as usize && b.ops[0].kind != k::STEP {
             self.grow_region(&mut region);
         }
         let wasm = compile(&region, &off, self.jit.chain);
@@ -1278,6 +1404,42 @@ impl<B: Bus> Cpu<B> {
     /// For wasm compiled code: the function table slot of the block at `pc`, or -1.
     pub fn jit_lookup(&mut self, pc: u64) -> i64 {
         self.jit_find(pc).map_or(-1, |idx| (self.jit.base + idx) as i64)
+    }
+
+    /// Run one floating-point instruction for compiled code. A fault is reported the way the
+    /// memory helpers do: `jit.fault` is set and the code leaves the block.
+    pub fn jit_fp(&mut self, inst: u32, raw: u32) {
+        if let Err(e) = self.exec_fp(inst, raw) {
+            self.jit.fault = 1;
+            self.jit.exc = e;
+        }
+    }
+
+    /// Run the page-straddling instruction at the pc for compiled code. Returns bit 0: it retired
+    /// one instruction (for the count the code returns); bit 1: the code must not chain on (a trap
+    /// was taken, an interrupt is now pending, or the interpreter must run this one itself). Anything
+    /// that touches CSRs or the block cache stays with the interpreter, which knows the exact
+    /// instruction count, so those are declined, as is a fetch that faults.
+    pub fn jit_step(&mut self) -> u32 {
+        match self.fetch16(self.pc) {
+            Ok(lo) if lo & 0x7f != 0x73 && lo & 0x7f != 0x0f => {}
+            _ => {
+                self.jit.declined = true;
+                self.jit.nochain = true;
+                return 2;
+            }
+        }
+        let trapped = match self.exec_one() {
+            Ok(()) => false,
+            Err(e) => {
+                self.instret_written = false;
+                self.take_trap(e.cause, e.tval, false);
+                true
+            }
+        };
+        let stop = trapped || self.pending_interrupt().is_some();
+        self.jit.nochain = stop;
+        1 | (stop as u32) << 1
     }
 
     /// Memory helpers called from compiled code. A fault sets `jit.fault` and the

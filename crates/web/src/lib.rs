@@ -320,6 +320,20 @@ pub unsafe extern "C" fn sm_jit_st(cpu: u64, addr: u64, val: u64, size: u32) {
     (*(cpu as usize as *mut Cpu<Soc>)).jit_store(addr, val, size)
 }
 
+/// # Safety
+/// As for `sm_jit_ld`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_jit_fp(cpu: u64, inst: u32, raw: u32) {
+    (*(cpu as usize as *mut Cpu<Soc>)).jit_fp(inst, raw)
+}
+
+/// # Safety
+/// As for `sm_jit_ld`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_jit_step(cpu: u64) -> u32 {
+    (*(cpu as usize as *mut Cpu<Soc>)).jit_step()
+}
+
 /// For compiled code that is about to leave towards `pc`: the function table slot of the compiled
 /// block there (to tail-call), or -1.
 ///
@@ -370,7 +384,7 @@ pub extern "C" fn sm_pc() -> u64 {
 /// Integer register `i` (0..31); out of range reads as 0.
 #[no_mangle]
 pub extern "C" fn sm_reg(i: u64) -> u64 {
-    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.regs.get(i as usize).copied().unwrap_or(0)))
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.regs[..32].get(i as usize).copied().unwrap_or(0)))
 }
 
 #[no_mangle]

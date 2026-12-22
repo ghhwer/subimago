@@ -111,7 +111,12 @@ for tests). `Cpu::step_block` is what the machine runs:
   aliases share a block. A block ends after a jump, SYSTEM or FENCE, at the
   page end, or at 32 ops; not-taken branches stay inside it. Integer ALU,
   loads/stores, branches and jumps take a tight fast path; everything else
-  calls the full `execute`. Coherency follows the architecture: blocks drop on
+  calls the full `execute`. The loop is written for the host compiler: it reads
+  each op by reference, every load, store and branch has its own arm (no second
+  dispatch), an op without a result writes `Op::dst` = 32, a scratch slot after
+  `regs` (so x0 is never rewritten), and retired instructions are counted by
+  advancing the op index instead of a counter. Together that took about 18% off
+  the host instructions per guest instruction. Coherency follows the architecture: blocks drop on
   `fence.i` and SBI fences, not on ordinary stores. Blocks chain across plain
   branches and jumps, and the machine polls devices every 4096 instructions, so a
   device or timer interrupt arrives up to that much late.
@@ -131,11 +136,26 @@ for tests). `Cpu::step_block` is what the machine runs:
   conditional branch jumps back to its own first op becomes a wasm `loop`
   that runs while a whole further pass fits in the instruction budget, so
   counts and interrupt timing stay the interpreter's. Only the leading run of
-  fast ops is compiled; the interpreter carries on from the first slow op.
+  fast ops is compiled; the interpreter carries on from the first slow op. Floating-point
+  instructions are not slow ops in wasm: they compile to a call of `sm_jit_fp`, which runs
+  `exec_fp` on the hart's state (the F registers live there). Integer inputs are stored to the
+  hart first and an integer result is read back, since registers are wasm locals. The native
+  x86-64 JIT still stops at them.
+  A 32-bit instruction that straddles the end of a page cannot be decoded with its block, since its
+  second half is on another page. It is a one-op block of kind `STEP`, run by `step_exec` every time.
+  The wasm JIT compiles that block as a stub that calls `sm_jit_step` and then chains on from wherever
+  the pc ended up. It does not run CSR and `fence` instructions (they need an exact instruction count
+  and may flush blocks), and it stops chaining after a trap or when an interrupt is pending, so the
+  interpreter sees the state at the same point it would have. Without this, every pass over such a
+  boundary in hot code (CPython's interpreter loop has one) left compiled code, about 11% of a
+  Python loop.
   Compiled blocks reach each other without going back through the interpreter
   loop: a static exit to a compiled block on the same page checks that block's
   header in memory and tail-calls its table slot (`return_call_indirect`, when the
-  host supports tail calls), and other exits ask `sm_jit_lookup`. A hot block also
+  host supports tail calls). Other exits (an indirect jump, a return, another page) do the
+  same lookup `Cpu::jit_find` does, inline: probe the fetch half of the software TLB, hash the
+  physical address to its slot, and tail-call if that block is compiled in full. After a fault
+  they never chain, since the pc is then the faulting instruction. A hot block also
   pulls in the blocks its branches lead to on the same page (up to 8, already
   decoded): they compile into one function with a dispatch loop, so moving
   between them is a jump and the registers stay in locals. After a `fence.i`, a

@@ -18,7 +18,7 @@ fn file(p: &str) -> Option<Vec<u8>> {
 /// pc, x0..x31, instret
 fn state(m: &Machine) -> Vec<u64> {
     let mut v = vec![m.cpu.pc];
-    v.extend_from_slice(&m.cpu.regs);
+    v.extend_from_slice(&m.cpu.regs[..32]); // not the interpreter's scratch slot after them
     v.push(m.cpu.csr.instret);
     v
 }
