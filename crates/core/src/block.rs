@@ -83,6 +83,9 @@ pub(crate) mod k {
     /// interpreter runs it like a slow op. `rs1` is its integer source register and `rd` its
     /// integer destination, or 0 (the F registers live in the `Cpu`, outside compiled code).
     pub const FP: u8 = 52;
+    /// An instruction that straddles the end of its page, as the first (and only) op of a block:
+    /// it is fetched and executed afresh every time, since its second half is on another page.
+    pub const STEP: u8 = 53;
 }
 
 #[derive(Clone, Copy)]
@@ -358,10 +361,17 @@ impl<B: Bus> Cpu<B> {
                         self.take_trap(e.cause, e.tval, false);
                         return (ret as u64 + 1, false);
                     }
+                    if std::mem::take(&mut self.jit.declined) {
+                        // A compiled page-straddler that would not run itself: the interpreter does.
+                        self.jit.nochain = false;
+                        self.step_exec();
+                        return (ret as u64 + 1, false);
+                    }
+                    let nochain = std::mem::take(&mut self.jit.nochain);
                     // Carry on in the interpreter only if the compiled part ran exactly once, start to
                     // end. A taken branch out of it, or a loop that went round, leaves it elsewhere.
                     if ret != jn || jn == n as usize || self.pc != pc.wrapping_add(self.blocks.blocks[idx].jit_bytes as u64) {
-                        return (ret as u64, true);
+                        return (ret as u64, !nochain);
                     }
                     // Compiled prefix ran to its end: the interpreter carries on.
                     i = jn;
@@ -488,6 +498,12 @@ impl<B: Bus> Cpu<B> {
                     npc = a.wrapping_add(imm) & !1;
                     next
                 }
+                k::STEP => {
+                    self.pc = pc;
+                    self.csr.instret = self.csr.instret.wrapping_add(pending);
+                    self.step_exec();
+                    return (i as u64 + 1, false);
+                }
                 _ => {
                     // Anything else: the full interpreter, with state made exact first.
                     self.pc = pc;
@@ -548,7 +564,12 @@ impl<B: Bus> Cpu<B> {
             } else if off <= 0xffc {
                 predecode(lo, lo, 4)
             } else {
-                break; // straddles the page: the plain path deals with it
+                if n == 0 {
+                    // Straddles the page: fetched and run the plain way, as a block of its own.
+                    ops[0] = Op { kind: k::STEP, rd: 0, rs1: 0, rs2: 0, len: 4, imm: 0, inst: 0, raw: 0 };
+                    n = 1;
+                }
+                break;
             };
             ops[n] = op;
             n += 1;

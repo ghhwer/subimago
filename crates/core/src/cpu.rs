@@ -121,7 +121,7 @@ impl<B: Bus> Cpu<B> {
 
     // ---- memory access through the MMU ----
 
-    fn fetch16(&mut self, va: u64) -> R<u16> {
+    pub(crate) fn fetch16(&mut self, va: u64) -> R<u16> {
         let pa = self.translate(va, Access::Fetch)?;
         self.bus.load(pa, 2).map(|v| v as u16).map_err(|_| Exception::new(CAUSE_FETCH_ACCESS, va))
     }
@@ -219,7 +219,7 @@ impl<B: Bus> Cpu<B> {
         }
     }
 
-    fn exec_one(&mut self) -> R<()> {
+    pub(crate) fn exec_one(&mut self) -> R<()> {
         let pc = self.pc;
         let off = pc & 0xfff;
         // Fast path: same code page as last time and the whole instruction is inside it.

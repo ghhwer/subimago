@@ -136,6 +136,14 @@ for tests). `Cpu::step_block` is what the machine runs:
   `exec_fp` on the hart's state (the F registers live there). Integer inputs are stored to the
   hart first and an integer result is read back, since registers are wasm locals. The native
   x86-64 JIT still stops at them.
+  A 32-bit instruction that straddles the end of a page cannot be decoded with its block, since its
+  second half is on another page. It is a one-op block of kind `STEP`, run by `step_exec` every time.
+  The wasm JIT compiles that block as a stub that calls `sm_jit_step` and then chains on from wherever
+  the pc ended up. It does not run CSR and `fence` instructions (they need an exact instruction count
+  and may flush blocks), and it stops chaining after a trap or when an interrupt is pending, so the
+  interpreter sees the state at the same point it would have. Without this, every pass over such a
+  boundary in hot code (CPython's interpreter loop has one) left compiled code, about 11% of a
+  Python loop.
   Compiled blocks reach each other without going back through the interpreter
   loop: a static exit to a compiled block on the same page checks that block's
   header in memory and tail-calls its table slot (`return_call_indirect`, when the

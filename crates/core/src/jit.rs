@@ -56,6 +56,10 @@ pub(crate) struct Jit {
     pub threshold: u16,
     /// Most blocks compiled into one function (1: never).
     pub region: usize,
+    /// A compiled page-straddler left its instruction to the interpreter, or ended in a state the
+    /// interpreter must look at first (a trap, an interrupt): see `Cpu::jit_step`.
+    pub declined: bool,
+    pub nochain: bool,
     /// Compiled blocks tail-call each other (the host supports it: see `jit_set_chain`).
     pub chain: bool,
     /// Translation state handed to compiled code, refreshed before every call.
@@ -74,7 +78,7 @@ pub(crate) struct Jit {
 
 impl Jit {
     pub(crate) fn new() -> Self {
-        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, region: 8, chain: false, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] arena: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] links: Default::default() }
+        Self { enabled: false, base: 0, fault: 0, exc: Exception { cause: 0, tval: 0 }, outbox: Vec::new(), pending: Vec::new(), threshold: THRESHOLD, region: 8, declined: false, nochain: false, chain: false, ctx: 0, tlb: 0, ram_ptr: 0, ram_len: 0, ram_base: 0, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] arena: None, #[cfg(all(target_arch = "x86_64", target_os = "linux"))] links: Default::default() }
     }
 }
 
@@ -102,7 +106,7 @@ pub(crate) struct Offsets {
 pub(crate) fn compilable_prefix(ops: &[Op]) -> usize {
     // The native x86-64 JIT does not compile floating point (yet); the wasm one calls the emulator.
     let native = cfg!(not(any(target_arch = "wasm32", target_arch = "wasm64")));
-    ops.iter().position(|o| o.kind == k::SLOW || (native && o.kind == k::FP)).unwrap_or(ops.len())
+    ops.iter().position(|o| o.kind == k::SLOW || (native && (o.kind == k::FP || o.kind == k::STEP))).unwrap_or(ops.len())
 }
 
 // ---- wasm encoding ----
@@ -210,6 +214,7 @@ const RETURN_CALL_INDIRECT: u8 = 0x13;
 const F_LD: u32 = 0;
 const F_ST: u32 = 1;
 const F_FP: u32 = 2;
+const F_STEP: u32 = 3;
 
 // Parameters of the compiled function: (cpu: i64, pc: i64, budget: i32, retired: i32) -> i32.
 // `retired` is what the blocks that tail-called this one already retired (0 from the interpreter).
@@ -818,6 +823,35 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
                         g.put(o.rd);
                     }
                 }
+                k::STEP => {
+                    // Let the emulator fetch and run it (the second half is on another page), then
+                    // carry on at wherever it left the pc, unless it asks us not to.
+                    g.cpu_addr();
+                    g.pc_plus(at);
+                    g.mem(I64_STORE, g.off.pc);
+                    g.get(L_CPU);
+                    g.call(F_STEP);
+                    g.set(g.state); // bit 0: it retired one instruction; bit 1: do not chain
+                    g.get(g.retired);
+                    g.get(g.state);
+                    g.i32c(1);
+                    g.op(I32_AND);
+                    g.op(I32_ADD);
+                    g.set(g.ret);
+                    g.cpu_addr();
+                    g.mem(I64_LOAD, g.off.pc);
+                    g.set(L_NPC);
+                    g.get(g.state);
+                    g.i32c(2);
+                    g.op(I32_AND);
+                    g.open(IF);
+                    g.get(g.ret);
+                    g.op(RETURN);
+                    g.close();
+                    g.br_exit();
+                    ended = true;
+                    break;
+                }
                 k::BEQ | k::BNE | k::BLT | k::BGE | k::BLTU | k::BGEU => {
                     g.reg(o.rs1);
                     g.reg(o.rs2);
@@ -1052,16 +1086,17 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     // types (the cpu pointer travels as i64 in every build):
     // 0 = (i64,i64,i32)->i32, 1 = (i64,i64,i32)->i64, 2 = (i64,i64,i64,i32)->()
     let mut ty = Vec::new();
-    uleb(&mut ty, 5);
+    uleb(&mut ty, 6);
     ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f]); // 0: the compiled function
     ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7e]); // 1: ld
     ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 0]); // 2: st
     ty.extend_from_slice(&[0x60, 2, 0x7e, 0x7e, 1, 0x7e]); // 3: unused
     ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7f, 0x7f, 0]); // 4: fp
+    ty.extend_from_slice(&[0x60, 1, 0x7e, 1, 0x7f]); // 5: step
     section(&mut m, 1, &ty);
     // imports: env.ld, env.st, env.memory
     let mut im = Vec::new();
-    uleb(&mut im, if chain { 5 } else { 4 });
+    uleb(&mut im, if chain { 6 } else { 5 });
     name(&mut im, "env");
     name(&mut im, "ld");
     im.extend_from_slice(&[0x00, 1]);
@@ -1071,6 +1106,9 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     name(&mut im, "env");
     name(&mut im, "fp");
     im.extend_from_slice(&[0x00, 4]);
+    name(&mut im, "env");
+    name(&mut im, "step");
+    im.extend_from_slice(&[0x00, 5]);
     name(&mut im, "env");
     name(&mut im, "memory");
     // memory limits: flag 0x04 = 64-bit memory, min 1 page
@@ -1086,7 +1124,7 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     let mut ex = Vec::new();
     uleb(&mut ex, 1);
     name(&mut ex, "f");
-    ex.extend_from_slice(&[0x00, 3]); // after the imported functions
+    ex.extend_from_slice(&[0x00, 4]); // after the imported functions
     section(&mut m, 7, &ex);
     let mut code = Vec::new();
     uleb(&mut code, 1);
@@ -1098,7 +1136,7 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     let fname = format!("g{:x}", blocks[0].0);
     let mut sub = Vec::new();
     uleb(&mut sub, 1);
-    uleb(&mut sub, 3);
+    uleb(&mut sub, 4);
     name(&mut sub, &fname);
     let mut names = Vec::new();
     name(&mut names, "name");
@@ -1214,7 +1252,7 @@ impl<B: Bus> Cpu<B> {
                     continue;
                 }
                 let t = &self.blocks.blocks[crate::block::slot(tpa)];
-                if t.gen == self.blocks.gen && t.pa == tpa && t.n != 0 && compilable_prefix(&t.ops[..t.n as usize]) == t.n as usize {
+                if t.gen == self.blocks.gen && t.pa == tpa && t.n != 0 && t.ops[0].kind != k::STEP && compilable_prefix(&t.ops[..t.n as usize]) == t.n as usize {
                     ops_total += t.n as usize;
                     region.push((tpa, t.ops[..t.n as usize].to_vec()));
                 }
@@ -1306,7 +1344,7 @@ impl<B: Bus> Cpu<B> {
         }
         #[allow(unreachable_code)]
         let mut region = vec![(b.pa, b.ops[..n].to_vec())];
-        if self.jit.region > 1 && n == b.n as usize {
+        if self.jit.region > 1 && n == b.n as usize && b.ops[0].kind != k::STEP {
             self.grow_region(&mut region);
         }
         let wasm = compile(&region, &off, self.jit.chain);
@@ -1375,6 +1413,33 @@ impl<B: Bus> Cpu<B> {
             self.jit.fault = 1;
             self.jit.exc = e;
         }
+    }
+
+    /// Run the page-straddling instruction at the pc for compiled code. Returns bit 0: it retired
+    /// one instruction (for the count the code returns); bit 1: the code must not chain on (a trap
+    /// was taken, an interrupt is now pending, or the interpreter must run this one itself). Anything
+    /// that touches CSRs or the block cache stays with the interpreter, which knows the exact
+    /// instruction count, so those are declined, as is a fetch that faults.
+    pub fn jit_step(&mut self) -> u32 {
+        match self.fetch16(self.pc) {
+            Ok(lo) if lo & 0x7f != 0x73 && lo & 0x7f != 0x0f => {}
+            _ => {
+                self.jit.declined = true;
+                self.jit.nochain = true;
+                return 2;
+            }
+        }
+        let trapped = match self.exec_one() {
+            Ok(()) => false,
+            Err(e) => {
+                self.instret_written = false;
+                self.take_trap(e.cause, e.tval, false);
+                true
+            }
+        };
+        let stop = trapped || self.pending_interrupt().is_some();
+        self.jit.nochain = stop;
+        1 | (stop as u32) << 1
     }
 
     /// Memory helpers called from compiled code. A fault sets `jit.fault` and the

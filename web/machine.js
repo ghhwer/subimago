@@ -80,7 +80,7 @@ export class Subimago {
     const chain = !!this.raw.sm_jit_lookup && TAIL_CALLS && !this._noChain;
     this._check(this.x.sm_jit_enable(base, chain ? 1 : 0));
     this.jit = { table: t, base, ix, installed: 0, bytes: 0, installMs: 0, chain };
-    this._env = { env: { memory: this.raw.memory, ld: this.raw.sm_jit_ld, st: this.raw.sm_jit_st, fp: this.raw.sm_jit_fp, lookup: this.raw.sm_jit_lookup, table: t } };
+    this._env = { env: { memory: this.raw.memory, ld: this.raw.sm_jit_ld, st: this.raw.sm_jit_st, fp: this.raw.sm_jit_fp, step: this.raw.sm_jit_step, lookup: this.raw.sm_jit_lookup, table: t } };
     return true;
   }
 
