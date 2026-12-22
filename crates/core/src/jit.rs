@@ -1093,6 +1093,19 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     uleb(&mut code, body.len() as u64);
     code.extend_from_slice(&body);
     section(&mut m, 10, &code);
+    // A name for the function (the guest physical address of the region), so profilers show which
+    // guest code is hot instead of `wasm-function[3]`.
+    let fname = format!("g{:x}", blocks[0].0);
+    let mut sub = Vec::new();
+    uleb(&mut sub, 1);
+    uleb(&mut sub, 3);
+    name(&mut sub, &fname);
+    let mut names = Vec::new();
+    name(&mut names, "name");
+    names.push(1); // function names
+    uleb(&mut names, sub.len() as u64);
+    names.extend_from_slice(&sub);
+    section(&mut m, 0, &names);
     m
 }
 
