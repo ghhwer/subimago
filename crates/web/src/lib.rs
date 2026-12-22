@@ -214,6 +214,12 @@ pub extern "C" fn sm_instret() -> u64 {
     with(|st| st.machine.as_ref().map_or(0, |m| m.retired()))
 }
 
+/// Guest time in `time` ticks (10 MHz).
+#[no_mangle]
+pub extern "C" fn sm_now() -> u64 {
+    with(|st| st.machine.as_ref().map_or(0, |m| m.now()))
+}
+
 /// Seed the guest's random pool with host randomness (see `Machine::seed_rng`). Call before booting.
 ///
 /// # Safety

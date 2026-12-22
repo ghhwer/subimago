@@ -315,4 +315,7 @@ export class Subimago {
   }
 
   get instret() { return Number(this.x.sm_instret()); }
+
+  /** Guest time in milliseconds. */
+  get nowMs() { return Number(this.x.sm_now()) / TICKS_PER_MS; }
 }

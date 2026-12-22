@@ -87,6 +87,9 @@ pub struct Machine {
     pub(crate) slots: Vec<Slot>,
     /// Time skipped while the guest was idle.
     skipped: u64,
+    /// With several harts: instructions of guest time that have passed. The harts take turns, but
+    /// the guest sees them run side by side, so a round of turns lasts as long as its longest turn.
+    clock: u64,
     pub(crate) stop: Option<Stop>,
     rng_seed: Vec<u8>,
 }
@@ -100,7 +103,7 @@ impl Machine {
         cfg.harts = cfg.harts.clamp(1, MAX_HARTS);
         cfg.quantum = cfg.quantum.max(1);
         let slots = (0..cfg.harts).map(|h| Slot { hart: Hart::new(h as u64), stimecmp: u64::MAX, running: h == 0, parked: false }).collect();
-        Self { cpu, cfg, cur: 0, slots, skipped: 0, stop: None, rng_seed: Vec::new() }
+        Self { cpu, cfg, cur: 0, slots, skipped: 0, clock: 0, stop: None, rng_seed: Vec::new() }
     }
 
     /// Attach a guest filesystem, shown to Linux as a virtio-9p device with this mount
@@ -258,11 +261,7 @@ impl Machine {
 
     /// Current guest time in `time` ticks.
     pub fn now(&self) -> u64 {
-        // Time follows the instructions all harts retired together.
-        let mut n = self.cpu.csr.instret;
-        if self.slots.len() > 1 {
-            n += self.slots.iter().enumerate().filter(|(i, _)| *i != self.cur).map(|(_, s)| s.hart.csr.instret).sum::<u64>();
-        }
+        let n = if self.slots.len() > 1 { self.clock } else { self.cpu.csr.instret };
         n / self.cfg.instr_per_tick + self.skipped
     }
 
@@ -382,6 +381,7 @@ impl Machine {
             let chunk = left.min(self.cfg.quantum);
             let mut ran = false;
             let mut total = 0;
+            let mut longest = 0;
             for h in 0..self.slots.len() {
                 if !self.slots[h].running {
                     continue;
@@ -394,7 +394,9 @@ impl Machine {
                     self.slots[h].parked = false;
                 }
                 ran = true;
-                total += self.run_hart(h, chunk.min(left - total));
+                let did = self.run_hart(h, chunk.min(left - total));
+                total += did;
+                longest = longest.max(did);
                 if self.cpu.wfi {
                     self.cpu.wfi = false;
                     self.poll();
@@ -407,6 +409,7 @@ impl Machine {
                 }
             }
             left -= total.min(left);
+            self.clock += longest;
             if !ran {
                 // Nothing can run right now: skip ahead to the next timer, or yield.
                 let now = self.now();
