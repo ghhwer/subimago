@@ -586,8 +586,9 @@ impl Machine {
         let sh = self.mt.as_ref().unwrap().sh.clone();
         let began = Instant::now();
         let start = sh.retired();
+        let mut quiet = 0;
         loop {
-            let (output, parked_for_fetch) = {
+            let (output, net, parked_for_fetch) = {
                 let _g = sh.lock.lock().unwrap();
                 let now = sh.now();
                 let soc = &mut self.cpu.bus;
@@ -598,19 +599,26 @@ impl Machine {
                 if let Some(code) = soc.exit {
                     return Stop::Exit(code);
                 }
-                (soc.uart.has_output(), soc.virtio.as_ref().is_some_and(|v| v.parked()))
+                (soc.uart.has_output(), soc.net.as_ref().is_some_and(|n| n.gateway.has_commands()), soc.virtio.as_ref().is_some_and(|v| v.parked()))
             };
             if let Some(s) = sh.stopped() {
                 self.stop = Some(s);
                 return s;
             }
+            // Things the embedder has to act on come first: console bytes to show, requests to carry out.
             if parked_for_fetch {
                 return Stop::Fetch;
             }
-            if output || sh.retired() - start >= budget || began.elapsed() >= Duration::from_millis(25) {
+            if output || net || sh.retired() - start >= budget || began.elapsed() >= Duration::from_millis(5) {
                 return Stop::Budget;
             }
-            if sh.all_parked() {
+            // While every hart sleeps there is nothing to run, but a hart that was just woken has not
+            // cleared its flag yet, so only a quiet spell counts. Timers are the harts' own business:
+            // wait here for them (and for device kicks) instead of handing the wait to the embedder,
+            // which cannot serve the devices while it waits.
+            quiet = if sh.all_parked() { quiet + 1 } else { 0 };
+            let mut wait = Duration::from_micros(300);
+            if quiet >= 3 {
                 let now = sh.now();
                 let mut wake = sh.ctl.iter().filter(|c| c.running.load(SeqCst)).map(|c| c.wake_at.load(SeqCst)).min().unwrap_or(u64::MAX);
                 if let Some(t) = self.cpu.bus.net.as_ref().and_then(|n| n.gateway.deadline()).map(|us| us * TICKS_PER_US) {
@@ -619,12 +627,14 @@ impl Machine {
                 if wake == u64::MAX && !self.net_waiting() {
                     return Stop::Idle;
                 }
-                if wake != u64::MAX && wake > now {
-                    return Stop::Sleep(wake - now);
+                if wake != u64::MAX {
+                    wait = Duration::from_nanos(wake.saturating_sub(now).saturating_mul(100)).clamp(Duration::from_micros(100), Duration::from_millis(2));
+                } else {
+                    wait = Duration::from_millis(1);
                 }
             }
             let g = sh.dev.0.lock().unwrap();
-            let _ = sh.dev.1.wait_timeout_while(g, Duration::from_micros(500), |kicked| !std::mem::take(kicked)).unwrap();
+            let _ = sh.dev.1.wait_timeout_while(g, wait, |kicked| !std::mem::take(kicked)).unwrap();
         }
     }
 
