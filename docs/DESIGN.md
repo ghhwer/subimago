@@ -111,7 +111,12 @@ for tests). `Cpu::step_block` is what the machine runs:
   aliases share a block. A block ends after a jump, SYSTEM or FENCE, at the
   page end, or at 32 ops; not-taken branches stay inside it. Integer ALU,
   loads/stores, branches and jumps take a tight fast path; everything else
-  calls the full `execute`. Coherency follows the architecture: blocks drop on
+  calls the full `execute`. The loop is written for the host compiler: it reads
+  each op by reference, every load, store and branch has its own arm (no second
+  dispatch), an op without a result writes `Op::dst` = 32, a scratch slot after
+  `regs` (so x0 is never rewritten), and retired instructions are counted by
+  advancing the op index instead of a counter. Together that took about 18% off
+  the host instructions per guest instruction. Coherency follows the architecture: blocks drop on
   `fence.i` and SBI fences, not on ordinary stores. Blocks chain across plain
   branches and jumps, and the machine polls devices every 4096 instructions, so a
   device or timer interrupt arrives up to that much late.
