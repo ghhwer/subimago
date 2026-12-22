@@ -196,6 +196,7 @@ const I64_STORE8: u8 = 0x3c;
 const I64_STORE16: u8 = 0x3d;
 const I64_STORE32: u8 = 0x3e;
 const I32_EQZ: u8 = 0x45;
+const I64_EQZ: u8 = 0x50;
 const I32_LE_U: u8 = 0x4d;
 const I32_GT_U: u8 = 0x4b;
 const I32_EQ: u8 = 0x46;
@@ -209,7 +210,6 @@ const RETURN_CALL_INDIRECT: u8 = 0x13;
 const F_LD: u32 = 0;
 const F_ST: u32 = 1;
 const F_FP: u32 = 2;
-const F_LOOKUP: u32 = 3; // only when chaining
 
 // Parameters of the compiled function: (cpu: i64, pc: i64, budget: i32, retired: i32) -> i32.
 // `retired` is what the blocks that tail-called this one already retired (0 from the interpreter).
@@ -627,8 +627,12 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
             g.set(l);
         }
     }
-    if blocks.iter().any(|b| b.1.iter().any(|o| is_mem(o.kind))) {
+    let has_mem = blocks.iter().any(|b| b.1.iter().any(|o| is_mem(o.kind)));
+    if has_mem || chain {
         for (local, field) in [(L_CTX, off.ctx), (L_TLB, off.tlb), (L_RPTR, off.ram_ptr), (L_RLEN, off.ram_len), (L_RBASE, off.ram_base)] {
+            if !has_mem && (local == L_RPTR || local == L_RLEN || local == L_RBASE) {
+                continue;
+            }
             g.cpu_addr();
             g.mem(I64_LOAD, field);
             g.set(local);
@@ -907,9 +911,79 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     g.get(L_NPC);
     g.mem(I64_STORE, off.pc);
     if chain {
-        // A static exit to a block on this page: check the block cache directly (it is right there in
-        // memory) and tail-call its table slot. Anything else asks the emulator, which says no after
-        // a fault. Either way, no compiled block there means returning to the interpreter loop.
+        // Exits to a block on this page are linked at compile time (L_LNK, L_TPA). For the others (an
+        // indirect jump, a return, another page) look the target up the way `Cpu::jit_find` does,
+        // inline: translate through the fetch half of the software TLB, then hash the physical
+        // address to its slot in the block cache. A miss leaves L_LNK at 0: back to the interpreter.
+        g.get(L_LNK);
+        g.op(I64_EQZ);
+        g.cpu_addr();
+        g.mem(I32_LOAD, off.fault); // after a fault the pc is the faulting instruction: never chain
+        g.op(I32_EQZ);
+        g.op(I32_AND);
+        g.open(IF);
+        g.i64c(-1);
+        g.set(L_TPA);
+        g.get(L_CTX);
+        g.i64c(-1);
+        g.op(I64_EQ);
+        g.open(IF);
+        g.get(L_NPC);
+        g.set(L_TPA);
+        g.op(ELSE);
+        // entry = tlb + ((npc >> 12) & mask) * 16; tag == (npc >> 12) << 4 | ctx
+        g.get(L_NPC);
+        g.i64c(12);
+        g.op(I64_SHR_U);
+        g.i64c(crate::mmu::TLB_SIZE as i64 - 1);
+        g.op(I64_AND);
+        g.i64c(4);
+        g.op(I64_SHL);
+        g.get(L_TLB);
+        g.op(I64_ADD);
+        g.set(L_PA);
+        g.get(L_PA);
+        g.host();
+        g.mem(I64_LOAD, 0);
+        g.get(L_NPC);
+        g.i64c(12);
+        g.op(I64_SHR_U);
+        g.i64c(4);
+        g.op(I64_SHL);
+        g.get(L_CTX);
+        g.op(I64_OR);
+        g.op(I64_EQ);
+        g.open(IF);
+        g.get(L_PA);
+        g.host();
+        g.mem(I64_LOAD, 8);
+        g.i64c(12);
+        g.op(I64_SHL);
+        g.get(L_NPC);
+        g.i64c(0xfff);
+        g.op(I64_AND);
+        g.op(I64_OR);
+        g.set(L_TPA);
+        g.close();
+        g.close(); // if/else
+        g.get(L_TPA);
+        g.i64c(-1);
+        g.op(I64_NE);
+        g.open(IF);
+        // L_LNK = 1 + slot(pa), as `block::slot`
+        g.get(L_TPA);
+        g.i64c(1);
+        g.op(I64_SHR_U);
+        g.i64c(0x9E37_79B9_7F4A_7C15u64 as i64);
+        g.op(I64_MUL);
+        g.i64c(64 - crate::block::BLOCKS.trailing_zeros() as i64);
+        g.op(I64_SHR_U);
+        g.i64c(1);
+        g.op(I64_ADD);
+        g.set(L_LNK);
+        g.close();
+        g.close();
+        // Is the block there compiled in full, and the one we want? Then tail-call it.
         g.get(L_LNK);
         g.i64c(0);
         g.op(I64_NE);
@@ -959,28 +1033,7 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
         uleb(&mut g.c, 0);
         uleb(&mut g.c, 0);
         g.close();
-        g.op(ELSE);
-        g.get(L_CPU);
-        g.get(L_NPC);
-        g.call(F_LOOKUP);
-        g.set(L_TMP);
-        g.get(L_TMP);
-        g.i64c(0);
-        g.op(I64_GE_S);
-        g.open(IF);
-        g.get(L_CPU);
-        g.get(L_NPC);
-        g.get(L_MAX);
-        g.get(g.ret);
-        g.get(L_TMP);
-        if !g.mem64 {
-            g.op(I32_WRAP);
-        }
-        g.op(RETURN_CALL_INDIRECT);
-        uleb(&mut g.c, 0);
-        uleb(&mut g.c, 0);
         g.close();
-        g.close(); // else
     }
     g.get(g.ret);
     g.op(END); // function
@@ -1003,12 +1056,12 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f]); // 0: the compiled function
     ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7f, 1, 0x7e]); // 1: ld
     ty.extend_from_slice(&[0x60, 4, 0x7e, 0x7e, 0x7e, 0x7f, 0]); // 2: st
-    ty.extend_from_slice(&[0x60, 2, 0x7e, 0x7e, 1, 0x7e]); // 3: lookup
+    ty.extend_from_slice(&[0x60, 2, 0x7e, 0x7e, 1, 0x7e]); // 3: unused
     ty.extend_from_slice(&[0x60, 3, 0x7e, 0x7f, 0x7f, 0]); // 4: fp
     section(&mut m, 1, &ty);
     // imports: env.ld, env.st, env.memory
     let mut im = Vec::new();
-    uleb(&mut im, if chain { 6 } else { 4 });
+    uleb(&mut im, if chain { 5 } else { 4 });
     name(&mut im, "env");
     name(&mut im, "ld");
     im.extend_from_slice(&[0x00, 1]);
@@ -1023,9 +1076,6 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     // memory limits: flag 0x04 = 64-bit memory, min 1 page
     im.extend_from_slice(&[0x02, if g.mem64 { 0x04 } else { 0x00 }, 1]);
     if chain {
-        name(&mut im, "env");
-        name(&mut im, "lookup");
-        im.extend_from_slice(&[0x00, 3]);
         // the emulator's own function table (64-bit indices in the wasm64 build), for tail calls
         name(&mut im, "env");
         name(&mut im, "table");
@@ -1036,7 +1086,7 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     let mut ex = Vec::new();
     uleb(&mut ex, 1);
     name(&mut ex, "f");
-    ex.extend_from_slice(&[0x00, if chain { 4 } else { 3 }]); // after the imported functions
+    ex.extend_from_slice(&[0x00, 3]); // after the imported functions
     section(&mut m, 7, &ex);
     let mut code = Vec::new();
     uleb(&mut code, 1);
