@@ -61,3 +61,22 @@ fn supervisor_uses_native_sbi() {
     m.enter_supervisor(RAM_BASE);
     assert_eq!(run_to_exit(&mut m), (Stop::Exit(0), "SK".into()));
 }
+
+#[test]
+fn four_harts_keep_atomics_exact() {
+    let Some(bin) = program("smp") else { return };
+    // Different turn lengths put the switches in different places, inside LR/SC loops and critical sections too.
+    for quantum in [4096, 1000, 61, 13, 3] {
+        for jit in [false, true] {
+            let mut m = Machine::new(MachineConfig { ram_mib: 16, harts: 4, quantum, ..Default::default() });
+            if jit {
+                m.cpu.jit_enable(0);
+            }
+            m.load(RAM_BASE, &bin);
+            m.enter_supervisor(RAM_BASE);
+            let (stop, out) = run_to_exit(&mut m);
+            assert_eq!((stop, out.as_str()), (Stop::Exit(0), "P"), "quantum {quantum}, jit {jit}");
+            assert_eq!(m.harts_running(), 4);
+        }
+    }
+}

@@ -33,7 +33,7 @@ isa: ## Run the official riscv-tests (skips with a notice if fetch-isa hasn't be
 	$(CARGO) test -p subimago-core --test riscv_tests -- --nocapture
 
 BM_TC := image/cache/toolchain/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-
-BM_PROGS := hello timer plic_uart sbi bench
+BM_PROGS := hello timer plic_uart sbi bench smp
 
 baremetal: ## Build the bare-metal machine tests (needs fetch-isa's toolchain); `make test-rust` then runs them
 	@test -x $(BM_TC)gcc || { echo "toolchain missing: run 'make fetch-isa' first"; exit 1; }
