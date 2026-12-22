@@ -1156,6 +1156,11 @@ use crate::cpu::Cpu;
 impl<B: Bus> Cpu<B> {
     /// Turn the JIT on. `base` is the first function-table slot the host reserved
     /// for compiled blocks (`BLOCKS` of them). Only meaningful on wasm (32- or 64-bit).
+    /// Whether compiled code is on.
+    pub fn jit_enabled(&self) -> bool {
+        self.jit.enabled
+    }
+
     pub fn jit_enable(&mut self, base: usize) {
         self.jit.enabled = cfg!(any(target_arch = "wasm32", target_arch = "wasm64", all(target_arch = "x86_64", target_os = "linux")));
         self.jit.base = base;

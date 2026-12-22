@@ -4,9 +4,9 @@
 # update means the machine's atomics or its memory ordering are broken. Prints "P" or "F".
 #include "start.S"
 .equ HARTS, 4
-.equ N_AMO, 30000
-.equ N_LRSC, 30000
-.equ N_LOCK, 10000
+.equ N_AMO, 400000
+.equ N_LRSC, 300000
+.equ N_LOCK, 150000
 
 .section .text.init
 .globl _start
@@ -61,10 +61,15 @@ secondary:
     addi t0, s2, 16
     amoadd.w x0, t3, 0(t0)
     bnez s0, park
-    # hart 0: wait for all
+    # hart 0: wait for all (a lost update in the counter would leave it waiting for ever: give up)
+    li t4, 1 << 28
 1:  lw t1, 16(s2)
     li t2, HARTS
-    bne t1, t2, 1b
+    beq t1, t2, 2f
+    addi t4, t4, -1
+    bnez t4, 1b
+    j bad
+2:
     fence r, r
     lw t1, 0(s2)
     li t2, HARTS * N_AMO

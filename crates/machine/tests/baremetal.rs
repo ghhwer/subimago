@@ -80,3 +80,31 @@ fn four_harts_keep_atomics_exact() {
         }
     }
 }
+
+/// The same program with a thread per hart: now the atomics are the host's.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn four_harts_on_threads_keep_atomics_exact() {
+    let Some(bin) = program("smp") else { return };
+    for jit in [false, true] {
+        for _ in 0..5 {
+            let mut m = Machine::new(MachineConfig { ram_mib: 16, harts: 4, threads: true, fast_forward: false, ..Default::default() });
+            if jit {
+                m.cpu.jit_enable(0);
+            }
+            m.load(RAM_BASE, &bin);
+            m.enter_supervisor(RAM_BASE);
+            let mut out = String::new();
+            let began = std::time::Instant::now();
+            let stop = loop {
+                assert!(began.elapsed().as_secs() < 60, "the harts never finished (a lost update?)");
+                match m.run(100_000_000) {
+                    Stop::Budget | Stop::Sleep(_) => out += &String::from_utf8_lossy(&m.take_output()),
+                    s => break s,
+                }
+            };
+            out += &String::from_utf8_lossy(&m.take_output());
+            assert_eq!((stop, out.as_str()), (Stop::Exit(0), "P"), "jit {jit}");
+        }
+    }
+}

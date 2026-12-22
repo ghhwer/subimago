@@ -8,6 +8,8 @@
 mod clint;
 mod fdt;
 mod machine;
+#[cfg(not(target_family = "wasm"))]
+mod mt;
 mod plic;
 mod sbi;
 pub mod soc;

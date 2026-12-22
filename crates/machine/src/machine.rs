@@ -13,7 +13,7 @@ pub const TIMEBASE_HZ: u32 = 10_000_000;
 const TICKS_PER_US: u64 = TIMEBASE_HZ as u64 / 1_000_000;
 /// How often (in instructions) devices are polled for interrupt state. It also bounds how long a
 /// chain of blocks, or a compiled loop, can run, so a short interval costs a lot of speed.
-const POLL_INTERVAL: u64 = 4096;
+pub(crate) const POLL_INTERVAL: u64 = 4096;
 
 // mip/mie bits
 const SSIP: u64 = 1 << 1;
@@ -39,11 +39,14 @@ pub struct MachineConfig {
     pub harts: usize,
     /// How many instructions a hart runs before the next one gets its turn.
     pub quantum: u64,
+    /// Run each hart on a thread of its own (native builds only): real parallelism, and guest
+    /// time follows the host clock, so runs are not reproducible. Needs `fast_forward` off.
+    pub threads: bool,
 }
 
 impl Default for MachineConfig {
     fn default() -> Self {
-        Self { ram_mib: 256, sbi: true, instr_per_tick: 10, fast_forward: true, harts: 1, quantum: POLL_INTERVAL }
+        Self { ram_mib: 256, sbi: true, instr_per_tick: 10, fast_forward: true, harts: 1, quantum: POLL_INTERVAL, threads: false }
     }
 }
 
@@ -85,6 +88,8 @@ pub struct Machine {
     /// Index of the hart whose state is in `cpu`.
     pub(crate) cur: usize,
     pub(crate) slots: Vec<Slot>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) mt: Option<crate::mt::Mt>,
     /// Time skipped while the guest was idle.
     skipped: u64,
     /// With several harts: instructions of guest time that have passed. The harts take turns, but
@@ -103,7 +108,7 @@ impl Machine {
         cfg.harts = cfg.harts.clamp(1, MAX_HARTS);
         cfg.quantum = cfg.quantum.max(1);
         let slots = (0..cfg.harts).map(|h| Slot { hart: Hart::new(h as u64), stimecmp: u64::MAX, running: h == 0, parked: false }).collect();
-        Self { cpu, cfg, cur: 0, slots, skipped: 0, clock: 0, stop: None, rng_seed: Vec::new() }
+        Self { cpu, cfg, cur: 0, slots, #[cfg(not(target_family = "wasm"))] mt: None, skipped: 0, clock: 0, stop: None, rng_seed: Vec::new() }
     }
 
     /// Attach a guest filesystem, shown to Linux as a virtio-9p device with this mount
@@ -261,12 +266,20 @@ impl Machine {
 
     /// Current guest time in `time` ticks.
     pub fn now(&self) -> u64 {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(m) = &self.mt {
+            return m.sh.now();
+        }
         let n = if self.slots.len() > 1 { self.clock } else { self.cpu.csr.instret };
         n / self.cfg.instr_per_tick + self.skipped
     }
 
     /// Instructions retired by all harts.
     pub fn retired(&self) -> u64 {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(m) = &self.mt {
+            return m.sh.retired();
+        }
         self.cpu.csr.instret + self.slots.iter().enumerate().filter(|(i, _)| *i != self.cur).map(|(_, s)| s.hart.csr.instret).sum::<u64>()
     }
 
@@ -278,12 +291,12 @@ impl Machine {
 
     /// Queue bytes on the UART's receive side.
     pub fn push_input(&mut self, bytes: &[u8]) {
-        self.cpu.bus.uart.push_rx(bytes);
+        self.with_devices(|m| m.cpu.bus.uart.push_rx(bytes));
     }
 
     /// Drain console output produced so far.
     pub fn take_output(&mut self) -> Vec<u8> {
-        self.cpu.bus.uart.take_tx()
+        self.with_devices(|m| m.cpu.bus.uart.take_tx())
     }
 
     /// Refresh time and interrupt lines from device state.
@@ -374,6 +387,10 @@ impl Machine {
             if left == 0 {
                 return Stop::Budget;
             }
+            #[cfg(not(target_family = "wasm"))]
+            if self.cfg.threads {
+                return self.run_mt(left);
+            }
             self.poll();
             if self.cpu.bus.virtio.as_ref().is_some_and(|v| v.parked()) {
                 return Stop::Fetch;
@@ -427,7 +444,7 @@ impl Machine {
 
 /// What firmware leaves a hart in when it enters the supervisor: everything delegable is
 /// delegated, and the counters are readable.
-fn supervisor_csrs(c: &mut Csr) {
+pub(crate) fn supervisor_csrs(c: &mut Csr) {
     c.medeleg = 0xb3ff;
     c.mideleg = SSIP | STIP | SEIP;
     // Like OpenSBI: open the counters to S-mode and leave user access (rdtime in the
@@ -505,5 +522,12 @@ mod tests {
         let mut m = Machine::new(MachineConfig { ram_mib: 1, instr_per_tick: 10, ..Default::default() });
         m.cpu.csr.instret = 1000;
         assert_eq!(m.now(), 100);
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Machine {
+    pub(crate) fn with_devices<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        f(self)
     }
 }

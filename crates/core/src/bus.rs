@@ -9,6 +9,26 @@ pub trait Bus {
     fn load(&mut self, addr: u64, size: u8) -> Result<u64, BusError>;
     fn store(&mut self, addr: u64, size: u8, value: u64) -> Result<(), BusError>;
 
+    /// Other harts access this bus at the same time (on other threads), so a read-modify-write
+    /// must go through [`Bus::cas`] to be atomic.
+    #[inline(always)]
+    fn shared(&self) -> bool {
+        false
+    }
+
+    /// Store `new` at `addr` if it still holds `old` (both zero-extended, `size` bytes), as one
+    /// atomic step. `Ok(Ok(()))`: swapped; `Ok(Err(current))`: it held something else. The default
+    /// is for a bus nobody else touches.
+    fn cas(&mut self, addr: u64, size: u8, old: u64, new: u64) -> Result<Result<(), u64>, BusError> {
+        let cur = self.load(addr, size)?;
+        if cur == old {
+            self.store(addr, size, new)?;
+            Ok(Ok(()))
+        } else {
+            Ok(Err(cur))
+        }
+    }
+
     /// The main RAM as `(bytes, base address)`, if it is one flat region.
     /// Lets the CPU skip the generic `load`/`store` for ordinary memory.
     #[inline(always)]
