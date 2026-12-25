@@ -131,6 +131,19 @@ view under its base. A recipe has networking unless you pass `--no-net`. There i
 every run does all the steps again. Two layers built separately on `alpine` cannot be stacked on
 each other; to get both, put the first one's digest on the second recipe's `FROM` line.
 
+### Layers that need a key
+
+A layer can hold a file with a placeholder, such as `key={{subimago:API_KEY}}`. Whoever runs the layer
+supplies the value on their own machine; the store never sees it:
+
+```sh
+subimago layer build mylayer --store STORE --template etc/app.conf   # prints the digest, and "needs API_KEY"
+API_KEY=... subimago run ... --layer DIGEST --param API_KEY          # or --param API_KEY=@file
+```
+
+Saving a session is refused if it would put the value in a layer. The page cannot supply values yet.
+See [docs/STORAGE.md](docs/STORAGE.md#template-layers).
+
 ### Page options
 
 | URL parameter | Effect |

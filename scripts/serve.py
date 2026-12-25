@@ -181,7 +181,7 @@ def list_layers():
                 _listing_cache[key] = {
                     "digest": name, "bytes": st.st_size, "mtime": int(st.st_mtime),
                     "builtOn": None if built_on == "-" else built_on,
-                    "entries": max(0, len(text) - 4),
+                    "entries": max(0, len(text) - 4 - sum(l.startswith("P ") for l in text)),
                     "corrupt": hashlib.sha256(data).hexdigest() != name,
                 }
         if _listing_cache[key]:

@@ -54,6 +54,9 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   will not boot a mismatch; the server will not delete a layer others were built on.
 - **Health**: one indicator for the catalog, the layer store and the relay.
 
+- **Template layers**: a public layer can hold files with placeholders that whoever mounts it fills in;
+  the values never reach the store. In the CLI only so far, see "Template layers".
+
 Not yet (deliberately):
 
 - Sealed layers/encryption, squash, hosted store, OCI import, persisting an
@@ -172,7 +175,40 @@ control, so layers come in two kinds:
 
 Deferred: encryption. v1 ships public layers only, but the manifest reserves
 `sealed` and an `encryption` field so adding it later is not a format change.
-Until it lands, do not commit credentials into a layer on a shared store.
+Until it lands, do not commit credentials into a layer on a shared store; use a template layer.
+
+## Template layers
+
+A program in a layer may need a key. The layer then carries the file with a placeholder, and the client
+supplies the value at mount, with no server involved:
+
+```
+subimago-layer 1
+built_on -
+sealed 0
+P API_KEY                                    a parameter: mounting needs a value for it
+T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:API_KEY}} in it
+```
+
+- **Format.** `P` lines come before the entries, sorted. A `T` entry is an `F` entry whose chunks are the
+  unfilled text (at most 1 MiB). The header stays `subimago-layer 1`: a layer without templates keeps its
+  digest, the store server keeps finding manifests and chunk references, and a reader that does not know
+  `P` and `T` refuses the layer.
+- **Filling in** is one plain substitution: no conditions, no escaping (a value that goes into JSON or a
+  shell script must already fit there), and a value that looks like a placeholder is left alone. It
+  happens at mount, because the file's size depends on it, so the chunks of templates must be in the store
+  by then, even a lazy one. A missing value, a value nobody asked for, and a placeholder the layer does
+  not declare all fail the mount.
+- **The filled-in file exists in memory only.** `stack_id` covers the template, so the same stack, and
+  layers built on it, work with any key.
+- **Commit** is refused (`EPERM`, with the list of files) before anything is written if a file that came
+  from a template was changed, moved, linked or replaced, or if a changed file, symlink or name contains a
+  value of 8 bytes or more as it is. Deleting the file is fine. This catches accidents, not intent: a guest
+  can encode a value, and then nothing recognises it.
+- **The guest can read the values**, and so can every program in the stack. Give keys only to layers you
+  trust, and limit the network (`--net-allow-ports`) if the guest has one.
+
+Not yet: the page (it says which values are missing and does not boot), and recipes that make templates.
 
 ## Scope
 

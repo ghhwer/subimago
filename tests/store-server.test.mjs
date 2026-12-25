@@ -101,6 +101,19 @@ test('DELETE /layers removes a layer and only the data nothing else uses; the ba
   }
 });
 
+test('data a template refers to survives the deletion of another layer that shares it', async () => {
+  const chunk = Buffer.from('key={{subimago:API_KEY}}');
+  const ref = `${sha(chunk)}:${chunk.length}`;
+  const templated = `subimago-layer 1\nbuilt_on -\nsealed 0\nP API_KEY\nT app.conf 600 0 0 0 ${chunk.length} ${ref}\n`;
+  const plain = `subimago-layer 1\nbuilt_on -\nsealed 0\nF copy 644 0 0 0 ${chunk.length} ${ref}\n`;
+  for (const b of [chunk, templated, plain]) await put(sha(b), b);
+  const list = await (await fetch(`${base}/layers`)).json();
+  assert.equal(list.find((l) => l.digest === sha(templated)).entries, 1, 'a parameter is not an entry');
+  assert.equal((await fetch(`${base}/layers/${sha(plain)}`, { method: 'DELETE' })).status, 200);
+  assert.ok(existsSync(`${dir}/${sha(chunk)}`));
+  await fetch(`${base}/layers/${sha(templated)}`, { method: 'DELETE' });
+});
+
 test('/layers says what each layer was built on, and a layer others depend on cannot be deleted', async () => {
   const store = mkdtempSync(`${tmpdir()}/subimago-tree-`);
   const add = (data) => { writeFileSync(`${store}/${sha(data)}`, data); return sha(data); };

@@ -244,6 +244,8 @@ pub struct Options {
     /// Where `make linux layer` put the kernel, initramfs and base digests.
     pub images: PathBuf,
     pub store: PathBuf,
+    /// Values for the templates of the layers the recipe starts from.
+    pub params: vfs::Params,
     pub mem: usize,
     pub network: bool,
     pub step_timeout: Duration,
@@ -266,7 +268,7 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     };
     let layers = recipe.layers.iter().map(|l| digest(l)).collect::<Result<Vec<_>, _>>()?;
     let store = Rc::new(DirStore(o.store.clone()));
-    let mut fs = Vfs::mount(store, &base, &layers, Quota::default(), Limits::default()).map_err(|e| format!("mount: {e}"))?;
+    let mut fs = Vfs::mount_with(store, &base, &layers, o.params.clone(), Quota::default(), Limits::default()).map_err(|e| format!("mount: {e}"))?;
     for step in &recipe.steps {
         if let Step::Copy(src, dest) = step {
             eprintln!("subimago: COPY {src} {dest}");
@@ -317,7 +319,7 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
         return Err("sync failed".into());
     }
     let fs = g.m.fs_mut().expect("attached above");
-    let layer = fs.commit().map_err(|e| format!("commit failed (errno {e})"))?;
+    let layer = fs.commit().map_err(|e| fs.commit_error(e))?;
     Ok(layer.map(|d| vfs::hex(&d)))
 }
 

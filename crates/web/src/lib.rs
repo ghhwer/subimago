@@ -573,7 +573,10 @@ pub extern "C" fn sm_commit() -> i64 {
                 1
             }
             Ok(None) => 0,
-            Err(e) => fail(st, format!("commit failed (errno {e})")),
+            Err(e) => {
+                let why = fs.commit_error(e);
+                fail(st, why)
+            }
         }
     })
 }

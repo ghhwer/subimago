@@ -5,6 +5,7 @@
 //! are untrusted, so `Manifest::decode` validates everything.
 
 use crate::sha256::sha256;
+use crate::template::{valid_param, MAX_TEMPLATE};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -43,9 +44,22 @@ pub enum Kind {
     /// `opaque`: hides everything the layers below hold under this directory.
     Dir { opaque: bool },
     File { size: u64, chunks: Vec<(Digest, u32)> },
+    /// A file with placeholders (`size` and `chunks` are the unfilled text), completed at mount with
+    /// values the store never sees. See `crate::template`.
+    Template { size: u64, chunks: Vec<(Digest, u32)> },
     Symlink(Vec<u8>),
     /// Removes the path (and everything under it) from the layers below.
     Whiteout,
+}
+
+impl Kind {
+    /// The chunks the store must hold for this entry.
+    pub fn chunks(&self) -> &[(Digest, u32)] {
+        match self {
+            Kind::File { chunks, .. } | Kind::Template { chunks, .. } => chunks,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +77,8 @@ pub struct Entry {
 pub struct Manifest {
     pub built_on: Option<Digest>,
     pub sealed: bool,
+    /// Names of the parameters its templates use, sorted. Whoever mounts the layer must supply them.
+    pub params: Vec<String>,
     pub entries: Vec<Entry>,
 }
 
@@ -140,11 +156,15 @@ impl Manifest {
         let mut s = String::from("subimago-layer 1\n");
         s.push_str(&format!("built_on {}\n", self.built_on.as_ref().map_or("-".into(), hex)));
         s.push_str(&format!("sealed {}\n", self.sealed as u8));
+        for p in &self.params {
+            s.push_str(&format!("P {p}\n"));
+        }
         for e in &self.entries {
             let tag = match &e.kind {
                 Kind::Dir { opaque: false } => "D",
                 Kind::Dir { opaque: true } => "O",
                 Kind::File { .. } => "F",
+                Kind::Template { .. } => "T",
                 Kind::Symlink(_) => "L",
                 Kind::Whiteout => "W",
             };
@@ -155,7 +175,7 @@ impl Manifest {
                 s.push_str(&format!(" {:o} {} {} {}", e.mode, e.uid, e.gid, e.mtime));
             }
             match &e.kind {
-                Kind::File { size, chunks } => {
+                Kind::File { size, chunks } | Kind::Template { size, chunks } => {
                     s.push_str(&format!(" {size} "));
                     if chunks.is_empty() {
                         s.push('-');
@@ -196,10 +216,17 @@ impl Manifest {
             Some("sealed 1") => true,
             _ => return Err("missing sealed".into()),
         };
-        let mut m = Manifest { built_on, sealed, entries: Vec::new() };
+        let mut m = Manifest { built_on, sealed, ..Default::default() };
         let mut total = 0u64;
         for line in lines {
             if line.is_empty() {
+                continue;
+            }
+            if let Some(p) = line.strip_prefix("P ") {
+                if !valid_param(p) || !m.entries.is_empty() || m.params.last().is_some_and(|q| q.as_str() >= p) || m.params.len() >= 256 {
+                    return Err("bad parameter declaration".into());
+                }
+                m.params.push(p.into());
                 continue;
             }
             if m.entries.len() >= lim.max_entries {
@@ -219,7 +246,7 @@ impl Manifest {
                 "W" if f.len() == 2 => (Kind::Whiteout, (0, 0, 0, 0)),
                 "D" | "O" if f.len() == 6 => (Kind::Dir { opaque: f[0] == "O" }, meta(&f)?),
                 "L" if f.len() == 7 => (Kind::Symlink(dec(f[6])?), meta(&f)?),
-                "F" if f.len() == 8 => {
+                "F" | "T" if f.len() == 8 => {
                     let size = num(f[6])?;
                     let mut chunks = Vec::new();
                     let mut sum = 0u64;
@@ -241,7 +268,10 @@ impl Manifest {
                     if total > lim.max_total {
                         return Err("layer too large".into());
                     }
-                    (Kind::File { size, chunks }, meta(&f)?)
+                    if f[0] == "T" && size > MAX_TEMPLATE {
+                        return Err("template too large".into());
+                    }
+                    (if f[0] == "T" { Kind::Template { size, chunks } } else { Kind::File { size, chunks } }, meta(&f)?)
                 }
                 t => return Err(format!("bad entry type {t:?}")),
             };
@@ -391,12 +421,14 @@ mod tests {
         Manifest {
             built_on: Some(sha256(b"x")),
             sealed: false,
+            params: vec!["A".into(), "KEY_2".into()],
             entries: vec![
                 Entry { path: b"bin".to_vec(), kind: Kind::Dir { opaque: false }, mode: 0o755, uid: 0, gid: 0, mtime: 5 },
                 Entry { path: b"bin/sh".to_vec(), kind: Kind::Symlink(b"busy box".to_vec()), mode: 0o777, uid: 0, gid: 0, mtime: 5 },
                 Entry { path: b"bin/weird name\n".to_vec(), kind: Kind::File { size: 3, chunks: chunk_into(&st, b"abc") }, mode: 0o644, uid: 1, gid: 2, mtime: 9 },
                 Entry { path: b"etc".to_vec(), kind: Kind::Dir { opaque: true }, mode: 0o755, uid: 0, gid: 0, mtime: 0 },
                 Entry { path: b"gone".to_vec(), kind: Kind::Whiteout, mode: 0, uid: 0, gid: 0, mtime: 0 },
+                Entry { path: b"tmpl".to_vec(), kind: Kind::Template { size: 3, chunks: chunk_into(&st, b"abc") }, mode: 0o600, uid: 0, gid: 0, mtime: 0 },
                 Entry { path: b"zero".to_vec(), kind: Kind::File { size: 0, chunks: vec![] }, mode: 0o600, uid: 0, gid: 0, mtime: 0 },
             ],
         }
@@ -431,6 +463,8 @@ mod tests {
         let two = "D b 755 0 0 0\nD a 755 0 0 0";
         assert!(bad(two), "unsorted");
         assert!(bad("D a 755 0 0 0\nD a 755 0 0 0"), "duplicate");
+        assert!(bad("P 1x") && bad("P B\nP A") && bad("P A\nP A") && bad("D a 755 0 0 0\nP A"), "parameter declarations");
+        assert!(bad(&format!("T a 644 0 0 0 {0} {1}:{0}", MAX_TEMPLATE + 1, "0".repeat(64))), "large template");
         assert!(Manifest::decode(b"nope", &lim).is_err());
         let small = Limits { max_entries: 1, ..lim };
         assert!(Manifest::decode(&with_line("D a 755 0 0 0\nD b 755 0 0 0"), &small).is_err());

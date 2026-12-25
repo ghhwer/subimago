@@ -111,3 +111,11 @@ test('dependencies decide which layers go together', () => {
   assert.deepEqual(children.get('base').map((x) => x.digest), ['a', 'c']);
   assert.deepEqual(children.get('a').map((x) => x.digest), ['b']);
 });
+
+test('a layer with templates lists the values it needs, and its templates as files', () => {
+  const d = 'a'.repeat(64);
+  const m = parseManifest(`subimago-layer 1\nbuilt_on -\nsealed 0\nP API_KEY\nP USER\nT app.conf 600 0 0 0 5 ${d}:5\n`);
+  assert.deepEqual(m.params, ['API_KEY', 'USER']);
+  assert.equal(m.entries.length, 1);
+  assert.deepEqual([m.entries[0].type, m.entries[0].template, m.entries[0].chunks[0].digest], ['file', true, d]);
+});

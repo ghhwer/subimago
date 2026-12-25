@@ -425,3 +425,115 @@ fn changes_previews_a_commit_without_committing() {
     assert_eq!(v.layers().1.len(), 0, "and committed nothing");
     assert!(v.commit().unwrap().is_some());
 }
+
+// ---- templates ----
+
+const KEY: &[u8] = b"sk-very-secret-value";
+
+fn template_layer(st: &MemStore) -> Digest {
+    let text = b"key={{subimago:API_KEY}}\n";
+    let entry = Entry { path: b"etc/app.conf".to_vec(), kind: Kind::Template { size: text.len() as u64, chunks: chunk_into(st, text) }, mode: 0o600, uid: 0, gid: 0, mtime: 0 };
+    st.put(&Manifest { params: vec!["API_KEY".into()], entries: vec![entry], ..Default::default() }.encode())
+}
+
+fn key(value: &[u8]) -> Params {
+    let mut p = Params::default();
+    p.insert("API_KEY", value.to_vec()).unwrap();
+    p
+}
+
+fn templated() -> (Rc<MemStore>, Digest, Digest, Vfs) {
+    let (st, v) = setup();
+    let base = *v.layers().0;
+    let l = template_layer(&st);
+    let v = Vfs::mount_with(st.clone(), &base, &[l], key(KEY), Quota::default(), Limits::default()).unwrap();
+    (st, base, l, v)
+}
+
+/// The store must never hold the key, whatever happened.
+fn assert_clean(st: &MemStore) {
+    for d in st.digests() {
+        assert!(!key(KEY).found_in(&st.get(&d).unwrap()), "the key is in the store");
+    }
+}
+
+#[test]
+fn templates_are_filled_in_at_mount() {
+    let (st, base, l, v) = templated();
+    assert_eq!(cat(&v, "etc/app.conf"), "key=sk-very-secret-value\n");
+    assert_eq!(v.getattr(walk(&v, "etc/app.conf").unwrap()).unwrap().mode & 0o7777, 0o600);
+    assert!(v.changes().is_empty());
+    assert_clean(&st);
+
+    let e = Vfs::mount(st.clone(), &base, &[l], Quota::default(), Limits::default()).err().unwrap();
+    assert!(e.contains("needs a value for: API_KEY"), "{e}");
+    let mut extra = key(KEY);
+    extra.insert("API_KYE", b"x".to_vec()).unwrap();
+    assert!(Vfs::mount_with(st.clone(), &base, &[l], extra, Quota::default(), Limits::default()).err().unwrap().contains("API_KYE"));
+    assert!(crate::check::check_stack(&*st, &base, &[l], &Limits::default()).ok());
+}
+
+#[test]
+fn other_changes_commit_and_the_new_layer_works_with_another_key() {
+    let (st, base, l, mut v) = templated();
+    let etc = walk(&v, "etc").unwrap();
+    let f = v.create(etc, b"other", 0o644, 0, 0).unwrap();
+    v.write(f, 0, b"fine").unwrap();
+    // A file that is deleted while open is not committed, so it may hold the key, and it must not reach the store.
+    let t = v.create(etc, b"tmp", 0o600, 0, 0).unwrap();
+    v.write(t, 0, KEY).unwrap();
+    v.retain(t);
+    v.remove(etc, b"tmp", false).unwrap();
+    let l2 = v.commit().unwrap().unwrap();
+    assert_clean(&st);
+    assert_eq!(v.commit().unwrap(), None);
+    let r = Vfs::mount_with(st, &base, &[l, l2], key(b"rotated"), Quota::default(), Limits::default()).unwrap();
+    assert_eq!((cat(&r, "etc/app.conf"), cat(&r, "etc/other")), ("key=rotated\n".into(), "fine".into()));
+}
+
+#[test]
+fn a_commit_that_would_store_a_value_is_refused() {
+    type Change = fn(&mut Vfs, u64, u64);
+    let cases: [(&str, &str, Change); 9] = [
+        ("overwrite", "etc/app.conf", |v, _, f| { v.write(f, 0, b"KEY").unwrap(); }),
+        ("truncate and rewrite", "etc/app.conf", |v, _, f| {
+            v.setattr(f, &SetAttr { size: Some(0), ..Default::default() }).unwrap();
+            v.write(f, 0, b"new").unwrap();
+        }),
+        ("chmod", "etc/app.conf", |v, _, f| v.setattr(f, &SetAttr { mode: Some(0o644), ..Default::default() }).unwrap()),
+        ("rename", "etc/moved", |v, etc, _| v.rename(etc, b"app.conf", etc, b"moved").unwrap()),
+        ("hard link", "etc/linked", |v, etc, f| v.link(etc, b"linked", f).unwrap()),
+        ("replace", "etc/app.conf", |v, etc, _| {
+            let n = v.create(etc, b"new", 0o600, 0, 0).unwrap();
+            v.write(n, 0, b"token=refreshed").unwrap();
+            v.rename(etc, b"new", etc, b"app.conf").unwrap();
+        }),
+        ("copy", "etc/copy", |v, etc, _| {
+            let n = v.create(etc, b"copy", 0o600, 0, 0).unwrap();
+            v.write(n, 0, &[b"x: ", KEY, b"!"].concat()).unwrap();
+        }),
+        ("symlink", "etc/s", |v, etc, _| { v.symlink(etc, b"s", KEY, 0, 0).unwrap(); }),
+        ("name", "etc/sk-very-secret-value", |v, etc, _| { v.create(etc, KEY, 0o600, 0, 0).unwrap(); }),
+    ];
+    for (what, path, change) in cases {
+        let (st, _, _, mut v) = templated();
+        let (etc, f) = (walk(&v, "etc").unwrap(), walk(&v, "etc/app.conf").unwrap());
+        let before = st.len();
+        change(&mut v, etc, f);
+        assert_eq!(v.commit(), Err(EPERM), "{what}");
+        assert_eq!(v.commit_blockers(), [path.as_bytes()], "{what}");
+        assert_eq!(st.len(), before, "{what}: nothing may be written");
+        assert!(!key(KEY).found_in(v.commit_error(EPERM).as_bytes()), "{what}: the message shows the key");
+    }
+}
+
+#[test]
+fn deleting_a_template_commits() {
+    let (st, base, l, mut v) = templated();
+    let etc = walk(&v, "etc").unwrap();
+    v.remove(etc, b"app.conf", false).unwrap();
+    let l2 = v.commit().unwrap().unwrap();
+    assert_clean(&st);
+    let r = Vfs::mount_with(st, &base, &[l, l2], key(KEY), Quota::default(), Limits::default()).unwrap();
+    assert_eq!(walk(&r, "etc/app.conf"), Err(ENOENT));
+}

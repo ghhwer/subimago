@@ -16,15 +16,17 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use subimago_machine::net::{NetConfig, Policy};
-use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Quota, Vfs};
+use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
 const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--append CMDLINE] | --bare BIN) [--mem MiB]
                      [--until TEXT] [--fast-forward] [--stats] [--no-jit] [--harts N] [--quantum INSTR] [--threads]
-                     [--store DIR --base DIGEST [--layer DIGEST]... [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
+                     [--store DIR --base DIGEST [--layer DIGEST]... [--param NAME[=@FILE]]... [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
                      [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
-       subimago build RECIPE [--images DIR] [--store DIR] [--mem MiB] [--no-net] [--no-jit] [--timeout SECONDS]   (a layer from FROM/COPY/RUN)
-       subimago layer build DIR --store DIR [--exclude PATH]...                     (print the digest of a new layer)";
+       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--no-net] [--no-jit] [--timeout SECONDS]   (a layer from FROM/COPY/RUN)
+       subimago layer build DIR --store DIR [--exclude PATH]... [--template PATH]...   (print the digest of a new layer)
+
+       --param NAME takes a value a layer needs from the environment variable NAME, --param NAME=@FILE from a file";
 
 /// `--no-jit`: run the block interpreter only (for comparing, or to rule the JIT out).
 pub(crate) static NO_JIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -60,6 +62,28 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
+/// `--param NAME` (from the environment) or `NAME=@FILE`. A value cannot be written on the command
+/// line itself: it would stay in the shell's history and show in the process list.
+fn add_param(params: &mut Params, arg: &str) -> Result<(), String> {
+    use std::os::unix::ffi::OsStringExt;
+    let (name, value) = match arg.split_once('=') {
+        None => (arg, std::env::var_os(arg).ok_or_else(|| format!("--param {arg}: no such environment variable"))?.into_vec()),
+        Some((name, v)) => {
+            let path = v.strip_prefix('@').ok_or_else(|| format!("--param {name}: give the value as {name}=@FILE, or in the environment"))?;
+            let mut data = std::fs::read(path).map_err(|e| format!("--param {name}: {path}: {e}"))?;
+            // Editors end a file with a newline that is not part of the value.
+            if data.last() == Some(&b'\n') {
+                data.pop();
+                if data.last() == Some(&b'\r') {
+                    data.pop();
+                }
+            }
+            (name, data)
+        }
+    };
+    params.insert(name, value).map_err(|e| format!("--param: {e}"))
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -71,6 +95,7 @@ fn main() {
     let (mut kernel, mut initrd, mut bare, mut mem) = (None, None, None, 256usize);
     let (mut until, mut fast_forward, mut stats) = (None::<String>, false, false);
     let (mut store, mut base, mut layers, mut commit) = (None::<String>, None::<String>, Vec::<String>::new(), false);
+    let mut params = Params::default();
     let (mut networked, mut policy, mut allow_udp) = (false, Policy::default(), true);
     let (mut harts, mut quantum, mut threads) = (None::<usize>, MachineConfig::default().quantum, false);
     let mut cmdline = "console=ttyS0 earlycon=sbi panic=-1 rdinit=/init".to_string();
@@ -92,6 +117,7 @@ fn main() {
             "--store" => store = Some(val()),
             "--base" => base = Some(val()),
             "--layer" => layers.push(val()),
+            "--param" => add_param(&mut params, &val()).unwrap_or_else(|e| die(&e)),
             "--commit" => commit = true,
             "--net" => networked = true,
             "--net-allow-private" => (networked, policy.allow_private) = (true, true),
@@ -113,10 +139,10 @@ fn main() {
         let store = Rc::new(DirStore(store.clone().unwrap_or_else(|| die("--base needs --store")).into()));
         let digest = |s: &str| parse_hex(s).unwrap_or_else(|| die(&format!("bad digest {s:?}")));
         let layers: Vec<_> = layers.iter().map(|l| digest(l)).collect();
-        let fs = Vfs::mount(store, &digest(base), &layers, Quota::default(), Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
+        let fs = Vfs::mount_with(store, &digest(base), &layers, params, Quota::default(), Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
         m.attach_fs("root", fs);
-    } else if commit || store.is_some() || !layers.is_empty() {
-        die("--store/--layer/--commit need --base");
+    } else if commit || store.is_some() || !layers.is_empty() || params.names().next().is_some() {
+        die("--store/--layer/--param/--commit need --base");
     }
     if networked {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -167,15 +193,21 @@ fn main() {
     let mut input_open = true;
     let started = Instant::now();
     let mut seen: Vec<u8> = Vec::new(); // console output so far, only kept for --until
+    // False if a commit was asked for and failed.
     let finish = |m: &mut Machine| {
         if commit {
-            match m.fs_mut().map(|f| f.commit()) {
+            let done = m.fs_mut().map(|f| f.commit().map_err(|e| f.commit_error(e)));
+            match done {
                 Some(Ok(Some(d))) => eprintln!("\r\nsubimago: committed layer {}", vfs::hex(&d)),
                 Some(Ok(None)) => eprintln!("\r\nsubimago: no changes to commit"),
-                Some(Err(e)) => eprintln!("\r\nsubimago: commit failed (errno {e})"),
+                Some(Err(e)) => {
+                    eprintln!("\r\nsubimago: {e}");
+                    return false;
+                }
                 None => {}
             }
         }
+        true
     };
     let report = |m: &Machine| {
         if stats {
@@ -192,9 +224,9 @@ fn main() {
             seen.extend(&chunk);
             if seen.windows(needle.len().max(1)).any(|w| w == needle.as_bytes()) {
                 drop(_raw);
-                finish(&mut m);
+                let ok = finish(&mut m);
                 report(&m);
-                std::process::exit(0);
+                std::process::exit(if ok { 0 } else { 1 });
             }
         }
         match stop {
@@ -244,24 +276,25 @@ fn main() {
         }
     };
     drop(_raw);
-    finish(&mut m);
+    let ok = finish(&mut m);
     report(&m);
-    std::process::exit(code);
+    std::process::exit(if ok || code != 0 { code } else { 1 });
 }
 
 fn layer_build(mut args: impl Iterator<Item = String>) {
     let dir = args.next().unwrap_or_else(|| die(USAGE));
-    let (mut store, mut exclude) = (None, Vec::new());
+    let (mut store, mut exclude, mut templates) = (None, Vec::new(), Vec::new());
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
             "--store" => store = Some(val()),
             "--exclude" => exclude.push(val()),
+            "--template" => templates.push(val()),
             _ => die(USAGE),
         }
     }
     let store = DirStore(store.unwrap_or_else(|| die("--store needed")).into());
-    match layer::build(&store, std::path::Path::new(&dir), &exclude) {
+    match layer::build(&store, std::path::Path::new(&dir), &exclude, &templates) {
         Ok(d) => println!("{d}"),
         Err(e) => die(&format!("{dir}: {e}")),
     }
@@ -272,6 +305,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         recipe: args.next().unwrap_or_else(|| die(USAGE)).into(),
         images: "image/cache/linux".into(),
         store: Default::default(),
+        params: Params::default(),
         mem: 512,
         network: true,
         step_timeout: Duration::from_secs(1800),
@@ -283,6 +317,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
             "--images" => o.images = val().into(),
             "--store" => store = Some(val().into()),
             "--mem" => o.mem = val().parse().unwrap_or_else(|_| die("bad --mem")),
+            "--param" => add_param(&mut o.params, &val()).unwrap_or_else(|e| die(&e)),
             "--no-net" => o.network = false,
             "--no-jit" => NO_JIT.store(true, std::sync::atomic::Ordering::Relaxed),
             "--timeout" => o.step_timeout = Duration::from_secs(val().parse().unwrap_or_else(|_| die("bad --timeout"))),

@@ -132,19 +132,15 @@ pub fn check_stack(store: &dyn Store, base: &Digest, layers: &[Digest], limits: 
                     r.built_on_matches = m.built_on.map(|b| b == stack_id(base, &layers[..i - 1]));
                 }
                 for e in &m.entries {
-                    if let Kind::File { size, chunks: c } = &e.kind {
-                        r.bytes += size;
-                        r.chunk_refs += c.len();
-                    }
+                    r.bytes += e.kind.chunks().iter().map(|c| c.1 as u64).sum::<u64>();
+                    r.chunk_refs += e.kind.chunks().len();
                 }
                 match apply_layer(&mut map, &m) {
                     Err(e) => Status::Invalid(e),
                     Ok(()) if map.len() > limits.max_entries => Status::Invalid("too many entries after merging layers".into()),
                     Ok(()) => {
                         for e in &m.entries {
-                            if let Kind::File { chunks: c, .. } = &e.kind {
-                                chunks.extend(c.iter().map(|(d, _)| *d).filter(|d| seen.insert(*d)));
-                            }
+                            chunks.extend(e.kind.chunks().iter().map(|(d, _)| *d).filter(|d| seen.insert(*d)));
                         }
                         Status::Ok
                     }
