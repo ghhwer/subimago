@@ -31,6 +31,8 @@ struct State {
     store: Rc<MemStore>,
     /// Values for the templates of the next `sm_attach_fs`, which takes them.
     params: Params,
+    /// What the next `sm_attach_fs` lets the guest write.
+    quota: Quota,
     /// Scratch for values handed back to JS: a digest, a blob, a digest list.
     ret: Vec<u8>,
 }
@@ -490,6 +492,12 @@ pub unsafe extern "C" fn sm_fs_param(name: u64, name_len: u64, value: u64, value
     })
 }
 
+/// How many MiB of file data the guest may write (0: the default). Call before `sm_attach_fs`.
+#[no_mangle]
+pub extern "C" fn sm_fs_space(mib: u64) {
+    with(|st| st.quota = if mib == 0 { Quota::default() } else { Quota::with_space(mib) })
+}
+
 /// Mount `base` plus `n` layers (bottom to top) from the store and attach them to
 /// the machine as the 9p share tagged `root`. Call after `sm_create`, before booting.
 ///
@@ -514,7 +522,7 @@ fn attach(base: Digest, layers: &[Digest], draft: Option<Digest>) -> i64 {
     with(|st| {
         let params = std::mem::take(&mut st.params);
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
-        let (store, quota, limits) = (st.store.clone(), Quota::default(), Limits::default());
+        let (store, quota, limits) = (st.store.clone(), st.quota, Limits::default());
         let fs = match &draft {
             Some(d) => Vfs::mount_draft(store, &base, layers, d, params, quota, limits),
             None => Vfs::mount_with(store, &base, layers, params, quota, limits),

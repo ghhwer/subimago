@@ -302,7 +302,7 @@ class Telemetry extends HTMLElement {
     if (!this.built) this.build();
     const u = this.ui, h = this.history.at(-1), t = s.stats;
     u.mips(h.time.idle > 0.9 ? 'idle' : `${rate(h.mips)} MIPS`);
-    u.share(s.jit ? pct(h.compiled) : 'JIT off');
+    u.share(!s.jit ? 'JIT off' : s.threads ? 'on, not counted with several cores' : pct(h.compiled));
     u.mem(bytes(s.wasmBytes));
     for (const update of u.sparks) update();
     u.cols();
@@ -335,7 +335,7 @@ class Telemetry extends HTMLElement {
     const f = s.fetches;
     const stack = this.stackBytes;
     u.disk(t.p9Requests
-      ? `${count(f.chunks)} chunks, ${bytes(f.bytes)} downloaded${stack ? ` of ${bytes(stack)} in the layer stack` : ''}; average ${f.chunks ? (f.ms / f.chunks).toFixed(0) : 0} ms each · guest waited ${count(t.p9Waits)} times · ${count(t.storeBlobs)} blobs held`
+      ? `${count(f.chunks)} chunks, ${bytes(f.bytes)} downloaded${stack ? ` of ${bytes(stack)} in the layer stack` : ''}; ${f.ahead ? `${count(f.ahead)} of them before they were needed` : ''}${f.ahead && f.chunks > f.ahead ? ', the others' : ''}${f.chunks > (f.ahead ?? 0) ? ` ${(f.ms / (f.chunks - (f.ahead ?? 0))).toFixed(0)} ms each` : ''} · guest waited ${count(t.p9Waits)} times · ${count(t.storeBlobs)} blobs held`
       : 'No layered filesystem activity: the guest has not mounted it yet.');
     u.streamed({ got: stack ? Math.min(f.bytes, stack) : 0, left: stack ? Math.max(0, stack - f.bytes) : 0 });
     u.recent.replaceChildren(...f.recent.map((r) => el('tr', {}, el('td', { textContent: r.digest }), el('td', { textContent: `${bytes(r.bytes)} · ${r.ms.toFixed(0)} ms` }))));

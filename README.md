@@ -37,9 +37,7 @@ Working:
 Not yet:
 
 - No inbound connections and no traceroute.
-- One CPU core. Python and Node inside the guest are still goals.
-- No machine size controls on the page: it always boots with 256 MiB and runs as fast as
-  it can.
+- No speed limit: a machine runs as fast as it can.
 
 ## Getting started
 
@@ -87,8 +85,12 @@ Downloads and build output go under `image/cache/`.
 To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
 `subimago run` gives the guest one CPU core. `--harts N` gives it up to 16 that take turns on one
-thread (repeatable, no faster); add `--threads` to run each on its own thread. The page uses one
-core for now. See [docs/SMP.md](docs/SMP.md).
+thread (repeatable, no faster); add `--threads` to run each on its own thread. In the page,
+choose *cores* under Boot options or in New layer; they run at once where the browser can share memory
+between Workers (localhost or https). See [docs/SMP.md](docs/SMP.md).
+
+Memory and writable disk are `--mem MiB` and `--disk MiB`, and selectors in the same two places in the page.
+2 GiB of memory and more uses the 64-bit module, which is slower and runs one core at a time.
 
 `make help` lists every target.
 

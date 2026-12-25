@@ -247,6 +247,8 @@ pub struct Options {
     /// Values for the templates of the layers the recipe starts from.
     pub params: vfs::Params,
     pub mem: usize,
+    /// MiB the guest can write.
+    pub disk: u64,
     pub network: bool,
     pub step_timeout: Duration,
 }
@@ -268,7 +270,7 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     };
     let layers = recipe.layers.iter().map(|l| digest(l)).collect::<Result<Vec<_>, _>>()?;
     let store = Rc::new(DirStore(o.store.clone()));
-    let mut fs = Vfs::mount_with(store, &base, &layers, o.params.clone(), Quota::default(), Limits::default()).map_err(|e| format!("mount: {e}"))?;
+    let mut fs = Vfs::mount_with(store, &base, &layers, o.params.clone(), Quota::with_space(o.disk), Limits::default()).map_err(|e| format!("mount: {e}"))?;
     for step in &recipe.steps {
         if let Step::Copy(src, dest) = step {
             eprintln!("subimago: COPY {src} {dest}");

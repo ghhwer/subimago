@@ -4,8 +4,8 @@
 // It manages the store and knows nothing about the machine being set up; only `booted`, the digests a running
 // machine is reading from, matters here, because those cannot be deleted.
 //
-// Set from outside:  store (the store listing), bases, kernels, booted, notice, fetchBlob
-// Events (bubbling): layer-delete {digest}, refresh-known
+// Set from outside:  store (the store listing), unused ({blobs, bytes, recent} no layer refers to), bases, kernels, booted, notice, fetchBlob
+// Events (bubbling): layer-delete {digest}, refresh-known, prune
 
 import { parseManifest, mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode, dependencyTree } from './layers.js';
 import { Panel, h, nest, needs, colorOf, short } from './ui.js';
@@ -18,6 +18,7 @@ class CatalogPanel extends Panel {
   #selected = null; // { path, ... } being previewed
   #preview = null;
   #store = [];
+  #unused = null;
   #bases = [];
   #kernels = [];
   #booted = [];
@@ -26,6 +27,7 @@ class CatalogPanel extends Panel {
   fetchBlob = async () => { throw new Error('no fetchBlob'); };
 
   set store(v) { this.#store = v ?? []; this.update(); }
+  set unused(v) { this.#unused = v; this.update(); }
   set bases(v) { this.#bases = v ?? []; this.update(); }
   set kernels(v) { this.#kernels = v ?? []; this.update(); }
   set booted(v) { this.#booted = v ?? []; this.update(); }
@@ -111,6 +113,10 @@ class CatalogPanel extends Panel {
       group('Bases and what was built on them', bases),
       group('No recorded dependency', loose),
       group('Built on something the store no longer has', orphans),
+      this.#unused?.blobs > 0 && [h('h4', {}, 'Unused data'), h('div', { class: 'row' },
+        h('span', { class: 'grow' }, `${this.#unused.blobs} blobs (${fmtBytes(this.#unused.bytes)}) belong to no layer, as an upload that did not finish leaves them.`),
+        h('button', { class: 'b danger', id: 'prune', onclick: () => this.emit('prune') }, 'Clean up'))],
+      this.#unused?.recent > 0 && h('div', { class: 'dim', style: 'margin-top:.4rem' }, `${this.#unused.recent} more are too recent to judge: their layer may still be uploading.`),
       h('div', { class: 'row', style: 'margin-top:.6rem' }, h('button', { class: 'b', onclick: () => this.emit('refresh-known') }, 'Refresh list')),
     ];
   }

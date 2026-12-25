@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, writeFileSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, unlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -64,6 +64,64 @@ test('/layers lists manifests and flags a damaged one instead of hiding it', asy
   assert.deepEqual([good.corrupt, good.entries, good.builtOn], [false, 1, null]);
   assert.equal(list.find((l) => l.digest === sha('imaginary')).corrupt, true);
   assert.ok(!list.some((l) => l.digest === sha('hello blob')), 'plain chunks are not layers');
+});
+
+const pack = (...items) => Buffer.concat(items.flatMap(([d, b]) => { const n = Buffer.alloc(4); n.writeUInt32LE(b.length); return [Buffer.from(d, 'hex'), n, b]; }));
+
+test('POST /blobs stores many at once, or none if anything is wrong', async () => {
+  const post = (body, headers = {}) => fetch(`${base}/blobs`, { method: 'POST', body, headers });
+  const [a, b, c] = ['batch a', '', 'batch c'].map((s) => Buffer.from(s));
+  const r = await post(pack([sha(a), a], [sha(b), b]));
+  assert.deepEqual([r.status, await r.json()], [200, { blobs: 2, new: 2 }]);
+  assert.deepEqual(readFileSync(`${dir}/${sha(a)}`), a);
+  assert.equal((await (await post(pack([sha(a), a]))).json()).new, 0);
+  const good = pack([sha(c), c]);
+  for (const [what, body] of [['a wrong digest', pack([sha(c), c], [sha(a), c])], ['cut short', pack([sha(c), c], [sha(a), a]).subarray(0, -1)], ['a stray header', Buffer.concat([good, Buffer.alloc(20)])]]) {
+    assert.equal((await post(body)).status, 400, what);
+    assert.ok(!existsSync(`${dir}/${sha(c)}`), what);
+  }
+  assert.equal((await post(good, { Origin: 'http://evil.example' })).status, 403);
+});
+
+test('POST /blobs/get sends many at once, without those it lacks', async () => {
+  const [a, b] = ['get a', ''].map((s) => Buffer.from(s));
+  for (const x of [a, b]) await put(sha(x), x);
+  const get = (list) => fetch(`${base}/blobs/get`, { method: 'POST', body: JSON.stringify(list) });
+  const r = await get([sha(a), sha('nowhere'), sha(b), sha(a)]);
+  assert.deepEqual(Buffer.from(await r.arrayBuffer()), pack([sha(a), a], [sha(b), b]));
+  assert.equal((await get(['../etc/passwd'])).status, 400);
+  assert.equal((await (await get([])).arrayBuffer()).byteLength, 0);
+});
+
+test('/unused counts and removes only what no layer refers to, and never what is recent or in doubt', async () => {
+  const store = mkdtempSync(`${tmpdir()}/subimago-unused-`);
+  const add = (data, old = true) => { const f = `${store}/${sha(data)}`; writeFileSync(f, data); if (old) utimesSync(f, 1e9, 1e9); return sha(data); };
+  const used = add('used');
+  const baseLayer = add(`subimago-layer 1\nbuilt_on -\nsealed 0\nF f 644 0 0 0 4 ${used}:4\n`);
+  const [orphan, wanted, fresh] = [add('orphan'), add('wanted'), add('fresh', false)];
+  writeFileSync(`${store}/notes.txt`, 'not ours');
+  writeFileSync(`${store}.base`, `${baseLayer}\n`);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store, SUBIMAGO_BASE: `${store}.base` }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
+  const unused = (method = 'GET', headers = {}) => fetch(`${url}/unused`, { method, headers });
+  try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
+    await fetch(`${url}/have`, { method: 'POST', body: JSON.stringify([wanted]) }); // an upload that counts on it
+    assert.deepEqual(await (await unused()).json(), { blobs: 1, bytes: 6, recent: 2 });
+    assert.ok(existsSync(`${store}/${orphan}`), 'counting removes nothing');
+    assert.equal((await unused('DELETE', { Origin: 'http://evil.example' })).status, 403);
+    const damaged = add('subimago-layer 1\n');
+    writeFileSync(`${store}/${damaged}`, 'subimago-layer 1\nbroken');
+    assert.equal((await unused('DELETE')).status, 409, 'a damaged manifest may refer to anything');
+    unlinkSync(`${store}/${damaged}`);
+    assert.equal((await (await unused('DELETE')).json()).blobs, 1);
+    assert.deepEqual(readdirSync(store).sort(), [used, baseLayer, wanted, fresh, 'notes.txt'].sort());
+    unlinkSync(`${store}/${baseLayer}`);
+    assert.equal((await unused('DELETE')).status, 409, 'without the base its data looks unused');
+  } finally {
+    p.kill();
+  }
 });
 
 test('DELETE /layers removes a layer and only the data nothing else uses; the base is protected', async () => {

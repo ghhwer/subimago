@@ -16,6 +16,12 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   restore is the same stack plus the new digest. Verified end to end in a booted guest.
 - 9P2000.L server and virtio-mmio v2 transport; dev store as a directory
   (`subimago layer build`, `run --store --base --layer --commit`).
+- **Loading ahead.** On its own, lazy streaming costs a round trip for almost every file a program opens. So the
+  page's worker also downloads the rest of the stack in the background, 2 MiB to a request (`POST
+  /blobs/get`, hashed on arrival like any chunk). At 0.37 s a request, importing five Python modules took 10 s
+  with it, and had not finished after 80 s without. *Load layers: as needed* turns it off, for less memory and traffic.
+- **Writable space** is a quota (`Quota`): 256 MiB, 1 GiB for a build. `--disk MiB` in the CLI, *writable disk*
+  in the page. `df` in the guest shows it, and writing beyond it fails with "No space left on device".
 - **Lazy streaming.** Only manifests are needed to boot. A read (or copy-up) that needs a
   chunk the store lacks parks the 9p request untouched, the machine stops with
   `Stop::Fetch`, the host fetches `Machine::fs_wanted()` (the chunks, plus 3 of readahead)
@@ -32,14 +38,19 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   not entirely valid. `built_on` mismatches stay advisory (a warning chip).
 - **Dev store server** (`scripts/serve.py`): `GET/HEAD/PUT /blob/<digest>` (PUT recomputes the
   hash and refuses a mismatch, writes atomically, same-origin only), plus `/layers` (manifest
-  listing, flagging damaged ones) and `POST /have` (which digests are missing). Commit uploads
-  chunks first and the manifest last, reads the layer back verified, and only then adds it to the
+  listing, flagging damaged ones), `POST /have` (which digests are missing) and `POST /blobs` (many blobs
+  in one request). A request costs a round trip whatever its size, and a layer is mostly small files, so
+  the page uploads in 2 MiB batches, four at a time (`web/transfer.js`). Commit uploads chunks first and the manifest last, reads the layer back verified, and only then adds it to the
   stack (remembered in localStorage). A failed upload is shown with a retry, never dropped.
 - **Deleting layers** (`DELETE /layers/<digest>` on the dev server): removes the manifest and the
   chunks no other layer refers to. Base layers (`base.digest`,
   `demo.digest`) are refused. If any remaining manifest is damaged, or a base is missing, chunks are kept. The page also refuses to delete a layer that is in
   its stack or used by its running guest; the server does not know about other tabs. `make layer`
   adds to the store and never empties it.
+- **Unused data** (`GET`/`DELETE /unused`): blobs no manifest refers to, left by an upload that did not
+  finish. The catalog counts them and offers to remove them. Kept: anything written or asked about
+  through `/have` in the last ten minutes, since its manifest may still be on its way, and everything
+  while a manifest is damaged or a base is missing.
 - **Base layers**: Alpine, and a busybox-only "hello" base. The page picks one before boot and keeps
   a separate stack for each.
 - **In the page**, two separate experiences. The *Machine* view (`<subimago-stack>`) shows the store as
@@ -65,10 +76,14 @@ Not yet (deliberately):
   uncommitted upper.
 - Hard links are kept in a live session but a commit stores them as separate files
   (content dedupes through chunks).
-- Streaming is demand-only with a small fixed readahead; no background prefetch, and the
-  whole machine pauses during a fetch (deterministic, but the guest cannot run other work
-  meanwhile). Fetched chunks stay in memory.
-- Chunk size is fixed at 64 KiB; the benchmarks in "Open questions" are still to do.
+- When the guest needs data that is not there yet, the whole machine pauses for the fetch (deterministic, but
+  it cannot run other work meanwhile). Fetched chunks stay in memory.
+
+The mount is `cache=loose,ignoreqv,sync` (`scripts/build-layer.sh`; `make layer` applies a change to it). Our 9p
+server gives every file version 0, which Linux takes for "do not cache", so without `ignoreqv` the guest keeps
+no file data and reads and writes a page at a time: 100 MB written took 26,028 requests, now 624. `sync` sends
+writes to the host at once, still in large pieces. Without it a commit can miss what was just written, and a full
+disk goes unreported: `dd` succeeded and the data was gone.
 
 Boot-path note: `cache=loose` works for executables (mmap) and is safe because only
 the guest writes the filesystem; the host changes it only by committing a layer.
@@ -265,11 +280,18 @@ import, persistence of an uncommitted upper across reloads.
 
 ## Open questions
 
-- Fixed chunk size (and whether to cap file size for single-chunk files).
-  **To benchmark** once commit exists: try e.g. 16/64/256 KiB on real layers
-  (base, python, node, a typical session upper). Measure dedup ratio across
-  layer versions, manifest size, request count and latency for lazy fetch,
-  and commit time.
+- Fixed chunk size: **64 KiB, kept after measuring** on `apk add python3` (1,353 files, 41 MB). Most files
+  are smaller than a chunk, so the size changes little. "Rounds" are the waits for data from boot through
+  `python3 -c 'import json,ssl,asyncio,http.client,sqlite3'`:
+
+  | chunk | new blobs | uploaded | rounds | downloaded |
+  |---|---|---|---|---|
+  | 16 KiB | 3,311 | 40.7 MB | 321 | 16.0 MB |
+  | 64 KiB | 1,683 | 41.0 MB | 280 | 17.1 MB |
+  | 256 KiB | 1,393 | 41.1 MB | 259 | 18.4 MB |
+  | 1 MiB | 1,351 | 41.1 MB | 248 | 18.4 MB |
+
+  Not measured: dedup across versions of a layer, which favours small chunks.
 - Which paths besides the tmpfs mounts should be excluded from commit
   (e.g. `/var/cache`)? **To benchmark:** diff the upper layer after typical
   sessions (apk add, pip install, login flows) and see what is noise.

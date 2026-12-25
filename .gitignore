@@ -3,5 +3,6 @@
 /image/cache
 web/subimago.wasm
 web/subimago64.wasm
+web/subimago-mt.wasm
 node_modules
 package-lock.json

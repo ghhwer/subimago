@@ -10,7 +10,7 @@ per-hart timers, so the same kernel image runs either way.
 | Deterministic | yes: same input, same run, same instruction counts | no |
 | Guest time | instructions retired: a round of turns lasts as long as its longest turn, so guest-visible speed grows with the hart count | the host clock (wasm: the busiest hart's retired instructions plus skipped idle time) |
 | Host speed-up | none (the same work, in slices) | up to the number of cores |
-| Works in | the browser (wasm32 and wasm64), CLI | CLI; wasm under Node (`scripts/threads-wasm.mjs`); not yet the page (see below) |
+| Works in | the browser (wasm32 and wasm64), CLI | CLI; the page, where memory can be shared (see below); wasm under Node (`scripts/threads-wasm.mjs`) |
 | JIT lock-step test | yes, `tests/jit.test.mjs` boots 4 harts with and without the JIT | no: an atomics test, and a 4-hart Linux boot in wasm (`make test-threads`) |
 
 ## Interleaved
@@ -84,7 +84,17 @@ which needs `rust-src` as the wasm64 build does). Differences from native:
   thread skips, as in the interleaved mode.
 - Serving the page needs `Cross-Origin-Opener-Policy: same-origin` and
   `Cross-Origin-Embedder-Policy: require-corp` (for `SharedArrayBuffer`); `scripts/serve.py`
-  sends both. **Not done:** the page and `web/worker.js` do not start hart Workers yet.
+  sends both. The page must also be a secure context: localhost or https.
+
+In the page (`web/harts.js`, `web/hart-worker.js`), *cores* under Boot options and in New layer picks 1, 2, 4
+or 8. More than one uses `web/subimago-mt.wasm` (built by `make web` if the toolchain can); without that
+module or shared memory, or with `?nothreads`, the harts take turns and the page says so. The machine's Worker
+waits for every hart to report before its first `sm_run`: that call blocks, and a browser starts nested
+Workers only while their parent is free. There is no automated test of this part: it needs a real browser.
+
+Building a layer in headless Chromium: four shell loops at once took 2.3 s with four cores and 4.4 s with
+one, `apk add python3` (one thread) 57 s and 60 s, and booting 17 s and 7 s, so use several only for work
+that is parallel.
 
 Measured in Node (v25) with the same eight shell loops as above, wall-clock seconds:
 
@@ -113,5 +123,5 @@ Scaling is 3.5x at four harts; the JIT helps little on this workload with or wit
 
 - Keep interleaved as the default (deterministic, and the only mode with lock-step tests).
 - `--threads` for speed on the CLI.
-- Wasm threads are proven to work; the page needs the hart Workers, and hosts
-  that cannot send the two headers keep using the interleaved module.
+- In the page, one core unless the work is parallel; hosts that cannot send the two headers
+  get the interleaved module.

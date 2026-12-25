@@ -21,11 +21,12 @@ use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
 const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--append CMDLINE] | --bare BIN) [--mem MiB]
                      [--until TEXT] [--fast-forward] [--stats] [--no-jit] [--harts N] [--quantum INSTR] [--threads]
-                     [--store DIR --base DIGEST [--layer DIGEST]... [--param NAME[=@FILE]]... [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
+                     [--store DIR --base DIGEST [--layer DIGEST]... [--param NAME[=@FILE]]... [--disk MiB] [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
                      [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
-       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--no-net] [--no-jit] [--timeout SECONDS]   (a layer from FROM/COPY/RUN)
+       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--disk MiB] [--no-net] [--no-jit] [--timeout SECONDS]   (a layer from FROM/COPY/RUN)
        subimago layer build DIR --store DIR [--exclude PATH]... [--template PATH]...   (print the digest of a new layer)
 
+       --disk is how much the guest can write (256 MiB; 1024 for a build)
        --param NAME takes a value a layer needs from the environment variable NAME, --param NAME=@FILE from a file";
 
 /// `--no-jit`: run the block interpreter only (for comparing, or to rule the JIT out).
@@ -98,6 +99,7 @@ fn main() {
     let mut params = Params::default();
     let (mut networked, mut policy, mut allow_udp) = (false, Policy::default(), true);
     let (mut harts, mut quantum, mut threads) = (None::<usize>, MachineConfig::default().quantum, false);
+    let mut quota = Quota::default();
     let mut cmdline = "console=ttyS0 earlycon=sbi panic=-1 rdinit=/init".to_string();
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
@@ -107,6 +109,7 @@ fn main() {
             "--append" => cmdline = val(),
             "--bare" => bare = Some(val()),
             "--mem" => mem = val().parse().unwrap_or_else(|_| die("bad --mem")),
+            "--disk" => quota = Quota::with_space(val().parse().unwrap_or_else(|_| die("bad --disk"))),
             "--harts" => harts = Some(val().parse().unwrap_or_else(|_| die("bad --harts"))),
             "--threads" => threads = true,
             "--quantum" => quantum = val().parse().unwrap_or_else(|_| die("bad --quantum")),
@@ -139,7 +142,7 @@ fn main() {
         let store = Rc::new(DirStore(store.clone().unwrap_or_else(|| die("--base needs --store")).into()));
         let digest = |s: &str| parse_hex(s).unwrap_or_else(|| die(&format!("bad digest {s:?}")));
         let layers: Vec<_> = layers.iter().map(|l| digest(l)).collect();
-        let fs = Vfs::mount_with(store, &digest(base), &layers, params, Quota::default(), Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
+        let fs = Vfs::mount_with(store, &digest(base), &layers, params, quota, Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
         m.attach_fs("root", fs);
     } else if commit || store.is_some() || !layers.is_empty() || params.names().next().is_some() {
         die("--store/--layer/--param/--commit need --base");
@@ -307,6 +310,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         store: Default::default(),
         params: Params::default(),
         mem: 512,
+        disk: 1024,
         network: true,
         step_timeout: Duration::from_secs(1800),
     };
@@ -317,6 +321,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
             "--images" => o.images = val().into(),
             "--store" => store = Some(val().into()),
             "--mem" => o.mem = val().parse().unwrap_or_else(|_| die("bad --mem")),
+            "--disk" => o.disk = val().parse().unwrap_or_else(|_| die("bad --disk")),
             "--param" => add_param(&mut o.params, &val()).unwrap_or_else(|e| die(&e)),
             "--no-net" => o.network = false,
             "--no-jit" => NO_JIT.store(true, std::sync::atomic::Ordering::Relaxed),

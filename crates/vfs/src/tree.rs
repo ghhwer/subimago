@@ -52,7 +52,15 @@ pub struct Quota {
 
 impl Default for Quota {
     fn default() -> Self {
-        Self { max_upper_bytes: 256 << 20, max_file: 256 << 20, max_inodes: 400_000 }
+        Self::with_space(256)
+    }
+}
+
+impl Quota {
+    /// Room for `mib` MiB of file data, in one file or many.
+    pub fn with_space(mib: u64) -> Self {
+        let bytes = mib.saturating_mul(1 << 20);
+        Self { max_upper_bytes: bytes, max_file: bytes, max_inodes: 400_000 }
     }
 }
 

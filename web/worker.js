@@ -1,12 +1,17 @@
 // Runs the machine off the main thread, in slices, so the page stays responsive.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, fs?: {base, layers, blobs, params: {NAME: value}, draft?}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, harts?, threads? (wasm is the build with shared memory: harts run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
 // worker -> main: {type:'output', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'commit-failed', message} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './machine.js';
 import { NetBridge } from './net.js';
+import { loadShared, startHarts } from './harts.js';
+import { downloadAhead } from './transfer.js';
 
 const SLICE = 300_000; // instructions per slice; keeps each turn of the event loop short
 let sm = null;
+let jit = null; // what the JIT has installed so far: { installed, bytes, installMs }
+let slice = SLICE;
+let threads = false; // whether each hart runs on a Worker of its own
 let net = null; // the guest's way out, when a relay was configured
 let baseline = new Set(); // blobs the store held at boot, plus every chunk fetched since: a commit never sends these back
 let storeUrl = '';
@@ -26,7 +31,7 @@ function enter(next) {
   phase = next;
   since = now;
 }
-const fetches = { chunks: 0, bytes: 0, ms: 0, recent: [] };
+const fetches = { chunks: 0, bytes: 0, ms: 0, ahead: 0, recent: [] }; // ahead: chunks that came before they were needed; not in ms
 let watching = null;   // interval id while the telemetry panel is open
 let ramMap = null;     // one byte per 4 KiB guest page: 1 if it holds non-zero data
 let ramCursor = 0;
@@ -64,6 +69,7 @@ function sample() {
   const ram = scanRam();
   const stats = sm.stats();
   if (!stats) return;
+  // Harts on Workers of their own compile on their own time, not on this one's.
   const install = sm.jit?.installMs ?? 0;
   postMessage({
     type: 'telemetry',
@@ -71,7 +77,8 @@ function sample() {
     time: { ...time, run: Math.max(0, time.run - install), compile: install },
     instret: sm.instret,
     stats,
-    jit: sm.jit ? { modules: sm.jit.installed, bytes: sm.jit.bytes, installMs: install } : null,
+    jit: jit ? { modules: jit.installed, bytes: jit.bytes, installMs: jit.installMs } : null,
+    threads,
     wasmBytes: sm.raw.memory.buffer.byteLength,
     ram,
     fetches: { ...fetches, recent: fetches.recent.slice() },
@@ -100,15 +107,27 @@ function status(state, force = false) {
   const now = performance.now();
   if (force || now - lastStatus > 500) {
     lastStatus = now;
-    postMessage({ type: 'status', state, instret: sm.instret, ms: now - t0, fetchedBytes, jit: sm.jit ? { blocks: sm.jit.installed, bytes: sm.jit.bytes } : null });
+    postMessage({ type: 'status', state, instret: sm.instret, ms: now - t0, fetchedBytes, jit: jit ? { blocks: jit.installed, bytes: jit.bytes } : null });
   }
+}
+
+/** Fill the store in the background. The module hashes what it is given, so a wrong blob is only a wasted download. */
+function loadAhead(chunks) {
+  const store = (bytes) => {
+    baseline.add(sm.putBlob(bytes));
+    fetchedBytes += bytes.length;
+    fetches.bytes += bytes.length;
+    fetches.chunks++;
+    fetches.ahead++;
+  };
+  downloadAhead({ url: 'blobs/get', chunks, wanted: (d) => !baseline.has(d), store }).catch((e) => console.warn('not loading ahead:', e));
 }
 
 async function loop() {
   t0 = performance.now();
   for (;;) {
     enter('run');
-    const r = sm.run(SLICE);
+    const r = sm.run(slice);
     enter('other');
     flush();
     net?.handle(sm.netTake());
@@ -171,26 +190,34 @@ onmessage = async (e) => {
   const m = e.data;
   try {
     if (m.type === 'start') {
-      sm = (await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, sbi: true, fastForward: false });
+      const shared = m.threads ? await loadShared(m.wasm) : null;
+      const harts = m.harts ?? 1;
+      sm = (shared?.sm ?? await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, sbi: true, fastForward: false, harts });
+      threads = !!shared;
+      if (shared) slice = SLICE * harts; // counted over all of them
       // Compile hot blocks to wasm (see crates/core/src/jit.rs). `?nojit` on the page URL turns it off.
       let jitWhy = m.nojit ? 'off (?nojit)' : null;
       if (!m.nojit) {
-        try { sm.enableJit(); } catch (e) { console.warn('JIT unavailable:', e); jitWhy = `unavailable: ${e.message ?? e}`; }
+        // With threads each hart compiles for itself.
+        try { if (shared) jit = { installed: 0, bytes: 0, installMs: 0 }; else if (sm.enableJit()) jit = sm.jit; } catch (e) { console.warn('JIT unavailable:', e); jitWhy = `unavailable: ${e.message ?? e}`; }
       }
       postMessage({
         type: 'features',
         bits: sm.bits,
         ramMib: m.ramMib ?? 256,
-        jit: !!sm.jit,
+        jit: !!jit,
+        harts,
+        threads: !!shared,
         jitWhy,
       });
       if (m.fs) {
         for (const b of m.fs.blobs) sm.putBlob(new Uint8Array(b));
-        sm.attachFs(m.fs.base, m.fs.layers, m.fs.params, m.fs.draft);
+        sm.attachFs(m.fs.base, m.fs.layers, m.fs.params, m.fs.draft, m.fs.spaceMib);
         baseline = new Set(sm.storeDigests());
         if (m.fs.storeUrl) {
           storeUrl = m.fs.storeUrl;
           sm.setLazy(true);
+          if (m.fs.ahead) loadAhead(m.fs.ahead);
         }
       }
       sm.seedRng();
@@ -200,6 +227,7 @@ onmessage = async (e) => {
         net = new NetBridge({ ...m.net, deliver: (frames) => { sm.netDeliver(frames); wake?.(); } });
       }
       sm.bootLinux(new Uint8Array(m.kernel), m.initrd ? new Uint8Array(m.initrd) : null, m.cmdline);
+      if (shared) await startHarts(shared, { jit, onerror: (message) => postMessage({ type: 'error', message }) });
       loop().catch((err) => postMessage({ type: 'error', message: String(err) }));
     } else if (m.type === 'telemetry') {
       watch(m.on);

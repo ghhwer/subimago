@@ -5,7 +5,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -125,6 +125,45 @@ test('browse: directories, search, and a verified file preview', async (t) => {
   q.value = 'busybox';
   q.dispatchEvent(new (catalog.ownerDocument.defaultView.Event)('input'));
   assert.ok(rows().some((r) => r === 'bin/busybox'), `search finds full paths: ${rows().slice(0, 5)}`);
+});
+
+test('data no layer uses is shown in the catalog and cleaned up on request', async (t) => {
+  if (!ready) return t.skip();
+  const d = sha('left behind');
+  writeFileSync(`${storeDir}/${d}`, 'left behind');
+  utimesSync(`${storeDir}/${d}`, 1e9, 1e9);
+  click($('tab-catalog'));
+  tab('Layers');
+  const prune = await wait(() => catalog.shadowRoot.querySelector('#prune'), 'the offer to clean up');
+  assert.match(catalog.shadowRoot.textContent, /blobs \(.*\) belong to no layer/);
+  click(prune);
+  await wait(() => !existsSync(`${storeDir}/${d}`), 'removed');
+  await wait(() => !catalog.shadowRoot.querySelector('#prune'), 'nothing left to offer');
+  assert.ok(panel.stack.every((l) => l.usable));
+});
+
+test('picking another stack while one is being checked never mixes the two up', async (t) => {
+  if (!ready) return t.skip();
+  await settled(1);
+  const l = await put(manifest('D quick 755 0 0 0'));
+  const remove = () => panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: l }, bubbles: true }));
+  add(l);
+  add(l);
+  await settled(2); // once, however often it was clicked
+  remove();
+  await settled(1);
+  const fast = globalThis.fetch, seen = new Set();
+  globalThis.fetch = async (u, o) => { if (String(u).startsWith('blob/')) await new Promise((r) => setTimeout(r, 300)); return fast(u, o); };
+  let watch = setTimeout(function look() { panel.stack.forEach((x) => seen.add(x.status)); watch = setTimeout(look, 2); }, 0);
+  try {
+    remove(); // not in it, but the stack is checked again
+    add(l);   // arrives while that waits for the base
+    await settled(2);
+    await new Promise((r) => setTimeout(r, 700));
+  } finally { clearTimeout(watch); globalThis.fetch = fast; }
+  assert.deepEqual([...seen], ['ok']);
+  remove();
+  await settled(1);
 });
 
 test('a damaged layer is flagged and blocks every layer above it; removing it heals the stack', async (t) => {
@@ -399,6 +438,7 @@ test('before boot the machine is being set up, and the side panels are locked', 
 
 test('boot passes only validated manifests; commit uploads chunks then the manifest, and the layer joins the stack', async (t) => {
   if (!ready) return t.skip();
+  for (const [id, v] of [['ram', '512'], ['disk', '1024']]) { $(id).value = v; $(id).onchange(); }
   click($('boot'));
   await wait(() => workers.length === 1, 'worker spawn', 30000);
   const start = workers[0].sent[0];
@@ -407,6 +447,10 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.deepEqual(start.fs.layers, [panel.stack[1].digest]);
   assert.equal(start.fs.blobs.length, 2, 'manifests only: data streams later');
   assert.equal(start.fs.storeUrl, 'blob/');
+  assert.deepEqual([start.ramMib, start.harts, start.fs.spaceMib], [512, 1, 1024], 'as set below, and one core');
+  assert.equal(localStorage.getItem('subimago.ram'), '512', 'remembered');
+  assert.equal(new Set(start.fs.ahead.map((c) => c.digest)).size, start.fs.ahead.length);
+  assert.ok(start.fs.ahead.length > 50 && start.fs.ahead.every((c) => c.len > 0), 'the layers’ data, to load ahead');
   assert.equal($('commit').disabled, false);
   assert.ok(panel.stack.every((l) => l.running), 'both layers are marked as part of the running guest');
   assert.ok(active('console') && !active('setup'), 'the stack builder gives way to the console');
@@ -421,7 +465,7 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.match(strip(), /guest memory 64-bit/);
   assert.match(strip(), /JIT on · 7 blocks · 2 KiB/);
   assert.match(strip(), /root layered 9p/);
-  assert.match(strip(), /layer data streamed lazily/);
+  assert.match(strip(), /layer data loaded ahead/);
 
   // The worker reports a commit: one chunk, one manifest.
   const chunk = Buffer.from('written by the guest');

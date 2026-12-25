@@ -65,7 +65,10 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mkdir -p /newroot
-if ! mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose root /newroot; then
+# ignoreqv: without it the kernel caches no file data (our server gives every file version 0, which it takes for
+# "do not cache") and reads and writes page by page. sync: writes go to the host at once, so a commit has them all
+# and a full disk is an error where it happens.
+if ! mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ignoreqv,sync root /newroot; then
   echo "subimago: cannot mount the 9p root (was the machine started with --base?)"
   exec sleep 100000
 fi
