@@ -179,11 +179,7 @@ export function placeholders(bytes) {
 const CHUNK = 64 * 1024, MAX_TEMPLATE = 1 << 20;
 const PLAIN = /[A-Za-z0-9._\-+@,=~/]/;
 const escapeName = (s) => Array.from(new TextEncoder().encode(s), (c) => (c < 128 && PLAIN.test(String.fromCharCode(c)) ? String.fromCharCode(c) : `%${c.toString(16).padStart(2, '0')}`)).join('');
-const byBytes = (a, b) => {
-  const x = new TextEncoder().encode(a), y = new TextEncoder().encode(b);
-  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
-  return x.length - y.length;
-};
+const byBytes = (a, b) => compare(new TextEncoder().encode(a), new TextEncoder().encode(b));
 // The guest mounts something else here, so a layer's files would never be seen.
 const COVERED = ['proc', 'sys', 'dev', 'tmp', 'run'];
 
@@ -245,6 +241,34 @@ export async function buildLayer(items, below, builtOn) {
   const manifest = new TextEncoder().encode(['subimago-layer 1', `built_on ${builtOn}`, 'sealed 0', ...names.map((n) => `P ${n}`), ...lines, ''].join('\n'));
   const digest = await sha256hex(manifest);
   return { digest, params: names, blobs: [...Array.from(blobs, ([digest, bytes]) => ({ digest, bytes })), { digest, bytes: manifest }] };
+}
+
+/** The path as bytes, from the way a manifest writes it. */
+const pathBytes = (s) => Uint8Array.from(s.match(/%[0-9a-f]{2}|[^%]/g) ?? [], (c) => (c[0] === '%' ? parseInt(c.slice(1), 16) : c.charCodeAt(0)));
+const compare = (x, y) => {
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
+  return x.length - y.length;
+};
+
+/** Put the entries and parameters of `extra` (made by buildLayer to go on top of `layer`) into `layer`. Both and the result: { digest, blobs, params }. */
+export async function joinLayers(layer, extra) {
+  // Works on the lines as they are, so a name that is not UTF-8 survives.
+  const lines = (l) => new TextDecoder().decode(l.blobs.find((b) => b.digest === l.digest).bytes).split('\n').filter(Boolean);
+  const a = lines(layer), b = lines(extra);
+  const split = (list) => [list.slice(3).filter((l) => l.startsWith('P ')), list.slice(3).filter((l) => !l.startsWith('P '))];
+  const [pa, ea] = split(a), [pb, eb] = split(b);
+  const out = new Map(ea.map((l) => [l.split(' ')[1], l]));
+  for (const l of eb) {
+    const path = l.split(' ')[1];
+    // A folder deleted and made again must not show what the layers below have in it.
+    out.set(path, l[0] === 'D' && out.get(path)?.[0] === 'W' ? `O${l.slice(1)}` : l);
+  }
+  const entries = [...out].map(([p, l]) => [pathBytes(p), l]).sort((x, y) => compare(x[0], y[0])).map((x) => x[1]);
+  const params = [...new Set([...pa, ...pb])].sort();
+  const bytes = new TextEncoder().encode([...a.slice(0, 3), ...params, ...entries, ''].join('\n'));
+  const digest = await sha256hex(bytes);
+  const blobs = [...layer.blobs, ...extra.blobs].filter((x) => x.digest !== layer.digest && x.digest !== extra.digest);
+  return { digest, params: params.map((p) => p.slice(2)), blobs: [...blobs, { digest, bytes }] };
 }
 
 // ---- dependencies: which layers go together ----

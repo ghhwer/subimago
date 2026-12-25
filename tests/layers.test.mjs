@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree, buildLayer, stackId } from '../web/layers.js';
+import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree, buildLayer, joinLayers, stackId } from '../web/layers.js';
 import { Subimago } from '../web/machine.js';
+import { parseCommands, plain } from '../web/recipe.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const D = (n) => n.repeat(64).slice(0, 64);
@@ -166,4 +167,26 @@ test('a layer made in the page is one the Rust validator accepts, with its folde
     [[file('/etc/old/x')], /is not a directory/], [[{ kind: 'delete', path: '/nope' }], /not there to delete/], [[file('/a', { template: true })], /no \{\{subimago/],
     [[file('/a', { template: true, bytes: enc.encode('{{subimago:a b}}') })], /malformed/], [[{ kind: 'link', path: '/a', target: '' }], /no target/],
   ]) await assert.rejects(make(...items), why);
+});
+
+test('commands are read like the RUN lines of a recipe', () => {
+  assert.deepEqual(parseCommands('# tools\nRUN apk add \\\n  python3\n\n  ls -l\n'), ['apk add python3', 'ls -l']);
+  assert.deepEqual(parseCommands(' \n'), []);
+  for (const [text, why] of [['FROM alpine', /Build on/], ['COPY a /a', /add the files/], ['ENV A=1', /only RUN/], ['RUN', /needs a command/], ['ls \\', /last command/], ['x'.repeat(4001), /too long/]]) assert.throws(() => parseCommands(text), why);
+  assert.equal(plain('10%\r\x1b[32m100%\x1b[0m done\r'), '100% done');
+  assert.equal(plain('\x1b7 10% ##\x1b8\x1b[0K\x1b7 11% ##\x1b8\x1b[0K(1/2) Installing x\r'), '(1/2) Installing x', 'as apk does it');
+  assert.equal(plain('\r'), '');
+});
+
+test('templates join the layer the commands made', async () => {
+  const enc = new TextEncoder();
+  const text = `subimago-layer 1\nbuilt_on ${D('9')}\nsealed 0\nW etc/app\nF odd%ff 644 0 0 0 0 -\nF z 644 0 0 0 0 -\n`;
+  const bytes = enc.encode(text);
+  const layer = { digest: 'x', params: [], blobs: [{ digest: 'x', bytes }] };
+  const extra = await buildLayer([{ kind: 'file', path: '/etc/app/conf', mode: '600', template: true, bytes: enc.encode('{{subimago:K}}') }], mergeStack([m('D etc 755 0 0 0')]), D('9'));
+  const joined = await joinLayers(layer, extra);
+  assert.deepEqual(joined.params, ['K']);
+  assert.equal(joined.blobs.length, 2, 'the template and one manifest');
+  const lines = new TextDecoder().decode(joined.blobs.at(-1).bytes).split('\n');
+  assert.deepEqual(lines.slice(3).map((l) => l.split(' ').slice(0, 2).join(' ')), ['P K', 'O etc/app', 'T etc/app/conf', 'F odd%ff', 'F z', ''], 'a remade folder is opaque; names that are not UTF-8 survive');
 });

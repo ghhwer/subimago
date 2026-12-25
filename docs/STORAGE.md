@@ -56,8 +56,8 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
 
 - **Template layers**: a public layer can hold files with placeholders that whoever mounts it fills in;
   the values never reach the store. See "Template layers".
-- **Making layers in the page**: the *New layer* view (`<subimago-builder>`) builds one from typed or
-  uploaded files on top of any saved state, see "Layers from files".
+- **Making layers in the page**: the *New layer* view (`<subimago-builder>`) builds one from files, commands
+  or both, on top of any saved state, see "Making layers in the page".
 
 Not yet (deliberately):
 
@@ -217,9 +217,9 @@ T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:AP
 
 Not yet: recipes that make templates.
 
-## Layers from files
+## Making layers in the page
 
-The *New layer* view makes a layer without a machine: files (typed or uploaded), folders, links and
+The *New layer* view makes a layer from files, commands, or both. Without commands no machine runs: files (typed or uploaded), folders, links and
 deletions, on top of a base or a saved state. `buildLayer` in `web/layers.js` writes the manifest:
 
 - `built_on` is the chosen stack, so the layer shows up under it.
@@ -229,8 +229,16 @@ deletions, on top of a base or a saved state. `buildLayer` in `web/layers.js` wr
 - Paths under `/tmp`, `/run`, `/dev`, `/proc` and `/sys` are refused: the guest mounts over them.
 - A file with a `{{subimago:NAME}}` placeholder becomes a template unless told otherwise.
 
-The Rust validator checks the result before anything is uploaded. Installing software needs a machine:
-boot one and commit, or use a recipe.
+With commands (one per line, `RUN` optional), a Worker boots a separate machine, types them into its
+shell and commits, as `subimago build` does (`web/recipe.js`, `crates/cli/src/build.rs`):
+
+- The files are mounted as a *draft* (`Vfs::mount_draft`): in place for the commands, but still counted as
+  changes, so the commit is one layer on the chosen stack. If a command fails, nothing is saved.
+- Templates of the new layer are added to its manifest afterwards. Commands do not see them, and building
+  needs no value for them. Templates in the stack underneath do need theirs.
+- The network is the page's relay, if there is one. There is no build cache.
+
+The Rust validator checks the result before anything is uploaded.
 
 ## Scope
 

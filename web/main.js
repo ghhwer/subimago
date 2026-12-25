@@ -1,5 +1,6 @@
 import { Subimago, hasMemory64 } from './machine.js';
-import { parseManifest, applyDataChecks, sha256hex, compatibleStack, mergeStack, buildLayer, stackId } from './layers.js';
+import { parseManifest, applyDataChecks, sha256hex, compatibleStack, mergeStack, buildLayer, joinLayers, stackId } from './layers.js';
+import { parseCommands, runCommands } from './recipe.js';
 import './stack-panel.js';
 import './catalog-panel.js';
 import './builder-panel.js';
@@ -552,10 +553,16 @@ app.addEventListener('retry-upload', () => pending && finishCommit(pending.diges
 
 // ---- making a layer from files ----
 
-let made = null; // the last one, for the "use it" button
-app.addEventListener('layer-create', async ({ detail: { on, items } }) => {
+let made = null;     // the last one, for the "use it" button
+let building = null; // AbortController while a layer is being made
+app.addEventListener('layer-cancel', () => building?.abort());
+app.addEventListener('layer-create', async ({ detail: { on, items, commands } }) => {
+  if (building) return;
+  building = new AbortController();
+  maker.notice = null;
   maker.busy = true;
   try {
+    const steps = parseCommands(commands);
     await refreshKnown();
     const under = listing.find((l) => l.digest === on);
     if (!under) throw new Error('what it was to be built on is no longer in the store');
@@ -563,12 +570,14 @@ app.addEventListener('layer-create', async ({ detail: { on, items } }) => {
     const got = await Promise.all(stack.map(fetchVerified));
     const lost = got.findIndex((g) => !g.bytes);
     if (lost >= 0) throw new Error(`layer ${lost} under it is ${got[lost].status}`);
+    const manifests = got.map((g) => parseManifest(new TextDecoder().decode(g.bytes)));
+    const below = mergeStack(manifests), builtOn = await stackId(stack);
+    const layer = steps.length ? await buildInMachine(stack, got.map((g) => g.bytes), manifests, items, steps, building.signal)
+      : await buildLayer(items, below, builtOn);
+    // The Rust validator has the last word, before anything is uploaded.
     util ??= await Subimago.load(await wasmBytes());
     got.forEach((g) => util.putBlob(g.bytes));
-    const below = mergeStack(got.map((g) => parseManifest(new TextDecoder().decode(g.bytes))));
-    const layer = await buildLayer(items, below, await stackId(stack));
-    // The Rust validator has the last word, before anything is uploaded.
-    util.putBlob(layer.blobs.at(-1).bytes);
+    util.putBlob(layer.blobs.find((b) => b.digest === layer.digest).bytes);
     const report = util.checkStack(stack[0], [...stack.slice(1), layer.digest]);
     if (!report.ok) throw new Error(report.error ?? report.layers.find((l) => !l.usable).detail);
     await upload(layer.digest, layer.blobs);
@@ -580,9 +589,42 @@ app.addEventListener('layer-create', async ({ detail: { on, items } }) => {
   } catch (e) {
     maker.notice = { kind: 'error', text: `Not saved: ${e.message}` };
   } finally {
+    building = null;
     maker.busy = false;
   }
 });
+
+/** One layer from files and commands: the files are in place when a machine boots, and what it holds after the
+ *  commands is saved. Files to fill in are added to the result, so building needs none of their values. */
+async function buildInMachine(stack, blobs, manifests, items, steps, signal) {
+  const builtOn = await stackId(stack), below = mergeStack(manifests);
+  const templates = items.filter((it) => it.kind === 'file' && it.template);
+  const files = items.filter((it) => !templates.includes(it));
+  if (templates.length) await buildLayer(templates, below, builtOn); // what is wrong with them should show before the long part
+  const draft = files.length ? await buildLayer(files, below, builtOn) : null;
+  // The layers under it may have templates of their own, and those are part of the machine.
+  const needed = [...new Set(manifests.flatMap((m) => m.params))].sort();
+  const missing = needed.filter((n) => !values.has(n));
+  if (missing.length) throw new Error(`what it is built on needs ${missing.join(', ')}: select that in Machine and enter it there first`);
+  const data = await templateData(manifests);
+  const { wasm, kernel, initrd, net, cmdline } = await machineParts();
+  if (!net) maker.log('note: no relay, so this machine has no network');
+  const run = await runCommands({
+    start: {
+      type: 'start', wasm, kernel, initrd, net, cmdline: `${cmdline} quiet`, ramMib: 512, nojit: new URLSearchParams(location.search).has('nojit'),
+      fs: { base: stack[0], layers: stack.slice(1), blobs: [...blobs, ...data, ...(draft?.blobs ?? []).map((b) => b.bytes)], params: Object.fromEntries(needed.map((n) => [n, values.get(n)])), draft: draft?.digest, storeUrl: STORE },
+    },
+    transfer: [wasm, kernel, initrd], commands: steps, log: (line) => maker.log(line), signal,
+  });
+  if (!run.digest && !templates.length) throw new Error('the commands changed nothing');
+  if (!run.digest) return buildLayer(templates, below, builtOn);
+  const manifest = parseManifest(new TextDecoder().decode(run.blobs.find((b) => b.digest === run.digest).bytes));
+  // Of the files' data, keep what the commands left in place.
+  const used = new Set(manifest.entries.flatMap((e) => e.chunks.map((c) => c.digest)));
+  const layer = { digest: run.digest, params: [], blobs: [...(draft?.blobs ?? []).filter((b) => used.has(b.digest)), ...run.blobs.filter((b) => used.has(b.digest) || b.digest === run.digest)] };
+  return templates.length ? joinLayers(layer, await buildLayer(templates, mergeStack([...manifests, manifest]), builtOn)) : layer;
+}
+
 app.addEventListener('layer-made-use', () => {
   if (running) return setStatus('stop the machine first', true);
   showView('machine');
@@ -651,15 +693,33 @@ function stop() {
   setRunning(false);
 }
 
+/** What every machine needs besides its disk. */
+async function machineParts() {
+  const image = catalog.kernels.find((k) => k.id === $('kernel').value);
+  if (!image) throw new Error('the server offers no kernel. Run `make linux` there.');
+  if (!catalog.initramfs) throw new Error('the server offers no initramfs. Run `make layer` there.');
+  const [wasm, kernel, initrd] = await Promise.all([wasmBytes(), fetchBytes(image.url), fetchBytes(catalog.initramfs.url)]);
+  await relayFound;
+  const net = netConfig();
+  // The guest has no clock of its own; certificates need a plausible date.
+  const cmdline = $('cmdline').value + (net ? ` subimago.epoch=${Math.floor(Date.now() / 1000)}` : '');
+  return { wasm, kernel, initrd, net, cmdline };
+}
+
+/** The data of the templates in these manifests. */
+async function templateData(manifests) {
+  const digests = [...new Set(manifests.flatMap((p) => p.entries.filter((e) => e.template).flatMap((e) => e.chunks.map((c) => c.digest))))];
+  const data = await Promise.all(digests.map(fetchVerified));
+  if (data.some((d) => !d.bytes)) throw new Error('the data of a template is missing or damaged');
+  return data.map((d) => d.bytes);
+}
+
 $('boot').onclick = async () => {
   try {
     setStatus('loading…');
     await loadCatalog();
     await refreshStack();
-    const image = catalog.kernels.find((k) => k.id === $('kernel').value);
-    const { initramfs } = catalog;
-    if (!image) return setStatus('the server offers no kernel. Run `make linux` there.', true);
-    if (!initramfs || !baseDigest) return setStatus('the server offers no base layer. Run `make layer` there.', true);
+    if (!baseDigest) return setStatus('the server offers no base layer. Run `make layer` there.', true);
     // Never boot a stack that is not entirely valid: a bad layer would otherwise surface as odd guest errors.
     if (!info?.report.ok) {
       const bad = info?.report.layers.find((l) => !l.usable);
@@ -674,21 +734,11 @@ $('boot').onclick = async () => {
       return setStatus(`enter a value for ${missing.join(', ')}`, true);
     }
     // Templates are completed when the disk is attached, so unlike other files their data has to be there by then.
-    const templates = [...new Set(info.parsed.flatMap((p) => p.entries.filter((e) => e.template).flatMap((e) => e.chunks.map((c) => c.digest))))];
-    const data = await Promise.all(templates.map(fetchVerified));
-    if (data.some((d) => !d.bytes)) return setStatus('the data of a template is missing or damaged', true);
+    const data = await templateData(info.parsed);
     const params = Object.fromEntries(needed.map((n) => [n, values.get(n)]));
-    const fs = { base: baseDigest, layers: extra, blobs: [...info.manifests, ...data.map((d) => d.bytes)], params, storeUrl: STORE };
+    const fs = { base: baseDigest, layers: extra, blobs: [...info.manifests, ...data], params, storeUrl: STORE };
     known = [];
-    const [wasm, kernel, initrd] = await Promise.all([
-      wasmBytes(),
-      fetchBytes(image.url),
-      fetchBytes(initramfs.url),
-    ]);
-    await relayFound;
-    const net = netConfig();
-    // The guest has no clock of its own; certificates need a plausible date.
-    const cmdline = $('cmdline').value + (net ? ` subimago.epoch=${Math.floor(Date.now() / 1000)}` : '');
+    const { wasm, kernel, initrd, net, cmdline } = await machineParts();
     spawn({
       msg: { type: 'start', wasm, kernel, initrd, net, cmdline, ramMib: 256, fs, nojit: new URLSearchParams(location.search).has('nojit') },
       transfer: [wasm, kernel, initrd],

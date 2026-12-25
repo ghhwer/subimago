@@ -325,6 +325,70 @@ test('a layer with a key is made in the page, asks for it before boot, and gives
   for (const d of saved) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
 });
 
+test('commands run in a machine of their own, and files, commands and templates make one layer', async (t) => {
+  if (!ready) return t.skip();
+  const Ev = panel.ownerDocument.defaultView.Event;
+  const maker = $('maker'), q = (sel) => maker.shadowRoot.querySelector(sel);
+  const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
+  const root = panel.stack[0].digest;
+  const file = (path, text) => { click(q('[data-new=file]')); type(q('[data-field=path]'), path); type(q('textarea:not(#commands)'), text); };
+  const say = (w, text) => w.onmessage({ data: { type: 'output', data: new TextEncoder().encode(text) } });
+  const typed = (w) => w.sent.filter((m) => m.type === 'input').map((m) => new TextDecoder().decode(m.data));
+  // The stub takes the place of the guest: it answers each thing typed with `reply(what)`.
+  const build = async (reply) => {
+    workers.length = 0;
+    click(q('#create'));
+    await wait(() => workers.length === 1, () => 'worker: ' + q('.notice')?.textContent, 30000);
+    const w = workers[0];
+    say(w, 'boot messages\r\n/ # \x1b[6n');
+    for (let n = 1; ; n++) {
+      await wait(() => typed(w).length >= n || w.sent.some((m) => m.type === 'commit') || q('#create').textContent === 'Create layer', () => `step ${n}`);
+      if (typed(w).length < n) return w;
+      say(w, reply(typed(w)[n - 1]));
+    }
+  };
+  click($('tab-builder'));
+  await wait(() => q('#on')?.options.length > 0, 'states');
+  q('#on').value = root;
+  q('#on').dispatchEvent(new Ev('change'));
+  file('/opt/tool/conf', 'plain');
+  file('/opt/tool/key', '{{subimago:TOOL_KEY}}');
+  type(q('#commands'), 'RUN apk add thing\necho hi');
+
+  // A command that fails: nothing is saved, and what was entered is still there.
+  await build((s) => (s.includes('apk add thing') ? 'ERROR: no such package\r\n@@subimago 1\r\n' : '@@subimago 0\r\n'));
+  await wait(() => /Not saved: .apk add thing. failed with status 1/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
+  assert.match(q('#log').textContent, /RUN apk add thing\nERROR: no such package/);
+  assert.match(q('#commands').value, /echo hi/);
+
+  // Cancelling while it boots.
+  workers.length = 0;
+  click(q('#create'));
+  await wait(() => workers.length === 1, 'worker', 30000);
+  click(q('#cancel'));
+  await wait(() => /Not saved: cancelled/.test(q('.notice')?.textContent ?? ''), 'cancelled');
+
+  const w = await build(() => '@@subimago 0\r\n');
+  const { fs, type: first } = w.sent[0];
+  assert.deepEqual([first, fs.base, fs.layers, fs.params], ['start', root, [], {}], 'no value is asked for');
+  const draft = fs.blobs.map((b) => new TextDecoder().decode(b)).find((b) => sha(b) === fs.draft);
+  assert.match(draft, /F opt\/tool\/conf/);
+  assert.doesNotMatch(draft, /key/, 'commands do not see a file that asks for a key');
+  assert.match(typed(w).at(-1), /^sync/);
+  // The guest's commit: the draft and what the commands did.
+  const made = draft.trimEnd() + '\nD opt/tool/zz 755 0 0 0\n';
+  w.onmessage({ data: { type: 'commit', digest: sha(made), blobs: [{ digest: sha(made), bytes: new Uint8Array(Buffer.from(made)) }] } });
+  await wait(() => /Saved layer .* asks for TOOL_KEY/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
+  const digest = q('#on').value; // the next one goes on top of it
+  const text = readFileSync(`${storeDir}/${digest}`, 'utf8');
+  assert.match(text, /P TOOL_KEY\n[\s\S]*F opt\/tool\/conf .*\nT opt\/tool\/key .*\nD opt\/tool\/zz/);
+  assert.ok(existsSync(`${storeDir}/${sha('plain')}`), 'the data of the files is uploaded');
+  assert.ok(!existsSync(`${storeDir}/${sha(made)}`), 'the layer without the template is not');
+  assert.equal(q('#commands').value, '');
+  workers.length = 0;
+  click($('tab-machine'));
+});
+
 test('before boot the machine is being set up, and the side panels are locked', async (t) => {
   if (!ready) return t.skip();
   assert.ok(active('view-machine') && active('setup') && !active('console'));

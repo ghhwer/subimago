@@ -497,11 +497,29 @@ pub unsafe extern "C" fn sm_fs_param(name: u64, name_len: u64, value: u64, value
 /// `base` must point at 32 bytes and `layers` at `32 * n`.
 #[no_mangle]
 pub unsafe extern "C" fn sm_attach_fs(base: u64, layers: u64, n: u64) -> i64 {
-    let (base, layers) = (digests(base, 1)[0], digests(layers, n));
+    attach(digests(base, 1)[0], &digests(layers, n), None)
+}
+
+/// `sm_attach_fs` with the layer `draft` on top, as if the guest had made those changes: the next commit
+/// covers them too.
+///
+/// # Safety
+/// `base` and `draft` must point at 32 bytes and `layers` at `32 * n`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_attach_fs_draft(base: u64, layers: u64, n: u64, draft: u64) -> i64 {
+    attach(digests(base, 1)[0], &digests(layers, n), Some(digests(draft, 1)[0]))
+}
+
+fn attach(base: Digest, layers: &[Digest], draft: Option<Digest>) -> i64 {
     with(|st| {
         let params = std::mem::take(&mut st.params);
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
-        match Vfs::mount_with(st.store.clone(), &base, &layers, params, Quota::default(), Limits::default()) {
+        let (store, quota, limits) = (st.store.clone(), Quota::default(), Limits::default());
+        let fs = match &draft {
+            Some(d) => Vfs::mount_draft(store, &base, layers, d, params, quota, limits),
+            None => Vfs::mount_with(store, &base, layers, params, quota, limits),
+        };
+        match fs {
             Ok(fs) => {
                 m.attach_fs("root", fs);
                 0

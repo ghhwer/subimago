@@ -278,6 +278,16 @@ impl Vfs {
         Ok(v)
     }
 
+    /// [`Vfs::mount_with`], with one more layer on top that counts as changes made since: a commit covers it
+    /// too, and is built on `base` and `layers` only.
+    pub fn mount_draft(store: Rc<dyn Store>, base: &Digest, layers: &[Digest], draft: &Digest, params: Params, quota: Quota, limits: Limits) -> Result<Vfs, String> {
+        let below = Self::mount_with(store.clone(), base, layers, params.clone(), quota, limits)?;
+        let mut v = Self::mount_with(store, base, &[layers, &[*draft]].concat(), params, quota, limits)?;
+        v.lower = below.lower;
+        v.layers.pop();
+        Ok(v)
+    }
+
     /// An empty filesystem, for tests and tooling (nothing to commit against).
     pub fn empty(store: Rc<dyn Store>) -> Vfs {
         let base = store.put(&Manifest::default().encode());

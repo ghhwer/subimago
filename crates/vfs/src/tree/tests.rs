@@ -426,6 +426,25 @@ fn changes_previews_a_commit_without_committing() {
     assert!(v.commit().unwrap().is_some());
 }
 
+#[test]
+fn a_draft_is_part_of_the_next_commit() {
+    let (st, v) = setup();
+    let base = *v.layers().0;
+    let draft = put_layer(&*st, vec![dir_entry("opt", false), file_entry(&*st, "opt/a", b"a", 0o644), file_entry(&*st, "opt/b", b"b", 0o644), whiteout_entry("etc/motd")], None);
+    let mount = || Vfs::mount_draft(st.clone(), &base, &[], &draft, Params::default(), Quota::default(), Limits::default()).unwrap();
+    let mut v = mount();
+    assert_eq!((cat(&v, "opt/a"), v.stack_id()), ("a".into(), stack_id(&base, &[])));
+    let opt = walk(&v, "opt").unwrap();
+    v.remove(opt, b"b", false).unwrap();
+    v.create(opt, b"c", 0o644, 0, 0).unwrap();
+    let l = v.commit().unwrap().unwrap();
+    let m = Manifest::decode(&fetch(&*st, &l).unwrap(), &Limits::default()).unwrap();
+    assert_eq!(m.built_on, Some(stack_id(&base, &[])));
+    let paths: Vec<_> = m.entries.iter().map(|e| String::from_utf8_lossy(&e.path).into_owned()).collect();
+    assert_eq!(paths, ["etc/motd", "opt", "opt/a", "opt/c"], "one layer, without what came and went");
+    assert!(mount().commit().unwrap().is_some(), "the draft alone is a change");
+}
+
 // ---- templates ----
 
 const KEY: &[u8] = b"sk-very-secret-value";

@@ -251,14 +251,16 @@ export class Subimago {
   }
 
   /** Mount base + layers (hex digests, bottom to top) as the guest's 9p root. Call before bootLinux.
-   *  `params`: { NAME: string | Uint8Array } for the layers' templates, whose chunks must be in the store by now. */
-  attachFs(base, layers = [], params = {}) {
+   *  `params`: { NAME: string | Uint8Array } for the layers' templates, whose chunks must be in the store by now.
+   *  `draft`: a layer to put on top as if the guest had made those changes; the next commit covers it too. */
+  attachFs(base, layers = [], params = {}, draft = null) {
     for (const [name, value] of Object.entries(params)) {
       this._with(enc.encode(name), (np, nl) =>
         this._with(typeof value === 'string' ? enc.encode(value) : value, (vp, vl) => this._check(this.x.sm_fs_param(np, nl, vp, vl))));
     }
     this._with(unhex(base), (bp) =>
-      this._with(unhex(layers.join('')), (lp) => this._check(this.x.sm_attach_fs(bp, lp, layers.length))));
+      this._with(unhex(layers.join('')), (lp) =>
+        this._with(unhex(draft ?? ''), (dp) => this._check(draft ? this.x.sm_attach_fs_draft(bp, lp, layers.length, dp) : this.x.sm_attach_fs(bp, lp, layers.length)))));
   }
 
   /** Validate base + layers from the manifests already put in the store: every layer must be intact and

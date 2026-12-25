@@ -1,6 +1,6 @@
 // Runs the machine off the main thread, in slices, so the page stays responsive.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, fs?: {base, layers, blobs, params: {NAME: value}}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, fs?: {base, layers, blobs, params: {NAME: value}, draft?}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
 // worker -> main: {type:'output', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'commit-failed', message} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './machine.js';
 import { NetBridge } from './net.js';
@@ -186,7 +186,7 @@ onmessage = async (e) => {
       });
       if (m.fs) {
         for (const b of m.fs.blobs) sm.putBlob(new Uint8Array(b));
-        sm.attachFs(m.fs.base, m.fs.layers, m.fs.params);
+        sm.attachFs(m.fs.base, m.fs.layers, m.fs.params, m.fs.draft);
         baseline = new Set(sm.storeDigests());
         if (m.fs.storeUrl) {
           storeUrl = m.fs.storeUrl;

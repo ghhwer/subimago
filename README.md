@@ -131,6 +131,9 @@ view under its base. A recipe has networking unless you pass `--no-net`. There i
 every run does all the steps again. Two layers built separately on `alpine` cannot be stacked on
 each other; to get both, put the first one's digest on the second recipe's `FROM` line.
 
+The page does the same under **New layer**: choose what to build on, add files if you need any, and write
+the commands one per line, for example `RUN apk add --no-cache python3`.
+
 ### Layers that need a key
 
 A layer can hold a file with a placeholder, such as `key={{subimago:API_KEY}}`. Whoever runs the layer

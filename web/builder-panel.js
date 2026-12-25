@@ -1,8 +1,9 @@
-// <subimago-builder>: make a layer out of files, without a machine. What a layer needs a machine for (installing
-// packages, say) is done by booting one and committing.
+// <subimago-builder>: make a layer out of files, commands to run, or both.
 //
 // Set from outside:  store (the store listing), bases, suggested (digest to build on), busy, notice
-// Events (bubbling): layer-create {on, items} (see buildLayer in layers.js)
+// Call: log(line) for what the commands print, done(digest) when it is saved
+// Events (bubbling): layer-create {on, items, commands} (see buildLayer in layers.js, parseCommands in recipe.js),
+//                    layer-cancel
 
 import { fmtBytes, placeholders } from './layers.js';
 import { Panel, h, short } from './ui.js';
@@ -29,15 +30,29 @@ class BuilderPanel extends Panel {
   #open = null; // the item being edited
   #dest = '/root';
   #busy = false;
+  #commands = '';
+  // Kept from one render to the next, so output does not re-render the panel and the scroll position stays.
+  #log = h('pre', { id: 'log', role: 'log', hidden: true, style: 'max-height:20rem' });
+  #lines = [];
 
   set store(v) { this.#store = v ?? []; this.update(); }
   set bases(v) { this.#bases = v ?? []; this.update(); }
   /** What to build on, unless a layer has been started already. */
-  set suggested(d) { if (!this.#items.length && d) this.#on = d; this.update(); }
-  set busy(v) { this.#busy = v; this.update(); }
+  set suggested(d) { if (!this.#items.length && !this.#commands && !this.#busy && d) this.#on = d; this.update(); }
+  set busy(v) { this.#busy = v; if (v) { this.#lines = []; this.#log.hidden = true; } this.update(); }
+
+  log(line) {
+    const el = this.#log;
+    const follow = el.hidden || el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
+    el.hidden = false;
+    this.#lines.push(line);
+    if (this.#lines.length > 2000) this.#lines.splice(0, 500);
+    el.textContent = this.#lines.join('\n');
+    if (follow) el.scrollTop = el.scrollHeight;
+  }
 
   /** The layer was saved: start over, on top of it. */
-  done(digest) { this.#items = []; this.#open = null; this.#on = digest; this.update(); }
+  done(digest) { this.#items = []; this.#commands = ''; this.#open = null; this.#on = digest; this.update(); }
 
   /** What can be built on: bases, and layers whose own stack is known. */
   #states() {
@@ -73,18 +88,28 @@ class BuilderPanel extends Panel {
     if (!states.some((k) => k.digest === this.#on)) this.#on = states.find((k) => k.base)?.digest ?? states[0]?.digest ?? null;
     const name = (k) => this.#bases.find((b) => b.digest === k.digest)?.name ?? `layer ${short(k.digest)}, saved ${new Date(k.mtime * 1000).toLocaleString()}`;
     const upload = (label, dir) => h('label', { class: 'dim' }, `${label} `, h('input', { type: 'file', multiple: true, webkitdirectory: dir, onchange: (e) => this.#upload([...e.target.files]) }));
+    const create = h('button', { class: 'b', id: 'create', onclick: () => this.emit('layer-create', { on: this.#on, items: this.#items.map((it) => ({ ...it })), commands: this.#commands }) }, this.#busy ? 'Building…' : 'Create layer');
+    const ready = () => { create.disabled = this.#busy || !this.#on || !(this.#items.length || this.#commands.trim()); };
+    ready();
+    const commands = h('textarea', { id: 'commands', class: 'mono', rows: 4, spellcheck: 'false', placeholder: 'RUN apk add --no-cache python3', style: 'width:100%;margin-top:.4rem;resize:vertical', oninput: (e) => { this.#commands = e.target.value; ready(); } });
+    commands.value = this.#commands;
     return [
-      h('div', { class: 'dim', style: 'margin-bottom:.6rem' }, 'Make a layer from files. To install software instead, boot a machine, do it there and press “Commit layer”.'),
+      h('div', { class: 'dim', style: 'margin-bottom:.6rem' }, 'Make a layer from files, commands, or both.'),
       h('div', { class: 'row' }, h('label', { for: 'on' }, 'Build on'),
         h('select', { id: 'on', class: 'grow', onchange: (e) => { this.#on = e.target.value; } }, states.map((k) => h('option', { value: k.digest, selected: k.digest === this.#on }, `${'· '.repeat(k.chain?.length ?? 0)}${name(k)}`)))),
-      h('h4', {}, 'What the layer changes'),
-      this.#items.length ? this.#items.map((it) => this.#row(it)) : h('div', { class: 'dim' }, 'Nothing yet. Add a file.'),
+      h('h4', {}, 'Files'),
+      this.#items.length ? this.#items.map((it) => this.#row(it)) : h('div', { class: 'dim' }, 'None.'),
       h('div', { class: 'row', style: 'margin-top:.6rem' }, Object.keys(ICON).map((kind) => h('button', { class: 'b', 'data-new': kind, onclick: () => this.#new(kind) }, `${ICON[kind]} ${NAME[kind]}`))),
       h('div', { class: 'row', style: 'margin-top:.6rem' },
         h('label', {}, 'Upload into ', h('input', { class: 'mono', value: this.#dest, oninput: (e) => { this.#dest = e.target.value; } })),
         upload('files', false), upload('a folder', true)),
       h('div', { class: 'dim', style: 'margin:.8rem 0' }, 'A file can leave out a key: write ', h('span', { class: 'mono' }, '{{subimago:API_KEY}}'), ' in its place. Whoever boots the layer is asked for API_KEY; the server never gets it. Do not put the key itself in a layer: anyone who can read the store can read it.'),
-      h('button', { class: 'b', id: 'create', disabled: this.#busy || !this.#items.length || !this.#on, onclick: () => this.emit('layer-create', { on: this.#on, items: this.#items.map((it) => ({ ...it })) }) }, this.#busy ? 'Saving…' : 'Create layer'),
+      h('h4', {}, 'Commands'),
+      h('div', { class: 'dim' }, 'Run in a machine of their own after the files are in place, one per line, each in a new shell; the first that fails stops it. Installing packages needs a relay (Machine, Boot options). A file that asks for a key is added afterwards, so commands do not see it.'),
+      commands,
+      h('div', { class: 'row', style: 'margin-top:.6rem' }, create,
+        this.#busy && h('button', { class: 'b danger', id: 'cancel', onclick: () => this.emit('layer-cancel') }, 'Cancel')),
+      this.#log,
     ];
   }
 
