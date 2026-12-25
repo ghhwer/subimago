@@ -16,4 +16,4 @@ mod mmu;
 mod rvc;
 
 pub use bus::{Bus, BusError, Ram};
-pub use cpu::{Access, Cpu, Exception, Prv, Stats};
+pub use cpu::{Access, Cpu, Exception, Hart, Prv, Stats};

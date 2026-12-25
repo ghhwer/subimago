@@ -230,6 +230,11 @@ impl Gateway {
         !self.wire.tx.is_empty()
     }
 
+    /// Whether there is anything for the host to carry out.
+    pub fn has_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+
     /// Frames for the host to carry out (relay wire format). Drains them.
     pub fn take_commands(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.commands)

@@ -92,13 +92,15 @@ pub struct DtbConfig<'a> {
     pub virtio_net: bool,
     /// Randomness for the guest's pool, or empty.
     pub rng_seed: &'a [u8],
+    /// How many harts to describe (at least 1).
+    pub harts: usize,
 }
 
 fn hi(v: u64) -> u32 { (v >> 32) as u32 }
 fn lo(v: u64) -> u32 { v as u32 }
 
 pub fn build(c: &DtbConfig) -> Vec<u8> {
-    const INTC: u32 = 1;
+    const INTC: u32 = 0x10; // hart h's interrupt controller is INTC + h
     const PLIC: u32 = 2;
     let mut f = Fdt::default();
     f.begin("");
@@ -123,22 +125,24 @@ pub fn build(c: &DtbConfig) -> Vec<u8> {
     f.cells("#address-cells", &[1]);
     f.cells("#size-cells", &[0]);
     f.cells("timebase-frequency", &[c.timebase_hz]);
-    f.begin("cpu@0");
-    f.str("device_type", "cpu");
-    f.cells("reg", &[0]);
-    f.str("status", "okay");
-    f.str("compatible", "riscv");
-    f.str("riscv,isa", "rv64imafdc_zicsr_zifencei");
-    f.str("riscv,isa-base", "rv64i");
-    f.strs("riscv,isa-extensions", &["i", "m", "a", "f", "d", "c", "zicsr", "zifencei"]);
-    f.str("mmu-type", "riscv,sv39");
-    f.begin("interrupt-controller");
-    f.cells("#interrupt-cells", &[1]);
-    f.empty("interrupt-controller");
-    f.str("compatible", "riscv,cpu-intc");
-    f.cells("phandle", &[INTC]);
-    f.end();
-    f.end();
+    for h in 0..c.harts.max(1) as u32 {
+        f.begin(&format!("cpu@{h}"));
+        f.str("device_type", "cpu");
+        f.cells("reg", &[h]);
+        f.str("status", "okay");
+        f.str("compatible", "riscv");
+        f.str("riscv,isa", "rv64imafdc_zicsr_zifencei");
+        f.str("riscv,isa-base", "rv64i");
+        f.strs("riscv,isa-extensions", &["i", "m", "a", "f", "d", "c", "zicsr", "zifencei"]);
+        f.str("mmu-type", "riscv,sv39");
+        f.begin("interrupt-controller");
+        f.cells("#interrupt-cells", &[1]);
+        f.empty("interrupt-controller");
+        f.str("compatible", "riscv,cpu-intc");
+        f.cells("phandle", &[INTC + h]);
+        f.end();
+        f.end();
+    }
     f.end();
 
     f.begin("memory@80000000");
@@ -158,7 +162,8 @@ pub fn build(c: &DtbConfig) -> Vec<u8> {
     f.empty("interrupt-controller");
     f.cells("reg", &[0, PLIC_BASE as u32, 0, PLIC_SIZE as u32]);
     f.cells("riscv,ndev", &[31]);
-    f.cells("interrupts-extended", &[INTC, 11, INTC, 9]);
+    let ext: Vec<u32> = (0..c.harts.max(1) as u32).flat_map(|h| [INTC + h, 11, INTC + h, 9]).collect();
+    f.cells("interrupts-extended", &ext);
     f.cells("phandle", &[PLIC]);
     f.end();
 
@@ -231,7 +236,7 @@ mod tests {
 
     #[test]
     fn device_tree_roundtrips() {
-        let dtb = build(&DtbConfig { ram_size: 256 << 20, cmdline: "console=ttyS0", initrd: Some((0x8800_0000, 0x8810_0000)), timebase_hz: 10_000_000, virtio_9p: true, virtio_net: true, rng_seed: &[7; 32] });
+        let dtb = build(&DtbConfig { ram_size: 256 << 20, cmdline: "console=ttyS0", initrd: Some((0x8800_0000, 0x8810_0000)), timebase_hz: 10_000_000, virtio_9p: true, virtio_net: true, rng_seed: &[7; 32], harts: 1 });
         assert_eq!(be(&dtb, 0), 0xd00d_feed);
         assert_eq!(be(&dtb, 4) as usize, dtb.len(), "totalsize matches");
         let p = props(&dtb);

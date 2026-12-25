@@ -1,8 +1,8 @@
-//! SiFive-style PLIC with 31 sources and 2 contexts (hart 0: M = 0, S = 1).
+//! SiFive-style PLIC with 31 sources and 2 contexts per hart (hart h: M = 2h, S = 2h + 1).
 //! Sources are level-triggered; a claimed source is masked until completed.
 
 pub const SOURCES: usize = 32;
-pub const CONTEXTS: usize = 2;
+pub const CONTEXTS: usize = 2 * crate::clint::MAX_HARTS;
 
 #[derive(Default)]
 pub struct Plic {
@@ -46,11 +46,11 @@ impl Plic {
         match off {
             0x0..=0x7f => self.priority[(off / 4) as usize] as u64,
             0x1000 => self.pending() as u64,
-            0x2000..=0x20ff => {
+            0x2000..=0x3fff => {
                 let ctx = ((off - 0x2000) / 0x80) as usize;
                 if ctx < CONTEXTS && (off - 0x2000) % 0x80 == 0 { self.enable[ctx] as u64 } else { 0 }
             }
-            0x20_0000..=0x20_1fff => {
+            0x20_0000..=0x3f_ffff => {
                 let ctx = ((off - 0x20_0000) / 0x1000) as usize;
                 if ctx >= CONTEXTS {
                     return 0;
@@ -75,13 +75,13 @@ impl Plic {
         let v = v as u32;
         match off {
             0x4..=0x7f => self.priority[(off / 4) as usize] = v & 7,
-            0x2000..=0x20ff => {
+            0x2000..=0x3fff => {
                 let ctx = ((off - 0x2000) / 0x80) as usize;
                 if ctx < CONTEXTS && (off - 0x2000) % 0x80 == 0 {
                     self.enable[ctx] = v & !1;
                 }
             }
-            0x20_0000..=0x20_1fff => {
+            0x20_0000..=0x3f_ffff => {
                 let ctx = ((off - 0x20_0000) / 0x1000) as usize;
                 if ctx >= CONTEXTS {
                     return;

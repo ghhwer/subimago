@@ -78,6 +78,8 @@ pub struct Cpu<B: Bus> {
     pub csr: Csr,
     pub bus: B,
     pub(crate) reservation: Option<u64>,
+    /// What the load-reserved read: a store-conditional on a shared bus succeeds if memory still holds it.
+    pub(crate) reservation_val: u64,
     pub(crate) tlb: Box<crate::mmu::Tlb>,
     pub(crate) blocks: crate::block::BlockCache,
     pub(crate) jit: crate::jit::Jit,
@@ -93,18 +95,75 @@ pub struct Cpu<B: Bus> {
     pub(crate) instret_written: bool,
 }
 
+/// The state that belongs to one hart. A machine with several harts interleaves them on one
+/// [`Cpu`] by swapping a `Hart` in and out ([`Cpu::swap_hart`]): the bus, the decoded-block
+/// cache and compiled code are shared, as they are keyed by physical address.
+pub struct Hart {
+    pub regs: [u64; 33],
+    pub fregs: [u64; 32],
+    pub pc: u64,
+    pub prv: Prv,
+    pub csr: Csr,
+    pub(crate) reservation: Option<u64>,
+    pub(crate) reservation_val: u64,
+    pub(crate) tlb: Box<crate::mmu::Tlb>,
+    pub wfi: bool,
+}
+
+impl Hart {
+    pub fn new(hartid: u64) -> Self {
+        let csr = Csr { hartid, ..Csr::default() };
+        Self { regs: [0; 33], fregs: [0; 32], pc: 0, prv: Prv::M, csr, reservation: None, reservation_val: 0, tlb: crate::mmu::Tlb::new(), wfi: false }
+    }
+
+    /// Forget cached translations (a remote `sfence.vma`).
+    pub fn flush_tlb(&mut self) {
+        self.tlb.flush();
+    }
+
+    /// Whether this hart sits between the load and the store of an LR/SC pair.
+    pub fn reserved(&self) -> bool {
+        self.reservation.is_some()
+    }
+}
+
 fn sext32(v: u32) -> u64 {
     v as i32 as i64 as u64
 }
 
 impl<B: Bus> Cpu<B> {
     pub fn new(bus: B, pc: u64) -> Self {
-        Self { regs: [0; 33], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), jit: crate::jit::Jit::new(), stats: Stats::default(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
+        Self { regs: [0; 33], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, reservation_val: 0, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), jit: crate::jit::Jit::new(), stats: Stats::default(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
+    }
+
+    /// Exchange the running hart with `h`.
+    pub fn swap_hart(&mut self, h: &mut Hart) {
+        std::mem::swap(&mut self.regs, &mut h.regs);
+        std::mem::swap(&mut self.fregs, &mut h.fregs);
+        std::mem::swap(&mut self.pc, &mut h.pc);
+        std::mem::swap(&mut self.prv, &mut h.prv);
+        std::mem::swap(&mut self.csr, &mut h.csr);
+        std::mem::swap(&mut self.reservation, &mut h.reservation);
+        std::mem::swap(&mut self.reservation_val, &mut h.reservation_val);
+        std::mem::swap(&mut self.tlb, &mut h.tlb);
+        std::mem::swap(&mut self.wfi, &mut h.wfi);
+    }
+
+    /// Whether the running hart sits between the load and the store of an LR/SC pair.
+    pub fn reserved(&self) -> bool {
+        self.reservation.is_some()
     }
 
     /// Telemetry for an embedder. `blocks_valid`, `blocks_compiled` and `block_cache_bytes`.
     pub fn block_cache_usage(&self) -> (usize, usize, usize) {
         self.blocks.usage()
+    }
+
+    /// Forget this hart's cached translations and its LR reservation (it is being reset).
+    pub fn flush_tlb_local(&mut self) {
+        self.tlb.flush();
+        self.reservation = None;
+        self.wfi = false;
     }
 
     /// Drop all cached translations (an embedder acting as firmware needs this for SBI fences).
@@ -506,13 +565,21 @@ impl<B: Bus> Cpu<B> {
                 let pa = self.translate(addr, Access::Load)?;
                 let v = self.bus.load(pa, size).map_err(|_| Exception::new(CAUSE_LOAD_ACCESS, addr))?;
                 self.reservation = Some(pa);
+                self.reservation_val = v;
                 self.set(rd, ext(v));
             }
             0x03 => {
                 let pa = self.translate(addr, Access::Store)?;
                 if self.reservation == Some(pa) {
-                    self.bus.store(pa, size, b).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?;
-                    self.set(rd, 0);
+                    let ok = if self.bus.shared() {
+                        // Other harts may have stored since the load-reserved: it holds if memory is unchanged.
+                        let (old, new) = (self.reservation_val, if size == 4 { b & 0xffff_ffff } else { b });
+                        self.bus.cas(pa, size, old, new).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?.is_ok()
+                    } else {
+                        self.bus.store(pa, size, b).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?;
+                        true
+                    };
+                    self.set(rd, !ok as u64);
                 } else {
                     self.set(rd, 1);
                 }
@@ -520,21 +587,31 @@ impl<B: Bus> Cpu<B> {
             }
             0x00 | 0x01 | 0x04 | 0x08 | 0x0c | 0x10 | 0x14 | 0x18 | 0x1c => {
                 let pa = self.translate(addr, Access::Store)?;
-                let old = self.bus.load(pa, size).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?;
-                let (so, sb) = if size == 4 { (old as i32 as i64, b as i32 as i64) } else { (old as i64, b as i64) };
-                let (uo, ub) = if size == 4 { (old as u32 as u64, b as u32 as u64) } else { (old, b) };
-                let new = match f5 {
-                    0x01 => b,
-                    0x00 => old.wrapping_add(b),
-                    0x04 => old ^ b,
-                    0x0c => old & b,
-                    0x08 => old | b,
-                    0x10 => if so < sb { old } else { b },
-                    0x14 => if so > sb { old } else { b },
-                    0x18 => if uo < ub { old } else { b },
-                    _ => if uo > ub { old } else { b },
+                let shared = self.bus.shared();
+                let old = loop {
+                    let old = self.bus.load(pa, size).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?;
+                    let (so, sb) = if size == 4 { (old as i32 as i64, b as i32 as i64) } else { (old as i64, b as i64) };
+                    let (uo, ub) = if size == 4 { (old as u32 as u64, b as u32 as u64) } else { (old, b) };
+                    let new = match f5 {
+                        0x01 => b,
+                        0x00 => old.wrapping_add(b),
+                        0x04 => old ^ b,
+                        0x0c => old & b,
+                        0x08 => old | b,
+                        0x10 => if so < sb { old } else { b },
+                        0x14 => if so > sb { old } else { b },
+                        0x18 => if uo < ub { old } else { b },
+                        _ => if uo > ub { old } else { b },
+                    };
+                    if !shared {
+                        self.bus.store(pa, size, new).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?;
+                        break old;
+                    }
+                    let new = if size == 4 { new & 0xffff_ffff } else { new };
+                    if self.bus.cas(pa, size, old, new).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?.is_ok() {
+                        break old;
+                    }
                 };
-                self.bus.store(pa, size, new).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?;
                 self.set(rd, ext(old));
             }
             _ => return Err(illegal),

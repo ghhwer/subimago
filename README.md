@@ -86,6 +86,10 @@ Downloads and build output go under `image/cache/`.
 
 To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
+`subimago run` gives the guest one CPU core. `--harts N` gives it up to 16 that take turns on one
+thread (repeatable, no faster); add `--threads` to run each on its own thread. The page uses one
+core for now. See [docs/SMP.md](docs/SMP.md).
+
 `make help` lists every target.
 
 ### Networking

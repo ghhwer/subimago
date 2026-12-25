@@ -1111,8 +1111,14 @@ pub(crate) fn compile(blocks: &[(u64, Vec<Op>)], off: &Offsets, chain: bool) -> 
     im.extend_from_slice(&[0x00, 5]);
     name(&mut im, "env");
     name(&mut im, "memory");
-    // memory limits: flag 0x04 = 64-bit memory, min 1 page
-    im.extend_from_slice(&[0x02, if g.mem64 { 0x04 } else { 0x00 }, 1]);
+    // memory limits: flag 0x04 = 64-bit memory, min 1 page. A build with threads has shared memory,
+    // which the import must say so too (and give a maximum).
+    if cfg!(target_feature = "atomics") {
+        im.extend_from_slice(&[0x02, if g.mem64 { 0x07 } else { 0x03 }, 1]);
+        uleb(&mut im, 65536);
+    } else {
+        im.extend_from_slice(&[0x02, if g.mem64 { 0x04 } else { 0x00 }, 1]);
+    }
     if chain {
         // the emulator's own function table (64-bit indices in the wasm64 build), for tail calls
         name(&mut im, "env");
@@ -1156,6 +1162,11 @@ use crate::cpu::Cpu;
 impl<B: Bus> Cpu<B> {
     /// Turn the JIT on. `base` is the first function-table slot the host reserved
     /// for compiled blocks (`BLOCKS` of them). Only meaningful on wasm (32- or 64-bit).
+    /// Whether compiled code is on.
+    pub fn jit_enabled(&self) -> bool {
+        self.jit.enabled
+    }
+
     pub fn jit_enable(&mut self, base: usize) {
         self.jit.enabled = cfg!(any(target_arch = "wasm32", target_arch = "wasm64", all(target_arch = "x86_64", target_os = "linux")));
         self.jit.base = base;

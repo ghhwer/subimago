@@ -47,18 +47,21 @@ const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(''
 const unhex = (s) => Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16));
 
 export class Subimago {
-  /** @param {BufferSource | Response | string} source wasm bytes, a fetch Response, or a URL */
-  static async load(source) {
+  /**
+   * @param {BufferSource | Response | string} source wasm bytes, a fetch Response, or a URL
+   * @param {WebAssembly.Imports} [imports] none for the ordinary module; the build with threads imports its shared memory
+   */
+  static async load(source, imports = {}) {
     let bytes = source;
     if (typeof source === 'string') bytes = await fetch(source);
     if (typeof Response !== 'undefined' && bytes instanceof Response) bytes = await bytes.arrayBuffer();
-    const { instance } = await WebAssembly.instantiate(bytes, {});
-    return new Subimago(instance.exports);
+    const { instance } = await WebAssembly.instantiate(bytes, imports);
+    return new Subimago(instance.exports, imports.env?.memory);
   }
 
-  constructor(exports) {
-    this.raw = exports; // untouched exports (memory, the function table, helpers other modules import)
-    this.x = adapt(exports);
+  constructor(exports, memory) {
+    this.raw = memory && !exports.memory ? { ...exports, memory } : exports; // untouched exports (memory, the function table, helpers other modules import)
+    this.x = adapt(this.raw);
     this.jit = null;
   }
 
@@ -130,12 +133,14 @@ export class Subimago {
   }
 
   /**
-   * @param {{ramMib?: number, sbi?: boolean, fastForward?: boolean}} [o]
+   * @param {{ramMib?: number, sbi?: boolean, fastForward?: boolean, harts?: number, quantum?: number}} [o]
    *   sbi: S-mode guest (Linux). fastForward: skip idle time instantly (tests); false: run() returns
    *   'sleep' and the host waits sleepTicks / TICKS_PER_MS milliseconds, then calls skipTime().
+   *   harts: how many cores the guest sees (1 to 16); they take turns on this thread, `quantum` instructions at a time.
    */
-  create({ ramMib = 256, sbi = true, fastForward = true } = {}) {
-    this._check(this.x.sm_create(ramMib, sbi ? 1 : 0, fastForward ? 1 : 0));
+  create({ ramMib = 256, sbi = true, fastForward = true, harts = 1, quantum = 0 } = {}) {
+    if (harts > 1 || quantum) this._check(this.x.sm_create_smp(ramMib, sbi ? 1 : 0, fastForward ? 1 : 0, harts, quantum));
+    else this._check(this.x.sm_create(ramMib, sbi ? 1 : 0, fastForward ? 1 : 0));
     return this;
   }
 
@@ -313,4 +318,7 @@ export class Subimago {
   }
 
   get instret() { return Number(this.x.sm_instret()); }
+
+  /** Guest time in milliseconds. */
+  get nowMs() { return Number(this.x.sm_now()) / TICKS_PER_MS; }
 }

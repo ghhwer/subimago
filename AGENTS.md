@@ -11,7 +11,7 @@ filesystem and the relay.
 |---|---|
 | `make check` | fast type-check |
 | `make test` | everything |
-| `make test-rust` / `test-web` / `test-relay` | one part |
+| `make test-rust` / `test-web` / `test-relay` / `test-threads` | one part |
 | `make web` | rebuild the wasm modules the page serves |
 | `make bench` | time guest workloads in wasm (builds the Python and Node layers first) |
 
@@ -29,11 +29,11 @@ Check the skip count before saying something is tested.
 |---|---|
 | `make fetch-isa` | official RISC-V ISA tests |
 | `make baremetal` | machine tests, JIT loop test |
-| `make linux` | Linux boot and JIT lock-step tests |
+| `make linux` | Linux boot, JIT lock-step and threaded wasm tests |
 | `make linux layer web` | guest networking test (`tests/net.test.mjs`) |
 | `make layer` | layered filesystem tests |
 | `npm i --no-save jsdom` | page tests (`tests/page.test.mjs`) |
-| `rustup component add rust-src` | wasm64 build and tests |
+| `rustup component add rust-src` | wasm64 and threaded wasm builds and tests |
 
 The page tests stub the Worker and the terminal. A change to the page's looks or to
 `web/worker.js` still needs a real browser.

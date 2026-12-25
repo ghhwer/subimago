@@ -238,7 +238,7 @@ the JavaScript API and the CLI.
 | Setting | Today | What it takes |
 |---|---|---|
 | **Memory** | settable in the CLI (`--mem`) and the JavaScript API (`ramMib`); the page always uses 256 MiB; above 4 GiB needs the wasm64 build | a control on the page, and sensible bounds checked against what the browser will allocate |
-| **Core count** | one hart | SMP, see below |
+| **Core count** | 1 to 16 in the CLI (`--harts`, `--threads`) and the JavaScript API (`harts`, interleaved); the page always uses one | a control on the page, and a Worker per hart for real parallelism there |
 | **Max MIPS** | none: the machine runs as fast as the host allows | the host pacing `run()` slices against a budget per unit of real time |
 
 **Max MIPS** is for keeping many instances from starving each other and the page.
@@ -246,18 +246,13 @@ It should limit how fast a machine runs, not change what it computes. Guest time
 is derived from instructions retired (with idle time supplied by the host), so a
 throttled guest would see its clock run slow unless the pacing accounts for it.
 
-**Multi-core** is the large one. Open points:
+**Multi-core** is built in two forms (docs/SMP.md): harts interleaved on one host thread,
+which is deterministic and the default, and a thread per hart, which is faster but not
+deterministic. Lock-step testing relies on the first, so it stays. What is left:
 
-- Harts need their own registers, CSRs, TLB and interrupt state, plus IPIs, SBI
-  hart start/stop, remote fences, and LR/SC and AMOs that are correct across harts.
-- The first step could be several harts interleaved on one host thread. That keeps
-  runs deterministic and tests the guest-visible behaviour, but adds no speed.
-- Real parallelism needs wasm threads and shared memory, so the page must be served
-  cross-origin isolated (COOP/COEP headers). It also means shared block caches, a
-  JIT table per worker, locked devices and a weaker-than-sequential memory model to
-  get right.
-- Lock-step testing relies on determinism, so a deterministic single-thread mode
-  should stay.
+- The page starts one hart. It needs a control and, for threads, a Worker per hart running
+  the shared-memory module (`make web-threads`).
+- Threaded harts have no automated test with the 9p filesystem or networking.
 
 ## Why our own core
 
@@ -275,5 +270,3 @@ few thousand lines; the existing ones remain useful as test oracles.
   boot time once it boots.
 - Relay deployment: who runs it for users of a hosted page? Self-hosted
   only for now.
-- SMP/threads: single hart until phase 6. Whether the first multi-core version is
-  interleaved or threaded is open (see "Machine size and limits").

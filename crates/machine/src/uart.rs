@@ -30,6 +30,11 @@ impl Uart {
         self.rx.pop_front()
     }
 
+    /// Console output waiting for the host.
+    pub fn has_output(&self) -> bool {
+        !self.tx.is_empty()
+    }
+
     pub fn take_tx(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.tx)
     }
