@@ -79,7 +79,7 @@ linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initra
 layer: ## Package the guest userland as a content-addressed base layer + the 9p-root initramfs (needs `make linux`)
 	scripts/build-layer.sh
 
-image/cache/linux/%.digest: recipes/%.recipe
+image/cache/linux/%.digest: recipes/example_%.recipe
 	$(CARGO) run --release -p subimago-cli -- build $< > $@.tmp && mv $@.tmp $@
 
 bench: web image/cache/linux/python.digest image/cache/linux/node.digest ## Time guest workloads in the wasm build (BENCH_ARGS, see scripts/bench.mjs)
