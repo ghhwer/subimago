@@ -4,7 +4,7 @@ NODE  ?= node
 RELAY_ARGS ?=
 
 
-.PHONY: help build wasm web web-threads serve test-web bench test test-rust test-relay isa fetch-isa baremetal linux layer boot relay check fmt clean distclean
+.PHONY: help build wasm web web-threads serve test-web test-threads bench test test-rust test-relay isa fetch-isa baremetal linux layer boot relay check fmt clean distclean
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z_-]+:.*## /{printf "  \033[1m%-12s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -15,7 +15,7 @@ build: ## Build all crates (native, debug)
 wasm: ## Build the CPU core for wasm32 (release)
 	$(CARGO) build -p subimago-core --target wasm32-unknown-unknown --release
 
-test: test-rust test-relay test-web ## Everything: unit tests, relay e2e, plus official ISA and bare-metal tests when built
+test: test-rust test-relay test-web test-threads ## Everything: unit tests, relay e2e, plus official ISA and bare-metal tests when built
 
 test-rust: ## Rust unit + integration tests
 	$(CARGO) test --workspace
@@ -67,6 +67,9 @@ test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), lay
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
 	$(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
 	@if $(WASM64); then WASM_TARGET=wasm64-unknown-unknown $(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs; else echo "note: skipped the wasm64 tests (needs the rust-src component)"; fi
+
+test-threads: ## Linux with a Worker per hart on the shared-memory wasm build (needs rust-src and `make linux`)
+	@if $(MAKE) web-threads; then $(NODE) --test tests/threads-wasm.test.mjs; else echo "note: skipped the threaded wasm test (needs the rust-src component)"; fi
 
 linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initramfs (needs fetch-isa; ~150 MB download, ~10+ min)
 	scripts/build-rootfs.sh

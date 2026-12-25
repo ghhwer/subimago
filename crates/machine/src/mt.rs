@@ -177,6 +177,8 @@ pub struct Shared {
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     ipt: u64,
     sbi: bool,
+    /// Whether the threads compile hot blocks (wasm: each hart's Worker decides, see `jit_enable`).
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     jit: bool,
     slice: u64,
     stop: Mutex<Option<Stop>>,
