@@ -230,7 +230,9 @@ T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:AP
   the machine running, so the file in the way can be removed. In the CLI a commit happens as the machine
   goes away, so a refused one loses the session.
 
-Not yet: recipes that make templates.
+- **In a recipe**, `TEMPLATE src /dest` lines come last. The files are checked before the machine boots and go
+  into the manifest at the commit (`Vfs::commit_with`), over whatever the commands left at those paths, so
+  building needs no value. Missing folders on the way are added.
 
 ## Making layers in the page
 

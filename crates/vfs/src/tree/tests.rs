@@ -556,3 +556,67 @@ fn deleting_a_template_commits() {
     let r = Vfs::mount_with(st, &base, &[l, l2], key(KEY), Quota::default(), Limits::default()).unwrap();
     assert_eq!(walk(&r, "etc/app.conf"), Err(ENOENT));
 }
+
+fn template(path: &str, text: &str) -> TemplateFile {
+    TemplateFile { path: path.into(), mode: 0o600, text: text.into() }
+}
+
+#[test]
+fn a_commit_can_add_templates() {
+    let (st, mut v) = setup();
+    let base = *v.layers().0;
+    let root = walk(&v, "").unwrap();
+    // A directory of the base with something in it, deleted by the guest; and a file the template replaces.
+    let old = v.mkdir(root, b"old", 0o755, 0, 0).unwrap();
+    v.create(old, b"hidden", 0o644, 0, 0).unwrap();
+    let l1 = v.commit().unwrap().unwrap();
+    let old = walk(&v, "old").unwrap();
+    v.remove(old, b"hidden", false).unwrap();
+    v.remove(root, b"old", true).unwrap();
+    let f = v.create(root, b"conf", 0o644, 0, 0).unwrap();
+    v.write(f, 0, b"default").unwrap();
+
+    let list = [template("conf", "k={{subimago:API_KEY}}"), template("old/sub/a", "a={{subimago:API_KEY}}"), template("old/sub/b", "b={{subimago:API_KEY}}")];
+    assert_eq!(v.check_templates(&list).unwrap(), ["API_KEY"]);
+    let l2 = v.commit_with(&list).unwrap().unwrap();
+    assert_eq!(cat(&v, "conf"), "default", "the running guest does not see them");
+    let r = Vfs::mount_with(st.clone(), &base, &[l1, l2], key(KEY), Quota::default(), Limits::default()).unwrap();
+    let k = std::str::from_utf8(KEY).unwrap();
+    assert_eq!([cat(&r, "conf"), cat(&r, "old/sub/a"), cat(&r, "old/sub/b")], [format!("k={k}"), format!("a={k}"), format!("b={k}")]);
+    assert_eq!(walk(&r, "old/hidden"), Err(ENOENT), "what was deleted stays deleted");
+    assert_eq!(r.getattr(walk(&r, "conf").unwrap()).unwrap().mode & 0o7777, 0o600);
+    assert!(crate::check::check_stack(&*st, &base, &[l1, l2], &Limits::default()).ok());
+    assert_clean(&st);
+}
+
+#[test]
+fn a_template_alone_is_a_change() {
+    let (st, mut v) = setup();
+    let base = *v.layers().0;
+    let l = v.commit_with(&[template("new/conf", "{{subimago:API_KEY}}")]).unwrap().unwrap();
+    let r = Vfs::mount_with(st, &base, &[l], key(b"x"), Quota::default(), Limits::default()).unwrap();
+    assert_eq!(cat(&r, "new/conf"), "x");
+}
+
+#[test]
+fn templates_that_cannot_be_added_are_refused() {
+    let ok = "{{subimago:B}}";
+    let (st, _, _, mut v) = templated();
+    let before = st.len();
+    for (what, list) in [
+        ("no placeholder", vec![template("a", "plain")]),
+        ("bad placeholder", vec![template("a", "{{subimago:a b}}")]),
+        ("too large", vec![template("a", &format!("{ok}{}", " ".repeat(1 << 20)))]),
+        ("holds a value", vec![template("a", &format!("{ok} {}", std::str::from_utf8(KEY).unwrap()))]),
+        ("is a directory", vec![template("etc", ok)]),
+        ("under a file", vec![template("etc/app.conf/x", ok)]),
+        ("twice", vec![template("a", ok), template("a", ok)]),
+        ("under another", vec![template("a", ok), template("a/b", ok)]),
+        ("bad path", vec![template("etc//x", ok)]),
+        ("no path", vec![template("", ok)]),
+    ] {
+        let e = v.commit_with(&list).expect_err(what);
+        assert!(!key(KEY).found_in(e.as_bytes()), "{what}: the message shows the key");
+    }
+    assert_eq!(st.len(), before, "nothing may be written");
+}

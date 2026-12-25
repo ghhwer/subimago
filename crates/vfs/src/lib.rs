@@ -9,6 +9,6 @@ pub mod tree;
 
 pub use layer::{hex, parse_hex, Digest, DirStore, Limits, Manifest, MemStore, Store};
 pub use template::Params;
-pub use tree::{Quota, Vfs};
+pub use tree::{Quota, TemplateFile, Vfs};
 pub mod p9;
 pub use p9::P9Server;

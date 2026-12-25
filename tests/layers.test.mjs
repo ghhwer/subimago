@@ -173,7 +173,7 @@ test('a layer made in the page is one the Rust validator accepts, with its folde
 test('commands are read like the RUN lines of a recipe', () => {
   assert.deepEqual(parseCommands('# tools\nRUN apk add \\\n  python3\n\n  ls -l\n'), ['apk add python3', 'ls -l']);
   assert.deepEqual(parseCommands(' \n'), []);
-  for (const [text, why] of [['FROM alpine', /Build on/], ['COPY a /a', /add the files/], ['ENV A=1', /only RUN/], ['RUN', /needs a command/], ['ls \\', /last command/], ['x'.repeat(4001), /too long/]]) assert.throws(() => parseCommands(text), why);
+  for (const [text, why] of [['FROM alpine', /Build on/], ['COPY a /a', /add the files/], ['TEMPLATE a /a', /add the file above/], ['ENV A=1', /only RUN/], ['RUN', /needs a command/], ['ls \\', /last command/], ['x'.repeat(4001), /too long/]]) assert.throws(() => parseCommands(text), why);
   assert.equal(plain('10%\r\x1b[32m100%\x1b[0m done\r'), '100% done');
   assert.equal(plain('\x1b7 10% ##\x1b8\x1b[0K\x1b7 11% ##\x1b8\x1b[0K(1/2) Installing x\r'), '(1/2) Installing x', 'as apk does it');
   assert.equal(plain('\r'), '');
