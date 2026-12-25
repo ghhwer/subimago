@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use subimago_machine::net::{NetConfig, Policy};
-use subimago_machine::vfs::{Digest, Limits, MemStore, Quota, Store, Vfs};
+use subimago_machine::vfs::{Digest, Limits, MemStore, Params, Quota, Store, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 #[cfg(not(target_feature = "atomics"))]
 use subimago_machine::{Cpu, Soc};
@@ -29,6 +29,8 @@ struct State {
     sleep_ticks: u64,
     /// Layer blobs (manifests and chunks) the guest filesystem is built from.
     store: Rc<MemStore>,
+    /// Values for the templates of the next `sm_attach_fs`, which takes them.
+    params: Params,
     /// Scratch for values handed back to JS: a digest, a blob, a digest list.
     ret: Vec<u8>,
 }
@@ -472,6 +474,22 @@ pub extern "C" fn sm_store_list() -> u64 {
     })
 }
 
+/// Give a value for a parameter the layers' templates need. Call before `sm_attach_fs`.
+///
+/// # Safety
+/// Both pointers must be valid for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn sm_fs_param(name: u64, name_len: u64, value: u64, value_len: u64) -> i64 {
+    let (name, value) = (String::from_utf8_lossy(bytes(name, name_len)), bytes(value, value_len).to_vec());
+    with(|st| match st.params.insert(&name, value) {
+        Ok(()) => 0,
+        Err(e) => {
+            st.params = Params::default(); // the caller starts over
+            fail(st, e)
+        }
+    })
+}
+
 /// Mount `base` plus `n` layers (bottom to top) from the store and attach them to
 /// the machine as the 9p share tagged `root`. Call after `sm_create`, before booting.
 ///
@@ -481,8 +499,9 @@ pub extern "C" fn sm_store_list() -> u64 {
 pub unsafe extern "C" fn sm_attach_fs(base: u64, layers: u64, n: u64) -> i64 {
     let (base, layers) = (digests(base, 1)[0], digests(layers, n));
     with(|st| {
+        let params = std::mem::take(&mut st.params);
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
-        match Vfs::mount(st.store.clone(), &base, &layers, Quota::default(), Limits::default()) {
+        match Vfs::mount_with(st.store.clone(), &base, &layers, params, Quota::default(), Limits::default()) {
             Ok(fs) => {
                 m.attach_fs("root", fs);
                 0

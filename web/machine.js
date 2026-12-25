@@ -250,8 +250,13 @@ export class Subimago {
     return Array.from({ length: n }, (_, i) => hex(all.subarray(i * 32, i * 32 + 32)));
   }
 
-  /** Mount base + layers (hex digests, bottom to top) as the guest's 9p root. Call before bootLinux. */
-  attachFs(base, layers = []) {
+  /** Mount base + layers (hex digests, bottom to top) as the guest's 9p root. Call before bootLinux.
+   *  `params`: { NAME: string | Uint8Array } for the layers' templates, whose chunks must be in the store by now. */
+  attachFs(base, layers = [], params = {}) {
+    for (const [name, value] of Object.entries(params)) {
+      this._with(enc.encode(name), (np, nl) =>
+        this._with(typeof value === 'string' ? enc.encode(value) : value, (vp, vl) => this._check(this.x.sm_fs_param(np, nl, vp, vl))));
+    }
     this._with(unhex(base), (bp) =>
       this._with(unhex(layers.join('')), (lp) => this._check(this.x.sm_attach_fs(bp, lp, layers.length))));
   }

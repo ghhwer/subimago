@@ -8,7 +8,7 @@
 // Events (bubbling): layer-delete {digest}, refresh-known
 
 import { parseManifest, mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode, dependencyTree } from './layers.js';
-import { Panel, h, nest, colorOf, short } from './ui.js';
+import { Panel, h, nest, needs, colorOf, short } from './ui.js';
 
 class CatalogPanel extends Panel {
   #tab = 'layers';
@@ -93,6 +93,7 @@ class CatalogPanel extends Panel {
         h('div', { class: 'row' },
           k.base && h('span', { class: 'chip lock' }, '🔒 base · protected'),
           base && h('b', {}, base.name),
+          needs(k.params),
           k.corrupt && h('span', { class: 'chip err' }, 'corrupt'),
           h('span', { class: 'grow' }),
           h('button', { class: 'b', title: 'copy digest', onclick: () => navigator.clipboard?.writeText(k.digest) }, 'copy'),
@@ -197,7 +198,7 @@ class CatalogPanel extends Panel {
     if (!r) return null;
     const e = r.entry;
     const head = h('div', { style: 'margin-top:.6rem' }, h('b', { class: 'mono' }, r.path),
-      h('div', { class: 'dim' }, `${e.type} · ${fmtMode(e.type, e.mode)} · uid ${e.uid} gid ${e.gid} · from layer ${r.layer}`, e.type === 'file' ? ` · ${fmtBytes(e.size)} in ${e.chunks.length} chunk(s)` : ''));
+      h('div', { class: 'dim' }, `${e.template ? 'template, shown with its placeholders' : e.type} · ${fmtMode(e.type, e.mode)} · uid ${e.uid} gid ${e.gid} · from layer ${r.layer}`, e.type === 'file' ? ` · ${fmtBytes(e.size)} in ${e.chunks.length} chunk(s)` : ''));
     let body = null;
     if (e.type === 'link') body = h('pre', {}, `→ ${e.target}`);
     else if (e.type === 'file' && !e.chunks.length) body = h('pre', {}, '(empty file)');

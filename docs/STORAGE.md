@@ -55,7 +55,9 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
 - **Health**: one indicator for the catalog, the layer store and the relay.
 
 - **Template layers**: a public layer can hold files with placeholders that whoever mounts it fills in;
-  the values never reach the store. In the CLI only so far, see "Template layers".
+  the values never reach the store. See "Template layers".
+- **Making layers in the page**: the *New layer* view (`<subimago-builder>`) builds one from typed or
+  uploaded files on top of any saved state, see "Layers from files".
 
 Not yet (deliberately):
 
@@ -208,7 +210,27 @@ T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:AP
 - **The guest can read the values**, and so can every program in the stack. Give keys only to layers you
   trust, and limit the network (`--net-allow-ports`) if the guest has one.
 
-Not yet: the page (it says which values are missing and does not boot), and recipes that make templates.
+- **In the page**, fields for the values appear above the boot button when the chosen stack needs any.
+  They stay in the page's memory: not in localStorage, and not in any request. A refused commit leaves
+  the machine running, so the file in the way can be removed. In the CLI a commit happens as the machine
+  goes away, so a refused one loses the session.
+
+Not yet: recipes that make templates.
+
+## Layers from files
+
+The *New layer* view makes a layer without a machine: files (typed or uploaded), folders, links and
+deletions, on top of a base or a saved state. `buildLayer` in `web/layers.js` writes the manifest:
+
+- `built_on` is the chosen stack, so the layer shows up under it.
+- Folders missing on the way to a file are added; which ones exist is read from the stack's manifests, so
+  the mode of an existing folder (`/root` is 700) is not touched.
+- Everything belongs to root, with time 0, so the same files give the same digest.
+- Paths under `/tmp`, `/run`, `/dev`, `/proc` and `/sys` are refused: the guest mounts over them.
+- A file with a `{{subimago:NAME}}` placeholder becomes a template unless told otherwise.
+
+The Rust validator checks the result before anything is uploaded. Installing software needs a machine:
+boot one and commit, or use a recipe.
 
 ## Scope
 

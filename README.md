@@ -141,7 +141,11 @@ subimago layer build mylayer --store STORE --template etc/app.conf   # prints th
 API_KEY=... subimago run ... --layer DIGEST --param API_KEY          # or --param API_KEY=@file
 ```
 
-Saving a session is refused if it would put the value in a layer. The page cannot supply values yet.
+In the page, make such a layer under **New layer**: write the file with its placeholder, press **Create
+layer**, then **Select it in Machine**. The page asks for the value above **Boot Linux** and keeps it in
+memory only.
+
+Saving a session is refused if it would put the value in a layer.
 See [docs/STORAGE.md](docs/STORAGE.md#template-layers).
 
 ### Page options

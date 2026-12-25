@@ -1,7 +1,8 @@
 import { Subimago, hasMemory64 } from './machine.js';
-import { parseManifest, applyDataChecks, sha256hex, compatibleStack } from './layers.js';
+import { parseManifest, applyDataChecks, sha256hex, compatibleStack, mergeStack, buildLayer, stackId } from './layers.js';
 import './stack-panel.js';
 import './catalog-panel.js';
+import './builder-panel.js';
 import './changes-panel.js';
 import './telemetry-panel.js';
 
@@ -11,9 +12,9 @@ const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open($('term'));
 fit.fit();
-// Two views: the machine (set up before boot, a console after) and the catalog.
+// Three views: the machine (set up before boot, a console after), the catalog, and making a layer.
 function showView(name) {
-  for (const v of ['machine', 'catalog']) {
+  for (const v of ['machine', 'catalog', 'builder']) {
     $(`view-${v}`).classList.toggle('active', v === name);
     $(`tab-${v}`).setAttribute('aria-selected', String(v === name));
   }
@@ -24,10 +25,11 @@ function showScreen(name) {
 }
 $('tab-machine').onclick = () => showView('machine');
 $('tab-catalog').onclick = () => showView('catalog');
+$('tab-builder').onclick = () => { maker.suggested = [baseDigest, ...extra].at(-1); refreshKnown(); showView('builder'); };
 addEventListener('resize', () => fit.fit());
 
 const app = document.querySelector('main'); // every panel's events end up here
-const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes');
+const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes'), maker = $('maker');
 const HEX = /^[0-9a-f]{64}$/;
 const enc = new TextEncoder();
 const STORE = 'blob/'; // the dev layer store (scripts/serve.py), see docs/STORAGE.md
@@ -277,7 +279,7 @@ async function loadCatalog() {
   renderBases();
 }
 function renderBases() {
-  builder.bases = runningView.bases = catalogView.bases = bases;
+  builder.bases = runningView.bases = catalogView.bases = maker.bases = bases;
 }
 
 // ---- the layer stack: what is in it, and whether it can be trusted ----
@@ -361,7 +363,42 @@ async function doRefresh() {
   renderPanel(notice);
 }
 
+// ---- values for the stack's templates ----
+//
+// They stay in this page's memory and go to the worker at boot: never to the server, nor to localStorage.
+
+const values = new Map(); // name -> string, or bytes from a file
+let asked = '';           // the names on screen, so that typing is not disturbed by a refresh
+const neededParams = () => [...new Set((info?.parsed ?? []).flatMap((p) => p?.params ?? []))].sort();
+
+function renderParams() {
+  const names = neededParams();
+  if (names.join() === asked) return;
+  asked = names.join();
+  $('params').hidden = !names.length;
+  const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+  $('params').replaceChildren(el('span', { textContent: 'This stack needs:', title: 'Files in its layers are completed with these values. They stay in this page and are never sent to the server.' }), ...names.map((name) => {
+    const v = values.get(name);
+    const input = el('input', { type: 'password', autocomplete: 'off', value: typeof v === 'string' ? v : '', placeholder: v && typeof v !== 'string' ? 'from a file' : '' });
+    input.dataset.param = name;
+    input.oninput = () => { if (input.value) values.set(name, input.value); else values.delete(name); input.placeholder = ''; };
+    const file = el('input', { type: 'file', title: `read ${name} from a file (for keys of several lines)` });
+    file.onchange = async () => {
+      if (!file.files[0]) return;
+      let bytes = new Uint8Array(await file.files[0].arrayBuffer());
+      // Editors end a file with a newline that is not part of the value (the CLI does the same).
+      if (bytes.at(-1) === 10) bytes = bytes.slice(0, bytes.at(-2) === 13 ? -2 : -1);
+      if (!bytes.length) return setStatus(`the file for ${name} is empty`, true);
+      values.set(name, bytes);
+      input.value = '';
+      input.placeholder = `from ${file.files[0].name}`;
+    };
+    return el('label', {}, name, input, file);
+  }));
+}
+
 function renderPanel(notice) {
+  renderParams();
   if (notice !== undefined) builder.notice = runningView.notice = notice;
   catalogView.booted = running ? [...booted] : [];
   const layers = (info?.report.layers ?? []).map((l, i) => ({
@@ -378,7 +415,7 @@ function renderPanel(notice) {
 async function refreshKnown() {
   let list = [];
   try { list = await (await fetch('layers')).json(); } catch { /* shown as empty */ }
-  builder.known = runningView.known = catalogView.store = listing = list;
+  builder.known = runningView.known = catalogView.store = maker.store = listing = list;
 }
 
 catalogView.fetchBlob = async (d) => {
@@ -513,6 +550,46 @@ app.addEventListener('retry-upload', () => pending && finishCommit(pending.diges
 
 // ---- the machine ----
 
+// ---- making a layer from files ----
+
+let made = null; // the last one, for the "use it" button
+app.addEventListener('layer-create', async ({ detail: { on, items } }) => {
+  maker.busy = true;
+  try {
+    await refreshKnown();
+    const under = listing.find((l) => l.digest === on);
+    if (!under) throw new Error('what it was to be built on is no longer in the store');
+    const stack = [...(under.chain ?? []), on];
+    const got = await Promise.all(stack.map(fetchVerified));
+    const lost = got.findIndex((g) => !g.bytes);
+    if (lost >= 0) throw new Error(`layer ${lost} under it is ${got[lost].status}`);
+    util ??= await Subimago.load(await wasmBytes());
+    got.forEach((g) => util.putBlob(g.bytes));
+    const below = mergeStack(got.map((g) => parseManifest(new TextDecoder().decode(g.bytes))));
+    const layer = await buildLayer(items, below, await stackId(stack));
+    // The Rust validator has the last word, before anything is uploaded.
+    util.putBlob(layer.blobs.at(-1).bytes);
+    const report = util.checkStack(stack[0], [...stack.slice(1), layer.digest]);
+    if (!report.ok) throw new Error(report.error ?? report.layers.find((l) => !l.usable).detail);
+    await upload(layer.digest, layer.blobs);
+    if ((await fetchVerified(layer.digest)).status !== 'ok') throw new Error('the saved layer did not verify when read back');
+    made = layer.digest;
+    await refreshKnown();
+    maker.done(made);
+    maker.notice = { kind: 'info', text: `Saved layer ${made.slice(0, 12)}…${layer.params.length ? `. It asks for ${layer.params.join(', ')} at boot` : ''}.`, action: { event: 'layer-made-use', label: 'Select it in Machine' } };
+  } catch (e) {
+    maker.notice = { kind: 'error', text: `Not saved: ${e.message}` };
+  } finally {
+    maker.busy = false;
+  }
+});
+app.addEventListener('layer-made-use', () => {
+  if (running) return setStatus('stop the machine first', true);
+  showView('machine');
+  showScreen('setup');
+  builder.emit('layer-use', { digest: made });
+});
+
 function spawn(first) {
   stop();
   term.reset();
@@ -535,6 +612,10 @@ function spawn(first) {
     } else if (m.type === 'commit') {
       if (!m.digest) return setStatus('nothing changed since boot: no layer to commit');
       finishCommit(m.digest, m.blobs);
+    } else if (m.type === 'commit-failed') {
+      setStatus('not committed', true);
+      showStack(true);
+      renderPanel({ kind: 'error', text: m.message });
     } else if (m.type === 'changes') {
       changesView.changes = m.changes;
     } else if (m.type === 'exit') {
@@ -586,7 +667,18 @@ $('boot').onclick = async () => {
     }
     const misfit = info.report.layers.find((l) => l.builtOn === false);
     if (misfit) return setStatus(`layer ${misfit.index} was built on a different stack: pick a saved state, or remove it`, true);
-    const fs = { base: baseDigest, layers: extra, blobs: info.manifests, storeUrl: STORE };
+    const needed = neededParams();
+    const missing = needed.filter((n) => !values.has(n));
+    if (missing.length) {
+      $('params').querySelector(`[data-param="${missing[0]}"]`)?.focus();
+      return setStatus(`enter a value for ${missing.join(', ')}`, true);
+    }
+    // Templates are completed when the disk is attached, so unlike other files their data has to be there by then.
+    const templates = [...new Set(info.parsed.flatMap((p) => p.entries.filter((e) => e.template).flatMap((e) => e.chunks.map((c) => c.digest))))];
+    const data = await Promise.all(templates.map(fetchVerified));
+    if (data.some((d) => !d.bytes)) return setStatus('the data of a template is missing or damaged', true);
+    const params = Object.fromEntries(needed.map((n) => [n, values.get(n)]));
+    const fs = { base: baseDigest, layers: extra, blobs: [...info.manifests, ...data.map((d) => d.bytes)], params, storeUrl: STORE };
     known = [];
     const [wasm, kernel, initrd] = await Promise.all([
       wasmBytes(),

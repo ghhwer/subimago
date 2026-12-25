@@ -274,6 +274,57 @@ test('one health indicator, and saved states that bring their dependencies with 
   for (const d of saved) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
 });
 
+test('a layer with a key is made in the page, asks for it before boot, and gives it to the worker only', async (t) => {
+  if (!ready) return t.skip();
+  const Ev = panel.ownerDocument.defaultView.Event;
+  const maker = $('maker'), q = (sel) => maker.shadowRoot.querySelector(sel);
+  const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
+  const saved = panel.stack.slice(1).map((l) => l.digest), root = panel.stack[0].digest;
+  click($('tab-builder'));
+  await wait(() => q('#on')?.options.length > 0, 'states to build on');
+  assert.equal(q('#create').disabled, true, 'nothing to make yet');
+  q('#on').value = root;
+  q('#on').dispatchEvent(new Ev('change'));
+  click(q('[data-new=file]'));
+  type(q('[data-field=path]'), '/tmp/app.conf');
+  type(q('textarea'), 'key={{subimago:API_KEY}}\n');
+  assert.equal(q('[data-field=template]').checked, true, 'the placeholder is noticed');
+  assert.match(q('.card.item').textContent, /asks for API_KEY/);
+  click(q('#create'));
+  await wait(() => /Not saved: .*mounts something else/.test(q('.notice')?.textContent ?? ''), 'a path nobody would see is refused');
+  type(q('[data-field=path]'), '/etc/app.conf');
+  click(q('#create'));
+  await wait(() => /Saved layer .* asks for API_KEY/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
+  click(button(maker.shadowRoot, 'Select it in Machine'));
+  await wait(() => panel.stack.length === 2 && panel.stack[1].digest !== saved[0], 'selected');
+  const layer = panel.stack[1];
+  assert.deepEqual([layer.usable, layer.builtOn, panel.stack[0].digest], [true, true, root]);
+  await wait(() => /needs API_KEY/.test(card(panel, layer.digest).textContent), 'the card says so');
+
+  assert.equal($('params').hidden, false);
+  click($('boot'));
+  await wait(() => /enter a value for API_KEY/.test($('status').textContent), () => $('status').textContent);
+  assert.equal(workers.length, 0);
+  type($('params').querySelector('[data-param=API_KEY]'), 'sk-page-secret');
+  click($('boot'));
+  await wait(() => workers.length === 1, 'worker', 30000);
+  const { fs } = workers[0].sent[0];
+  assert.deepEqual(fs.params, { API_KEY: 'sk-page-secret' });
+  assert.equal(fs.blobs.length, 3, 'two manifests and the template');
+  assert.ok(!JSON.stringify({ ...localStorage }).includes('sk-page-secret'), 'not remembered');
+
+  workers[0].onmessage({ data: { type: 'commit-failed', message: 'commit refused: /etc/app.conf' } });
+  assert.match($('running').shadowRoot.textContent, /commit refused/);
+  assert.deepEqual([$('stop').disabled, $('commit').disabled], [false, false], 'the machine is still running');
+
+  click($('stop'));
+  workers.length = 0;
+  click(button(card(panel, root), 'select'));
+  await settled(1);
+  assert.equal($('params').hidden, true);
+  for (const d of saved) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
+});
+
 test('before boot the machine is being set up, and the side panels are locked', async (t) => {
   if (!ready) return t.skip();
   assert.ok(active('view-machine') && active('setup') && !active('console'));

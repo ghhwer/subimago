@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree } from '../web/layers.js';
+import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree, buildLayer, stackId } from '../web/layers.js';
+import { Subimago } from '../web/machine.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const D = (n) => n.repeat(64).slice(0, 64);
@@ -118,4 +119,51 @@ test('a layer with templates lists the values it needs, and its templates as fil
   assert.deepEqual(m.params, ['API_KEY', 'USER']);
   assert.equal(m.entries.length, 1);
   assert.deepEqual([m.entries[0].type, m.entries[0].template, m.entries[0].chunks[0].digest], ['file', true, d]);
+});
+
+test('a layer made in the page is one the Rust validator accepts, with its folders, links and deletions', async (t) => {
+  const wasm = new URL('../target/wasm32-unknown-unknown/release/subimago_web.wasm', import.meta.url);
+  if (!existsSync(wasm)) return t.skip('build the wasm module first');
+  const enc = new TextEncoder();
+  const sm = await Subimago.load(readFileSync(wasm));
+  const baseText = 'subimago-layer 1\nbuilt_on -\nsealed 0\nD etc 755 0 0 0\nF etc/old 644 0 0 0 0 -\nL lib 777 0 0 0 usr/lib\nD root 700 0 0 0\n';
+  const base = sm.putBlob(enc.encode(baseText));
+  const below = mergeStack([parseManifest(baseText)]);
+  const make = async (...items) => buildLayer(items, below, await stackId([base]));
+  const big = new Uint8Array(150_000).fill(7);
+  const layer = await make(
+    { kind: 'file', path: '/etc/app.conf', mode: '600', bytes: enc.encode('key={{subimago:API_KEY}} {{subimago:B}}'), template: true },
+    { kind: 'file', path: '/opt/my app/é%.bin', mode: '0755', bytes: big },
+    { kind: 'file', path: '/root/empty', bytes: new Uint8Array(0) },
+    { kind: 'link', path: '/opt-link', target: 'opt/my app' },
+    { kind: 'delete', path: '/etc/old' },
+    { kind: 'dir', path: '/opt.d/', mode: '1777' },
+  );
+  for (const b of layer.blobs) assert.equal(sm.putBlob(b.bytes), b.digest);
+  assert.equal(layer.blobs.at(-1).digest, layer.digest, 'the manifest goes last');
+  const report = sm.checkStack(base, [layer.digest]);
+  assert.ok(report.ok, JSON.stringify(report.layers));
+  assert.equal(report.layers[1].builtOn, true);
+  const m = parseManifest(new TextDecoder().decode(layer.blobs.at(-1).bytes));
+  assert.deepEqual(m.params, ['API_KEY', 'B']);
+  assert.deepEqual(m.entries.map((e) => [e.type, e.path, e.mode.toString(8)]), [
+    ['file', 'etc/app.conf', '600'], ['whiteout', 'etc/old', '0'], ['dir', 'opt', '755'], ['link', 'opt-link', '777'],
+    ['dir', 'opt.d', '1777'], ['dir', 'opt/my app', '755'], ['file', 'opt/my app/é%.bin', '755'], ['file', 'root/empty', '644'],
+  ], 'byte order; missing folders are added, existing ones (root is 700) left alone');
+  assert.equal(m.entries[6].chunks.length, 3);
+
+  sm.create({ ramMib: 16 });
+  assert.throws(() => sm.attachFs(base, [layer.digest]), /needs a value for: API_KEY, B/);
+  assert.throws(() => sm.attachFs(base, [layer.digest], { API_KEY: 'x', B: '' }), /empty/);
+  sm.create({ ramMib: 16 });
+  sm.attachFs(base, [layer.digest], { API_KEY: 'x', B: enc.encode('y') });
+  assert.deepEqual(sm.fsChanges(), []);
+
+  const file = (path, more = {}) => ({ kind: 'file', path, bytes: enc.encode('x'), ...more });
+  for (const [items, why] of [
+    [[], /empty/], [[file('/')], /not a usable path/], [[file('/a/../b')], /not a usable path/], [[file('/a'), file('a')], /twice/],
+    [[file('/tmp/x')], /mounts something else/], [[file('/a', { mode: '4755' })], /not a mode/], [[file('/lib/x')], /is not a directory but a link/],
+    [[file('/etc/old/x')], /is not a directory/], [[{ kind: 'delete', path: '/nope' }], /not there to delete/], [[file('/a', { template: true })], /no \{\{subimago/],
+    [[file('/a', { template: true, bytes: enc.encode('{{subimago:a b}}') })], /malformed/], [[{ kind: 'link', path: '/a', target: '' }], /no target/],
+  ]) await assert.rejects(make(...items), why);
 });
