@@ -23,7 +23,7 @@ const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--appe
                      [--until TEXT] [--fast-forward] [--stats] [--no-jit] [--harts N] [--quantum INSTR] [--threads]
                      [--store DIR --base DIGEST [--layer DIGEST]... [--param NAME[=@FILE]]... [--disk MiB] [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
                      [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
-       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--disk MiB] [--no-net] [--no-jit] [--timeout SECONDS]   (a layer from FROM/COPY/RUN)
+       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--disk MiB] [--no-net] [--no-jit] [--timeout SECONDS]   (a layer from FROM/COPY/RUN/TEMPLATE)
        subimago layer build DIR --store DIR [--exclude PATH]... [--template PATH]...   (print the digest of a new layer)
 
        --disk is how much the guest can write (256 MiB; 1024 for a build)

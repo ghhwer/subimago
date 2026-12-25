@@ -5,7 +5,11 @@
 //! FROM alpine [LAYER-DIGEST]...   # a base ("alpine", "hello" or a digest), plus layers on top
 //! COPY src /dest                  # from the recipe's directory; only before the first RUN
 //! RUN apk add --no-cache python3  # sh, stops at the first failing command; `\` continues a line
+//! TEMPLATE app.conf /etc/app.conf # a file with {{subimago:NAME}} in it; only at the end
 //! ```
+//!
+//! Whoever boots the layer supplies the value of NAME. A template is added after the commands, which do not
+//! see it, so building needs no value.
 
 use super::net;
 use std::io::{Read, Write};
@@ -14,7 +18,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 use subimago_machine::net::NetConfig;
-use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Quota, Vfs};
+use subimago_machine::vfs::{self, parse_hex, template::MAX_TEMPLATE, DirStore, Limits, Quota, TemplateFile, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop};
 
 /// Printed by the guest after each step, followed by the exit status.
@@ -26,6 +30,7 @@ const MAX_LINE: usize = 4000;
 pub enum Step {
     Copy(String, String),
     Run(String),
+    Template(String, String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -65,15 +70,19 @@ pub fn parse(text: &str) -> Result<Recipe, String> {
     for (n, line) in lines {
         let (op, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
         let rest = rest.trim();
+        if op != "TEMPLATE" && r.steps.iter().any(|s| matches!(s, Step::Template(..))) {
+            return Err(format!("line {n}: TEMPLATE lines come last, because the files are added after every command has run"));
+        }
         match op {
             "RUN" if rest.is_empty() => return Err(format!("line {n}: RUN needs a command")),
             "RUN" if rest.len() > MAX_LINE => return Err(format!("line {n}: command is too long (COPY a script instead)")),
             "RUN" => r.steps.push(Step::Run(rest.to_string())),
             // The guest caches the filesystem and would not notice files added under it.
             "COPY" if r.steps.iter().any(|s| matches!(s, Step::Run(_))) => return Err(format!("line {n}: COPY must come before the first RUN")),
-            "COPY" => match rest.split_whitespace().collect::<Vec<_>>()[..] {
-                [src, dest] => r.steps.push(Step::Copy(src.into(), dest.into())),
-                _ => return Err(format!("line {n}: COPY takes a source and a destination")),
+            "COPY" | "TEMPLATE" => match rest.split_whitespace().collect::<Vec<_>>()[..] {
+                [src, dest] if op == "COPY" => r.steps.push(Step::Copy(src.into(), dest.into())),
+                [src, dest] => r.steps.push(Step::Template(src.into(), dest.into())),
+                _ => return Err(format!("line {n}: {op} takes a source and a destination")),
             },
             _ => return Err(format!("line {n}: unknown instruction {op:?}")),
         }
@@ -83,7 +92,7 @@ pub fn parse(text: &str) -> Result<Recipe, String> {
 
 /// The components of an absolute guest path that a layer can hold.
 fn guest_path(dest: &str) -> Result<Vec<&[u8]>, String> {
-    let rest = dest.strip_prefix('/').ok_or_else(|| format!("{dest}: COPY destination must be absolute"))?;
+    let rest = dest.strip_prefix('/').ok_or_else(|| format!("{dest}: the destination must be absolute"))?;
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
     if parts.iter().any(|p| *p == "." || *p == "..") {
         return Err(format!("{dest}: `.` and `..` are not allowed"));
@@ -133,21 +142,44 @@ fn copy_into(fs: &mut Vfs, src: &Path, dir: u64, name: &[u8]) -> Result<(), Stri
     Ok(())
 }
 
-fn copy(fs: &mut Vfs, context: &Path, src: &str, dest: &str) -> Result<(), String> {
+/// Where `src` is on the host.
+fn source(op: &str, context: &Path, src: &str) -> Result<PathBuf, String> {
     if Path::new(src).components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
-        return Err(format!("COPY {src}: the source must be inside the recipe's directory"));
+        return Err(format!("{op} {src}: the source must be inside the recipe's directory"));
     }
-    let src = context.join(src);
+    Ok(context.join(src))
+}
+
+/// The guest path for a file: put in `dir/`, or onto an existing directory, it keeps its own name.
+fn file_dest<'a>(fs: &Vfs, src: &'a Path, dest: &'a str) -> Result<Vec<&'a [u8]>, String> {
     let mut parts = guest_path(dest)?;
+    let existing = parts.iter().try_fold(1, |d, p| fs.lookup(d, p));
+    if dest.ends_with('/') || existing.is_ok_and(|i| fs.readdir(i, 0, 1).is_ok()) {
+        parts.push(src.file_name().map(std::os::unix::ffi::OsStrExt::as_bytes).ok_or_else(|| format!("{}: the source has no name", src.display()))?);
+    }
+    Ok(parts)
+}
+
+fn template(fs: &Vfs, context: &Path, src: &str, dest: &str) -> Result<TemplateFile, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = source("TEMPLATE", context, src)?;
+    let bad = |why: &dyn std::fmt::Display| format!("TEMPLATE {src}: {why}");
+    let md = std::fs::symlink_metadata(&path).map_err(|e| bad(&e))?;
+    if !md.is_file() {
+        return Err(bad(&"not a regular file"));
+    }
+    if md.len() > MAX_TEMPLATE {
+        return Err(bad(&"too large"));
+    }
+    let text = std::fs::read(&path).map_err(|e| bad(&e))?;
+    Ok(TemplateFile { path: file_dest(fs, &path, dest)?.join(&b'/'), mode: md.permissions().mode(), text })
+}
+
+fn copy(fs: &mut Vfs, context: &Path, src: &str, dest: &str) -> Result<(), String> {
+    let src = source("COPY", context, src)?;
     let root = fs.lookup(1, b".").map_err(|e| fs_err(&src, e))?;
     let src_is_dir = std::fs::metadata(&src).map_err(|e| format!("COPY {}: {e}", src.display()))?.is_dir();
-    // A file copied to `dir/`, or onto an existing directory, keeps its own name.
-    if !src_is_dir {
-        let existing = parts.iter().try_fold(root, |d, p| fs.lookup(d, p));
-        if dest.ends_with('/') || existing.is_ok_and(|i| fs.readdir(i, 0, 1).is_ok()) {
-            parts.push(src.file_name().map(std::os::unix::ffi::OsStrExt::as_bytes).ok_or("COPY: the source has no name")?);
-        }
-    }
+    let mut parts = if src_is_dir { guest_path(dest)? } else { file_dest(fs, &src, dest)? };
     let name = parts.pop().ok_or("COPY: cannot replace /")?;
     let mut dir = root;
     for p in parts {
@@ -277,6 +309,14 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
             copy(&mut fs, context, src, dest)?;
         }
     }
+    // Looked at before the commands run, so that a mistake shows at once.
+    let mut templates = Vec::new();
+    for step in &recipe.steps {
+        if let Step::Template(src, dest) = step {
+            templates.push(template(&fs, context, src, dest)?);
+        }
+    }
+    let needs = fs.check_templates(&templates)?;
 
     let mut m = Machine::new(MachineConfig { ram_mib: o.mem, sbi: true, fast_forward: false, ..Default::default() });
     if !crate::NO_JIT.load(std::sync::atomic::Ordering::Relaxed) {
@@ -321,7 +361,15 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
         return Err("sync failed".into());
     }
     let fs = g.m.fs_mut().expect("attached above");
-    let layer = fs.commit().map_err(|e| fs.commit_error(e))?;
+    for step in &recipe.steps {
+        if let Step::Template(src, dest) = step {
+            eprintln!("subimago: TEMPLATE {src} {dest}");
+        }
+    }
+    let layer = fs.commit_with(&templates)?;
+    if !needs.is_empty() {
+        eprintln!("subimago: the layer needs {}: run it with --param {}", needs.join(", "), needs.join(" --param "));
+    }
     Ok(layer.map(|d| vfs::hex(&d)))
 }
 
@@ -334,6 +382,11 @@ mod tests {
         let r = parse("# python\nFROM alpine\n\nCOPY a.py /usr/bin/a\nRUN apk add \\\n  python3\n").unwrap();
         assert_eq!(r.base, "alpine");
         assert_eq!(r.steps, [Step::Copy("a.py".into(), "/usr/bin/a".into()), Step::Run("apk add python3".into())]);
+        let r = parse("FROM alpine\nRUN ls\nTEMPLATE a.conf /etc/\nTEMPLATE b /b").unwrap();
+        assert_eq!(r.steps[1..], [Step::Template("a.conf".into(), "/etc/".into()), Step::Template("b".into(), "/b".into())]);
+        for bad in ["FROM alpine\nTEMPLATE a", "FROM alpine\nTEMPLATE a /a\nRUN ls", "FROM alpine\nTEMPLATE a /a\nCOPY b /b"] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
         for bad in ["", "RUN ls", "FROM alpine\nRUN", "FROM alpine\nENV A=1", "FROM alpine\nRUN ls\nCOPY a /a", "FROM alpine\nRUN ls \\"] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
@@ -353,6 +406,19 @@ mod tests {
         let paths: Vec<_> = fs.changes().into_iter().map(|c| String::from_utf8(c.1).unwrap()).collect();
         for p in ["opt/Cargo.toml", "opt/src/main.rs"] {
             assert!(paths.iter().any(|q| q == p), "{p} in {paths:?}");
+        }
+    }
+
+    #[test]
+    fn templates_come_from_the_context_and_keep_their_name_in_a_directory() {
+        let mut fs = Vfs::empty(Rc::new(vfs::MemStore::default()));
+        let context = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (src, dest) in [("../vfs/Cargo.toml", "/x"), ("/etc/passwd", "/x"), ("src", "/x"), ("missing", "/x"), ("Cargo.toml", "/tmp/x"), ("Cargo.toml", "x")] {
+            assert!(template(&fs, context, src, dest).is_err(), "{src} {dest}");
+        }
+        fs.mkdir(1, b"etc", 0o755, 0, 0).unwrap();
+        for (dest, path) in [("/etc", "etc/Cargo.toml"), ("/opt/", "opt/Cargo.toml"), ("/opt/a", "opt/a")] {
+            assert_eq!(template(&fs, context, "Cargo.toml", dest).unwrap().path, path.as_bytes());
         }
     }
 }

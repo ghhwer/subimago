@@ -6,7 +6,7 @@
 //! Errors are Linux errno values, ready for 9P's `Rlerror`.
 
 use crate::layer::*;
-use crate::template::{render, Params, MAX_RENDERED};
+use crate::template::{params_of, render, Params, MAX_RENDERED, MAX_TEMPLATE};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -200,6 +200,35 @@ pub(crate) fn apply_layer(map: &mut BTreeMap<Vec<u8>, Entry>, m: &Manifest) -> R
         map.insert(e.path.clone(), Entry { kind: match &e.kind { Kind::Dir { .. } => Kind::Dir { opaque: false }, k => k.clone() }, ..e.clone() });
     }
     Ok(())
+}
+
+/// A file with placeholders to put in a layer: its path (no leading `/`), mode and unfilled text.
+pub struct TemplateFile {
+    pub path: Vec<u8>,
+    pub mode: u32,
+    pub text: Vec<u8>,
+}
+
+/// Whether `path` is somewhere under `dir`.
+fn inside(path: &[u8], dir: &[u8]) -> bool {
+    path.strip_prefix(dir).is_some_and(|r| r.first() == Some(&b'/'))
+}
+
+/// Add a template to a layer's entries, and the directories on the way to it that `cur`, the tree the layer
+/// leads to, does not have.
+fn add_template(store: &dyn Store, entries: &mut BTreeMap<Vec<u8>, Entry>, cur: &BTreeMap<Vec<u8>, Entry>, t: &TemplateFile) {
+    let entry = |path: &[u8], kind, mode| Entry { path: path.to_vec(), kind, mode, uid: 0, gid: 0, mtime: 0 };
+    for (i, _) in t.path.iter().enumerate().filter(|(_, &b)| b == b'/') {
+        let dir = &t.path[..i];
+        let old = entries.get(dir).map(|e| &e.kind);
+        if !cur.contains_key(dir) && !matches!(old, Some(Kind::Dir { .. })) {
+            // A directory deleted and made again must not show what the layers below have in it.
+            let opaque = matches!(old, Some(Kind::Whiteout));
+            entries.insert(dir.to_vec(), entry(dir, Kind::Dir { opaque }, 0o755));
+        }
+    }
+    let kind = Kind::Template { size: t.text.len() as u64, chunks: chunk_into(store, &t.text) };
+    entries.insert(t.path.clone(), entry(&t.path, kind, t.mode & 0o1777));
 }
 
 fn valid_name(name: &[u8]) -> R<()> {
@@ -1107,17 +1136,72 @@ impl Vfs {
     /// new layer in `store`. Returns its manifest digest, or `None` if nothing changed.
     /// The Vfs then treats the new layer as part of its stack. `EPERM`: see [`Vfs::commit_blockers`].
     pub fn commit(&mut self) -> R<Option<Digest>> {
+        self.commit_layer(&[], Vec::new())
+    }
+
+    /// Commit, with `templates` added to the layer. They replace what the guest has at their paths, and
+    /// this tree does not show them: mount the result to see them (which takes values for their parameters).
+    pub fn commit_with(&mut self, templates: &[TemplateFile]) -> Result<Option<Digest>, String> {
+        let params = self.check_templates(templates)?;
+        self.commit_layer(templates, params).map_err(|e| self.commit_error(e))
+    }
+
+    /// Whether `commit_with` could add these to the tree as it is now. Returns the parameters they use, sorted.
+    pub fn check_templates(&self, templates: &[TemplateFile]) -> Result<Vec<String>, String> {
+        let mut params = std::collections::BTreeSet::new();
+        for (i, t) in templates.iter().enumerate() {
+            let bad = |why: &str| Err(format!("template /{}: {why}", String::from_utf8_lossy(&t.path).escape_debug()));
+            if t.text.len() as u64 > MAX_TEMPLATE {
+                return bad("too large");
+            }
+            let names = params_of(&t.text).or_else(|e| bad(&e))?;
+            if names.is_empty() {
+                return bad("it has no {{subimago:NAME}} placeholder");
+            }
+            if self.params.found_in(&t.text) || self.params.found_in(&t.path) {
+                return Err("a template contains the value of a parameter".into());
+            }
+            if templates[..i].iter().any(|o| o.path == t.path || inside(&o.path, &t.path) || inside(&t.path, &o.path)) {
+                return bad("another template has this path, or one above or below it");
+            }
+            let mut dir = ROOT;
+            let mut parts = t.path.split(|&b| b == b'/').peekable();
+            while let Some(name) = parts.next() {
+                if valid_name(name).is_err() {
+                    return bad("bad path");
+                }
+                let Ok(ino) = self.lookup(dir, name) else { break };
+                let is_dir = matches!(self.node(ino), Ok(Node { kind: NodeKind::Dir { .. }, .. }));
+                match parts.peek() {
+                    Some(_) if !is_dir => return bad("something on the way to it is not a directory"),
+                    None if is_dir => return bad("there is a directory at this path"),
+                    _ => dir = ino,
+                }
+            }
+            params.extend(names);
+        }
+        Ok(params.into_iter().collect())
+    }
+
+    fn commit_layer(&mut self, templates: &[TemplateFile], params: Vec<String>) -> R<Option<Digest>> {
         // Before anything reaches the store.
         if !self.commit_blockers().is_empty() {
             return Err(EPERM);
         }
         self.chunkify();
         let cur = self.flatten(false);
-        let entries = self.diff(&cur);
+        let mut entries = self.diff(&cur);
+        if !templates.is_empty() {
+            let mut map: BTreeMap<_, _> = entries.into_iter().map(|e| (e.path.clone(), e)).collect();
+            for t in templates {
+                add_template(&*self.store, &mut map, &cur, t);
+            }
+            entries = map.into_values().collect();
+        }
         if entries.is_empty() {
             return Ok(None);
         }
-        let m = Manifest { built_on: Some(self.stack_id()), entries, ..Default::default() };
+        let m = Manifest { built_on: Some(self.stack_id()), params, entries, ..Default::default() };
         // Never hand the store something a later mount would refuse.
         Manifest::decode(&m.encode(), &self.limits).map_err(|_| EFBIG)?;
         let d = self.store.put(&m.encode());

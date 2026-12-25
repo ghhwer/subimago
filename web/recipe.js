@@ -15,9 +15,10 @@ export function parseCommands(text) {
     if (line.endsWith('\\')) { pending += line.slice(0, -1); continue; }
     const whole = pending + line;
     pending = '';
-    const op = /^(FROM|COPY|ADD|ENV|WORKDIR|USER|ARG|CMD|ENTRYPOINT)\s/.exec(whole)?.[1];
+    const op = /^(FROM|COPY|ADD|TEMPLATE|ENV|WORKDIR|USER|ARG|CMD|ENTRYPOINT)\s/.exec(whole)?.[1];
     if (op === 'FROM') throw new Error('FROM: choose what to build on with “Build on” instead');
     if (op === 'COPY' || op === 'ADD') throw new Error(`${op}: add the files above instead`);
+    if (op === 'TEMPLATE') throw new Error('TEMPLATE: add the file above instead, with its {{subimago:NAME}} placeholder');
     if (op) throw new Error(`${op} is not supported, only RUN`);
     const cmd = whole.replace(/^RUN(\s+|$)/, '').trim();
     if (!cmd) throw new Error('RUN needs a command');

@@ -119,14 +119,17 @@ changed as one new layer:
 
 ```sh
 cargo build --release -p subimago-cli                # needs `make linux layer` first
-target/release/subimago build recipes/python.recipe  # prints the new layer's digest
+target/release/subimago build recipes/example_python.recipe  # prints the new layer's digest
 ```
 
 ```
 FROM alpine                     # alpine, hello or a digest, then any layers to stack on it
 COPY hello.sh /usr/local/bin/   # from the recipe's directory; only before the first RUN
 RUN apk add --no-cache python3  # stops at the first failure; `\` continues a line
+TEMPLATE app.conf /etc/app.conf # a file that needs a key (see below); only at the end
 ```
+
+Git ignores everything in `recipes/` that is not named `example_...`, so your own recipes stay private.
 
 The layer goes into the page's store (`--store` to change it), so it appears on the **Machine**
 view under its base. A recipe has networking unless you pass `--no-net`. There is no build cache:
@@ -145,6 +148,10 @@ supplies the value on their own machine; the store never sees it:
 subimago layer build mylayer --store STORE --template etc/app.conf   # prints the digest, and "needs API_KEY"
 API_KEY=... subimago run ... --layer DIGEST --param API_KEY          # or --param API_KEY=@file
 ```
+
+A recipe does it with `TEMPLATE app.conf /etc/app.conf`. The file is added after the commands have run: building
+needs no key, and the commands do not see the file. To run a program with its key, boot the finished layer.
+`recipes/example_template.recipe` is a small one to start from.
 
 In the page, make such a layer under **New layer**: write the file with its placeholder, press **Create
 layer**, then **Select it in Machine**. The page asks for the value above **Boot Linux** and keeps it in
