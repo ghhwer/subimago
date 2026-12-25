@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use subimago_machine::net::{NetConfig, Policy};
-use subimago_machine::vfs::{Digest, Limits, MemStore, Quota, Store, Vfs};
+use subimago_machine::vfs::{Digest, Limits, MemStore, Params, Quota, Store, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 #[cfg(not(target_feature = "atomics"))]
 use subimago_machine::{Cpu, Soc};
@@ -29,6 +29,10 @@ struct State {
     sleep_ticks: u64,
     /// Layer blobs (manifests and chunks) the guest filesystem is built from.
     store: Rc<MemStore>,
+    /// Values for the templates of the next `sm_attach_fs`, which takes them.
+    params: Params,
+    /// What the next `sm_attach_fs` lets the guest write.
+    quota: Quota,
     /// Scratch for values handed back to JS: a digest, a blob, a digest list.
     ret: Vec<u8>,
 }
@@ -472,6 +476,28 @@ pub extern "C" fn sm_store_list() -> u64 {
     })
 }
 
+/// Give a value for a parameter the layers' templates need. Call before `sm_attach_fs`.
+///
+/// # Safety
+/// Both pointers must be valid for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn sm_fs_param(name: u64, name_len: u64, value: u64, value_len: u64) -> i64 {
+    let (name, value) = (String::from_utf8_lossy(bytes(name, name_len)), bytes(value, value_len).to_vec());
+    with(|st| match st.params.insert(&name, value) {
+        Ok(()) => 0,
+        Err(e) => {
+            st.params = Params::default(); // the caller starts over
+            fail(st, e)
+        }
+    })
+}
+
+/// How many MiB of file data the guest may write (0: the default). Call before `sm_attach_fs`.
+#[no_mangle]
+pub extern "C" fn sm_fs_space(mib: u64) {
+    with(|st| st.quota = if mib == 0 { Quota::default() } else { Quota::with_space(mib) })
+}
+
 /// Mount `base` plus `n` layers (bottom to top) from the store and attach them to
 /// the machine as the 9p share tagged `root`. Call after `sm_create`, before booting.
 ///
@@ -479,10 +505,29 @@ pub extern "C" fn sm_store_list() -> u64 {
 /// `base` must point at 32 bytes and `layers` at `32 * n`.
 #[no_mangle]
 pub unsafe extern "C" fn sm_attach_fs(base: u64, layers: u64, n: u64) -> i64 {
-    let (base, layers) = (digests(base, 1)[0], digests(layers, n));
+    attach(digests(base, 1)[0], &digests(layers, n), None)
+}
+
+/// `sm_attach_fs` with the layer `draft` on top, as if the guest had made those changes: the next commit
+/// covers them too.
+///
+/// # Safety
+/// `base` and `draft` must point at 32 bytes and `layers` at `32 * n`.
+#[no_mangle]
+pub unsafe extern "C" fn sm_attach_fs_draft(base: u64, layers: u64, n: u64, draft: u64) -> i64 {
+    attach(digests(base, 1)[0], &digests(layers, n), Some(digests(draft, 1)[0]))
+}
+
+fn attach(base: Digest, layers: &[Digest], draft: Option<Digest>) -> i64 {
     with(|st| {
+        let params = std::mem::take(&mut st.params);
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
-        match Vfs::mount(st.store.clone(), &base, &layers, Quota::default(), Limits::default()) {
+        let (store, quota, limits) = (st.store.clone(), st.quota, Limits::default());
+        let fs = match &draft {
+            Some(d) => Vfs::mount_draft(store, &base, layers, d, params, quota, limits),
+            None => Vfs::mount_with(store, &base, layers, params, quota, limits),
+        };
+        match fs {
             Ok(fs) => {
                 m.attach_fs("root", fs);
                 0
@@ -573,7 +618,10 @@ pub extern "C" fn sm_commit() -> i64 {
                 1
             }
             Ok(None) => 0,
-            Err(e) => fail(st, format!("commit failed (errno {e})")),
+            Err(e) => {
+                let why = fs.commit_error(e);
+                fail(st, why)
+            }
         }
     })
 }
@@ -594,8 +642,7 @@ pub extern "C" fn sm_ret_len() -> u64 {
 pub extern "C" fn sm_stats() -> u64 {
     with(|st| {
         let Some(m) = st.machine.as_ref() else { return 0 };
-        let s = m.cpu.stats;
-        let (live, compiled, cache_bytes) = m.cpu.block_cache_usage();
+        let (s, (live, compiled, cache_bytes)) = m.stats();
         let p9 = m.fs_stats().unwrap_or_default();
         let v = [
             s.jit_entries,

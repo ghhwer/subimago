@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree } from '../web/layers.js';
+import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree, buildLayer, joinLayers, stackId } from '../web/layers.js';
+import { Subimago } from '../web/machine.js';
+import { parseCommands, plain } from '../web/recipe.js';
+import { batches, downloadAhead, packBlobs, unpackBlobs, uploadLayer } from '../web/transfer.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const D = (n) => n.repeat(64).slice(0, 64);
@@ -110,4 +113,137 @@ test('dependencies decide which layers go together', () => {
   assert.deepEqual(roots.map((x) => x.digest), ['base', 'loose', 'lost']);
   assert.deepEqual(children.get('base').map((x) => x.digest), ['a', 'c']);
   assert.deepEqual(children.get('a').map((x) => x.digest), ['b']);
+});
+
+test('a layer with templates lists the values it needs, and its templates as files', () => {
+  const d = 'a'.repeat(64);
+  const m = parseManifest(`subimago-layer 1\nbuilt_on -\nsealed 0\nP API_KEY\nP USER\nT app.conf 600 0 0 0 5 ${d}:5\n`);
+  assert.deepEqual(m.params, ['API_KEY', 'USER']);
+  assert.equal(m.entries.length, 1);
+  assert.deepEqual([m.entries[0].type, m.entries[0].template, m.entries[0].chunks[0].digest], ['file', true, d]);
+});
+
+test('a layer made in the page is one the Rust validator accepts, with its folders, links and deletions', async (t) => {
+  const wasm = new URL('../target/wasm32-unknown-unknown/release/subimago_web.wasm', import.meta.url);
+  if (!existsSync(wasm)) return t.skip('build the wasm module first');
+  const enc = new TextEncoder();
+  const sm = await Subimago.load(readFileSync(wasm));
+  const baseText = 'subimago-layer 1\nbuilt_on -\nsealed 0\nD etc 755 0 0 0\nF etc/old 644 0 0 0 0 -\nL lib 777 0 0 0 usr/lib\nD root 700 0 0 0\n';
+  const base = sm.putBlob(enc.encode(baseText));
+  const below = mergeStack([parseManifest(baseText)]);
+  const make = async (...items) => buildLayer(items, below, await stackId([base]));
+  const big = new Uint8Array(150_000).fill(7);
+  const layer = await make(
+    { kind: 'file', path: '/etc/app.conf', mode: '600', bytes: enc.encode('key={{subimago:API_KEY}} {{subimago:B}}'), template: true },
+    { kind: 'file', path: '/opt/my app/é%.bin', mode: '0755', bytes: big },
+    { kind: 'file', path: '/root/empty', bytes: new Uint8Array(0) },
+    { kind: 'link', path: '/opt-link', target: 'opt/my app' },
+    { kind: 'delete', path: '/etc/old' },
+    { kind: 'dir', path: '/opt.d/', mode: '1777' },
+  );
+  for (const b of layer.blobs) assert.equal(sm.putBlob(b.bytes), b.digest);
+  assert.equal(layer.blobs.at(-1).digest, layer.digest, 'the manifest goes last');
+  const report = sm.checkStack(base, [layer.digest]);
+  assert.ok(report.ok, JSON.stringify(report.layers));
+  assert.equal(report.layers[1].builtOn, true);
+  const m = parseManifest(new TextDecoder().decode(layer.blobs.at(-1).bytes));
+  assert.deepEqual(m.params, ['API_KEY', 'B']);
+  assert.deepEqual(m.entries.map((e) => [e.type, e.path, e.mode.toString(8)]), [
+    ['file', 'etc/app.conf', '600'], ['whiteout', 'etc/old', '0'], ['dir', 'opt', '755'], ['link', 'opt-link', '777'],
+    ['dir', 'opt.d', '1777'], ['dir', 'opt/my app', '755'], ['file', 'opt/my app/é%.bin', '755'], ['file', 'root/empty', '644'],
+  ], 'byte order; missing folders are added, existing ones (root is 700) left alone');
+  assert.equal(m.entries[6].chunks.length, 3);
+
+  sm.create({ ramMib: 16 });
+  assert.throws(() => sm.attachFs(base, [layer.digest]), /needs a value for: API_KEY, B/);
+  assert.throws(() => sm.attachFs(base, [layer.digest], { API_KEY: 'x', B: '' }), /empty/);
+  sm.create({ ramMib: 16 });
+  sm.attachFs(base, [layer.digest], { API_KEY: 'x', B: enc.encode('y') });
+  assert.deepEqual(sm.fsChanges(), []);
+
+  const file = (path, more = {}) => ({ kind: 'file', path, bytes: enc.encode('x'), ...more });
+  for (const [items, why] of [
+    [[], /empty/], [[file('/')], /not a usable path/], [[file('/a/../b')], /not a usable path/], [[file('/a'), file('a')], /twice/],
+    [[file('/tmp/x')], /mounts something else/], [[file('/a', { mode: '4755' })], /not a mode/], [[file('/lib/x')], /is not a directory but a link/],
+    [[file('/etc/old/x')], /is not a directory/], [[{ kind: 'delete', path: '/nope' }], /not there to delete/], [[file('/a', { template: true })], /no \{\{subimago/],
+    [[file('/a', { template: true, bytes: enc.encode('{{subimago:a b}}') })], /malformed/], [[{ kind: 'link', path: '/a', target: '' }], /no target/],
+  ]) await assert.rejects(make(...items), why);
+});
+
+test('commands are read like the RUN lines of a recipe', () => {
+  assert.deepEqual(parseCommands('# tools\nRUN apk add \\\n  python3\n\n  ls -l\n'), ['apk add python3', 'ls -l']);
+  assert.deepEqual(parseCommands(' \n'), []);
+  for (const [text, why] of [['FROM alpine', /Build on/], ['COPY a /a', /add the files/], ['ENV A=1', /only RUN/], ['RUN', /needs a command/], ['ls \\', /last command/], ['x'.repeat(4001), /too long/]]) assert.throws(() => parseCommands(text), why);
+  assert.equal(plain('10%\r\x1b[32m100%\x1b[0m done\r'), '100% done');
+  assert.equal(plain('\x1b7 10% ##\x1b8\x1b[0K\x1b7 11% ##\x1b8\x1b[0K(1/2) Installing x\r'), '(1/2) Installing x', 'as apk does it');
+  assert.equal(plain('\r'), '');
+});
+
+test('templates join the layer the commands made', async () => {
+  const enc = new TextEncoder();
+  const text = `subimago-layer 1\nbuilt_on ${D('9')}\nsealed 0\nW etc/app\nF odd%ff 644 0 0 0 0 -\nF z 644 0 0 0 0 -\n`;
+  const bytes = enc.encode(text);
+  const layer = { digest: 'x', params: [], blobs: [{ digest: 'x', bytes }] };
+  const extra = await buildLayer([{ kind: 'file', path: '/etc/app/conf', mode: '600', template: true, bytes: enc.encode('{{subimago:K}}') }], mergeStack([m('D etc 755 0 0 0')]), D('9'));
+  const joined = await joinLayers(layer, extra);
+  assert.deepEqual(joined.params, ['K']);
+  assert.equal(joined.blobs.length, 2, 'the template and one manifest');
+  const lines = new TextDecoder().decode(joined.blobs.at(-1).bytes).split('\n');
+  assert.deepEqual(lines.slice(3).map((l) => l.split(' ').slice(0, 2).join(' ')), ['P K', 'O etc/app', 'T etc/app/conf', 'F odd%ff', 'F z', ''], 'a remade folder is opaque; names that are not UTF-8 survive');
+});
+
+test('an upload packs blobs into few requests, sends the manifest last, and resends what the store lost', async () => {
+  const blobs = Array.from({ length: 100 }, (_, i) => ({ digest: i.toString(16).padStart(64, '0'), bytes: new Uint8Array(60_000).fill(i) }));
+  const digest = 'f'.repeat(64);
+  const all = [{ digest, bytes: new Uint8Array(9) }, ...blobs];
+  assert.deepEqual(batches(blobs).flat(), blobs);
+  assert.ok(batches(blobs).every((b) => packBlobs(b).length <= 2 << 20) && batches(blobs).length === 3);
+  assert.deepEqual(batches([{ bytes: new Uint8Array(3 << 20) }]).length, 1, 'one blob over the limit goes alone');
+  const realFetch = globalThis.fetch;
+  try {
+    for (const old of [false, true]) {
+      const held = new Set(), sent = [];
+      let dropped = false;
+      globalThis.fetch = async (url, { body }) => {
+        sent.push(url);
+        if (url === 'blobs') {
+          if (old) return new Response('', { status: 404 });
+          for (let at = 0; at < body.length; ) { held.add(Buffer.from(body.subarray(at, at + 32)).toString('hex')); at += 36 + new DataView(body.buffer, at + 32).getUint32(0, true); }
+        } else held.add(url.slice(5));
+        return new Response('{}');
+      };
+      const missing = async (ds) => {
+        if (held.size === 100 && !dropped) { dropped = true; held.delete(blobs[7].digest); } // cleaned up meanwhile
+        return new Set(ds.filter((d) => !held.has(d)));
+      };
+      const seen = [];
+      await uploadLayer({ digest, blobs: all, missing, progress: (d, t) => seen.push([d, t]) });
+      assert.equal(held.size, 101);
+      assert.equal(sent.at(-1), `blob/${digest}`);
+      assert.equal(sent.filter((u) => u === `blob/${digest}`).length, 1);
+      assert.deepEqual(seen.at(-1), [6_060_000, 6_060_000], 'all of it, and the one sent twice');
+      if (!old) assert.equal(sent.length, 5);
+    }
+    globalThis.fetch = async () => new Response('', { status: 500 });
+    await assert.rejects(uploadLayer({ digest, blobs: all, missing: async (ds) => new Set(ds) }), /answered 500/);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('layers are downloaded ahead in few requests, skipping what came in the meantime', async () => {
+  const all = Array.from({ length: 60 }, (_, i) => ({ digest: i.toString(16).padStart(64, '0'), bytes: new Uint8Array(60_000).fill(i) }));
+  assert.deepEqual(unpackBlobs(packBlobs(all)), all.map((b) => b.bytes));
+  assert.throws(() => unpackBlobs(packBlobs(all).subarray(0, -1)), /malformed/);
+  const realFetch = globalThis.fetch, asked = [], got = [];
+  try {
+    globalThis.fetch = async (url, { body }) => {
+      const list = JSON.parse(body);
+      asked.push(list);
+      return new Response(packBlobs(all.filter((b) => list.includes(b.digest))));
+    };
+    await downloadAhead({ url: 'blobs/get', chunks: all.map((b) => ({ digest: b.digest, len: b.bytes.length })), wanted: (d) => d !== all[3].digest, store: (b) => got.push(b[0]) });
+    assert.equal(asked.length, 2);
+    assert.deepEqual(got.sort((x, y) => x - y), all.map((_, i) => i).filter((i) => i !== 3));
+    globalThis.fetch = async () => new Response('', { status: 404 });
+    await assert.rejects(downloadAhead({ url: 'x', chunks: [{ digest: all[0].digest, len: 1 }], wanted: () => true, store: () => {} }), /404/);
+  } finally { globalThis.fetch = realFetch; }
 });

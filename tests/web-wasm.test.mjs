@@ -130,12 +130,12 @@ function loadStack(sm, digests) {
   }
 }
 
-function bootLayered(layers, script) {
+function bootLayered(layers, script, spaceMib) {
   return async () => {
     const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
     const sm = (await Subimago.load(wasm)).create({ ramMib: 256, sbi: true, fastForward: true });
     loadStack(sm, [base, ...layers]);
-    sm.attachFs(base, layers);
+    sm.attachFs(base, layers, {}, null, spaceMib);
     sm.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 earlycon=sbi panic=-1 rdinit=/init');
     let out = '';
     const pump = (until) => {
@@ -184,6 +184,32 @@ test('layered root boots over 9p, a commit captures only the change, and the new
   until('done-42');
   assert.match(out, /from-the-guest/);
   assert.match(out, /No such file/);
+});
+
+test('the guest caches what it reads, writes in large pieces at once, and is told when its disk is full', async (t) => {
+  if (!layered) return t.skip('run `make linux` then `make layer`');
+  const script = [['cat /bin/busybox > /dev/null; echo one-$((40+2))', 'one-42']];
+  const { sm } = await bootLayered([], script, 20)();
+  let out = '';
+  const run = (cmd, until) => {
+    const before = sm.stats();
+    out = '';
+    sm.pushInput(cmd + '\n');
+    for (let i = 0; i < 5000 && !out.includes(until); i++) { sm.run(1_000_000); out += text(sm.takeOutput()); }
+    assert.ok(out.includes(until), out.slice(-600));
+    const now = sm.stats();
+    return { requests: now.p9Requests - before.p9Requests, read: now.p9ReadBytes - before.p9ReadBytes };
+  };
+  const again = run('cat /bin/busybox > /dev/null; echo two-$((40+2))', 'two-42');
+  assert.ok(again.read < 100_000, `read again: ${again.read} bytes`);
+  const write = run('dd if=/dev/zero of=/root/a bs=1M count=8 2>/dev/null; echo three-$((40+2))', 'three-42');
+  assert.ok(write.requests < 300, `8 MiB took ${write.requests} requests`); // 2,048 pages
+  assert.equal(sm.fsChanges().find((c) => /root\/a$/.test(c.path)).size, 8 << 20, 'a commit needs no sync first');
+  // Appending to a file that is in the cache.
+  run('cat /root/a > /root/b; echo x >> /root/b; cmp /root/a /root/b; wc -c < /root/b; echo four-$((40+2))', 'four-42');
+  assert.match(out, /EOF on .*a[\s\S]*8388610/);
+  run('dd if=/dev/zero of=/root/c bs=1M count=8 2>&1; echo status-$?', 'status-1');
+  assert.match(out, /No space left/);
 });
 
 test('a hostile store cannot slip in a different blob', async (t) => {

@@ -30,7 +30,7 @@ const STAT_NAMES = ['jitEntries', 'jitInstr', 'decodes', 'flushes', 'tlbMisses',
   'blocksLive', 'blocksCompiled', 'blockCacheBytes', 'p9Requests', 'p9ReadBytes', 'p9WriteBytes', 'p9Waits', 'storeBlobs', 'storeBytes'];
 
 // Can this host run `return_call`? (A function that tail-calls itself, validated, never run.)
-const TAIL_CALLS = (() => {
+export const TAIL_CALLS = (() => {
   try {
     return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 0x12, 0, 0x0b]));
   } catch {
@@ -48,14 +48,15 @@ const unhex = (s) => Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16
 
 export class Subimago {
   /**
-   * @param {BufferSource | Response | string} source wasm bytes, a fetch Response, or a URL
+   * @param {BufferSource | WebAssembly.Module | Response | string} source wasm bytes, a compiled module, a fetch Response, or a URL
    * @param {WebAssembly.Imports} [imports] none for the ordinary module; the build with threads imports its shared memory
    */
   static async load(source, imports = {}) {
     let bytes = source;
     if (typeof source === 'string') bytes = await fetch(source);
     if (typeof Response !== 'undefined' && bytes instanceof Response) bytes = await bytes.arrayBuffer();
-    const { instance } = await WebAssembly.instantiate(bytes, imports);
+    const made = await WebAssembly.instantiate(bytes, imports);
+    const instance = made.instance ?? made; // given a module, it returns the instance itself
     return new Subimago(instance.exports, imports.env?.memory);
   }
 
@@ -124,7 +125,7 @@ export class Subimago {
 
   _error() {
     const n = this.x.sm_error_len();
-    return dec.decode(this.mem.subarray(this.x.sm_error_ptr(), this.x.sm_error_ptr() + n));
+    return dec.decode(this.mem.slice(this.x.sm_error_ptr(), this.x.sm_error_ptr() + n)); // a copy: shared memory cannot be decoded
   }
 
   _check(rc) {
@@ -250,10 +251,19 @@ export class Subimago {
     return Array.from({ length: n }, (_, i) => hex(all.subarray(i * 32, i * 32 + 32)));
   }
 
-  /** Mount base + layers (hex digests, bottom to top) as the guest's 9p root. Call before bootLinux. */
-  attachFs(base, layers = []) {
+  /** Mount base + layers (hex digests, bottom to top) as the guest's 9p root. Call before bootLinux.
+   *  `params`: { NAME: string | Uint8Array } for the layers' templates, whose chunks must be in the store by now.
+   *  `draft`: a layer to put on top as if the guest had made those changes; the next commit covers it too.
+   *  `spaceMib`: how much the guest can write (0: the default, 256). */
+  attachFs(base, layers = [], params = {}, draft = null, spaceMib = 0) {
+    this.x.sm_fs_space(spaceMib);
+    for (const [name, value] of Object.entries(params)) {
+      this._with(enc.encode(name), (np, nl) =>
+        this._with(typeof value === 'string' ? enc.encode(value) : value, (vp, vl) => this._check(this.x.sm_fs_param(np, nl, vp, vl))));
+    }
     this._with(unhex(base), (bp) =>
-      this._with(unhex(layers.join('')), (lp) => this._check(this.x.sm_attach_fs(bp, lp, layers.length))));
+      this._with(unhex(layers.join('')), (lp) =>
+        this._with(unhex(draft ?? ''), (dp) => this._check(draft ? this.x.sm_attach_fs_draft(bp, lp, layers.length, dp) : this.x.sm_attach_fs(bp, lp, layers.length)))));
   }
 
   /** Validate base + layers from the manifests already put in the store: every layer must be intact and

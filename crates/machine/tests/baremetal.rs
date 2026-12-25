@@ -105,6 +105,8 @@ fn four_harts_on_threads_keep_atomics_exact() {
             };
             out += &String::from_utf8_lossy(&m.take_output());
             assert_eq!((stop, out.as_str()), (Stop::Exit(0), "P"), "jit {jit}");
+            let (s, (live, _, bytes)) = m.stats();
+            assert!(s.decodes > 0 && live > 0 && bytes > 0, "the harts' totals are visible from outside: {s:?}");
         }
     }
 }

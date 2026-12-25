@@ -16,6 +16,12 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   restore is the same stack plus the new digest. Verified end to end in a booted guest.
 - 9P2000.L server and virtio-mmio v2 transport; dev store as a directory
   (`subimago layer build`, `run --store --base --layer --commit`).
+- **Loading ahead.** On its own, lazy streaming costs a round trip for almost every file a program opens. So the
+  page's worker also downloads the rest of the stack in the background, 2 MiB to a request (`POST
+  /blobs/get`, hashed on arrival like any chunk). At 0.37 s a request, importing five Python modules took 10 s
+  with it, and had not finished after 80 s without. *Load layers: as needed* turns it off, for less memory and traffic.
+- **Writable space** is a quota (`Quota`): 256 MiB, 1 GiB for a build. `--disk MiB` in the CLI, *writable disk*
+  in the page. `df` in the guest shows it, and writing beyond it fails with "No space left on device".
 - **Lazy streaming.** Only manifests are needed to boot. A read (or copy-up) that needs a
   chunk the store lacks parks the 9p request untouched, the machine stops with
   `Stop::Fetch`, the host fetches `Machine::fs_wanted()` (the chunks, plus 3 of readahead)
@@ -32,14 +38,19 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   not entirely valid. `built_on` mismatches stay advisory (a warning chip).
 - **Dev store server** (`scripts/serve.py`): `GET/HEAD/PUT /blob/<digest>` (PUT recomputes the
   hash and refuses a mismatch, writes atomically, same-origin only), plus `/layers` (manifest
-  listing, flagging damaged ones) and `POST /have` (which digests are missing). Commit uploads
-  chunks first and the manifest last, reads the layer back verified, and only then adds it to the
+  listing, flagging damaged ones), `POST /have` (which digests are missing) and `POST /blobs` (many blobs
+  in one request). A request costs a round trip whatever its size, and a layer is mostly small files, so
+  the page uploads in 2 MiB batches, four at a time (`web/transfer.js`). Commit uploads chunks first and the manifest last, reads the layer back verified, and only then adds it to the
   stack (remembered in localStorage). A failed upload is shown with a retry, never dropped.
 - **Deleting layers** (`DELETE /layers/<digest>` on the dev server): removes the manifest and the
   chunks no other layer refers to. Base layers (`base.digest`,
   `demo.digest`) are refused. If any remaining manifest is damaged, or a base is missing, chunks are kept. The page also refuses to delete a layer that is in
   its stack or used by its running guest; the server does not know about other tabs. `make layer`
   adds to the store and never empties it.
+- **Unused data** (`GET`/`DELETE /unused`): blobs no manifest refers to, left by an upload that did not
+  finish. The catalog counts them and offers to remove them. Kept: anything written or asked about
+  through `/have` in the last ten minutes, since its manifest may still be on its way, and everything
+  while a manifest is damaged or a base is missing.
 - **Base layers**: Alpine, and a busybox-only "hello" base. The page picks one before boot and keeps
   a separate stack for each.
 - **In the page**, two separate experiences. The *Machine* view (`<subimago-stack>`) shows the store as
@@ -54,16 +65,25 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   will not boot a mismatch; the server will not delete a layer others were built on.
 - **Health**: one indicator for the catalog, the layer store and the relay.
 
+- **Template layers**: a public layer can hold files with placeholders that whoever mounts it fills in;
+  the values never reach the store. See "Template layers".
+- **Making layers in the page**: the *New layer* view (`<subimago-builder>`) builds one from files, commands
+  or both, on top of any saved state, see "Making layers in the page".
+
 Not yet (deliberately):
 
 - Sealed layers/encryption, squash, hosted store, OCI import, persisting an
   uncommitted upper.
 - Hard links are kept in a live session but a commit stores them as separate files
   (content dedupes through chunks).
-- Streaming is demand-only with a small fixed readahead; no background prefetch, and the
-  whole machine pauses during a fetch (deterministic, but the guest cannot run other work
-  meanwhile). Fetched chunks stay in memory.
-- Chunk size is fixed at 64 KiB; the benchmarks in "Open questions" are still to do.
+- When the guest needs data that is not there yet, the whole machine pauses for the fetch (deterministic, but
+  it cannot run other work meanwhile). Fetched chunks stay in memory.
+
+The mount is `cache=loose,ignoreqv,sync` (`scripts/build-layer.sh`; `make layer` applies a change to it). Our 9p
+server gives every file version 0, which Linux takes for "do not cache", so without `ignoreqv` the guest keeps
+no file data and reads and writes a page at a time: 100 MB written took 26,028 requests, now 624. `sync` sends
+writes to the host at once, still in large pieces. Without it a commit can miss what was just written, and a full
+disk goes unreported: `dd` succeeded and the data was gone.
 
 Boot-path note: `cache=loose` works for executables (mmap) and is safe because only
 the guest writes the filesystem; the host changes it only by committing a layer.
@@ -172,7 +192,68 @@ control, so layers come in two kinds:
 
 Deferred: encryption. v1 ships public layers only, but the manifest reserves
 `sealed` and an `encryption` field so adding it later is not a format change.
-Until it lands, do not commit credentials into a layer on a shared store.
+Until it lands, do not commit credentials into a layer on a shared store; use a template layer.
+
+## Template layers
+
+A program in a layer may need a key. The layer then carries the file with a placeholder, and the client
+supplies the value at mount, with no server involved:
+
+```
+subimago-layer 1
+built_on -
+sealed 0
+P API_KEY                                    a parameter: mounting needs a value for it
+T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:API_KEY}} in it
+```
+
+- **Format.** `P` lines come before the entries, sorted. A `T` entry is an `F` entry whose chunks are the
+  unfilled text (at most 1 MiB). The header stays `subimago-layer 1`: a layer without templates keeps its
+  digest, the store server keeps finding manifests and chunk references, and a reader that does not know
+  `P` and `T` refuses the layer.
+- **Filling in** is one plain substitution: no conditions, no escaping (a value that goes into JSON or a
+  shell script must already fit there), and a value that looks like a placeholder is left alone. It
+  happens at mount, because the file's size depends on it, so the chunks of templates must be in the store
+  by then, even a lazy one. A missing value, a value nobody asked for, and a placeholder the layer does
+  not declare all fail the mount.
+- **The filled-in file exists in memory only.** `stack_id` covers the template, so the same stack, and
+  layers built on it, work with any key.
+- **Commit** is refused (`EPERM`, with the list of files) before anything is written if a file that came
+  from a template was changed, moved, linked or replaced, or if a changed file, symlink or name contains a
+  value of 8 bytes or more as it is. Deleting the file is fine. This catches accidents, not intent: a guest
+  can encode a value, and then nothing recognises it.
+- **The guest can read the values**, and so can every program in the stack. Give keys only to layers you
+  trust, and limit the network (`--net-allow-ports`) if the guest has one.
+
+- **In the page**, fields for the values appear above the boot button when the chosen stack needs any.
+  They stay in the page's memory: not in localStorage, and not in any request. A refused commit leaves
+  the machine running, so the file in the way can be removed. In the CLI a commit happens as the machine
+  goes away, so a refused one loses the session.
+
+Not yet: recipes that make templates.
+
+## Making layers in the page
+
+The *New layer* view makes a layer from files, commands, or both. Without commands no machine runs: files (typed or uploaded), folders, links and
+deletions, on top of a base or a saved state. `buildLayer` in `web/layers.js` writes the manifest:
+
+- `built_on` is the chosen stack, so the layer shows up under it.
+- Folders missing on the way to a file are added; which ones exist is read from the stack's manifests, so
+  the mode of an existing folder (`/root` is 700) is not touched.
+- Everything belongs to root, with time 0, so the same files give the same digest.
+- Paths under `/tmp`, `/run`, `/dev`, `/proc` and `/sys` are refused: the guest mounts over them.
+- A file with a `{{subimago:NAME}}` placeholder becomes a template unless told otherwise.
+
+With commands (one per line, `RUN` optional), a Worker boots a separate machine, types them into its
+shell and commits, as `subimago build` does (`web/recipe.js`, `crates/cli/src/build.rs`):
+
+- The files are mounted as a *draft* (`Vfs::mount_draft`): in place for the commands, but still counted as
+  changes, so the commit is one layer on the chosen stack. If a command fails, nothing is saved.
+- Templates of the new layer are added to its manifest afterwards. Commands do not see them, and building
+  needs no value for them. Templates in the stack underneath do need theirs.
+- The network is the page's relay, if there is one. There is no build cache.
+
+The Rust validator checks the result before anything is uploaded.
 
 ## Scope
 
@@ -199,11 +280,18 @@ import, persistence of an uncommitted upper across reloads.
 
 ## Open questions
 
-- Fixed chunk size (and whether to cap file size for single-chunk files).
-  **To benchmark** once commit exists: try e.g. 16/64/256 KiB on real layers
-  (base, python, node, a typical session upper). Measure dedup ratio across
-  layer versions, manifest size, request count and latency for lazy fetch,
-  and commit time.
+- Fixed chunk size: **64 KiB, kept after measuring** on `apk add python3` (1,353 files, 41 MB). Most files
+  are smaller than a chunk, so the size changes little. "Rounds" are the waits for data from boot through
+  `python3 -c 'import json,ssl,asyncio,http.client,sqlite3'`:
+
+  | chunk | new blobs | uploaded | rounds | downloaded |
+  |---|---|---|---|---|
+  | 16 KiB | 3,311 | 40.7 MB | 321 | 16.0 MB |
+  | 64 KiB | 1,683 | 41.0 MB | 280 | 17.1 MB |
+  | 256 KiB | 1,393 | 41.1 MB | 259 | 18.4 MB |
+  | 1 MiB | 1,351 | 41.1 MB | 248 | 18.4 MB |
+
+  Not measured: dedup across versions of a layer, which favours small chunks.
 - Which paths besides the tmpfs mounts should be excluded from commit
   (e.g. `/var/cache`)? **To benchmark:** diff the upper layer after typical
   sessions (apk add, pip install, login flows) and see what is noise.

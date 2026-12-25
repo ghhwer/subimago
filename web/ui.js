@@ -26,7 +26,7 @@ button.danger:hover:not(:disabled) { border-color: #f85149; color: #ff7b72; }
 .dim { color: #8b949e; }
 .chip { font-size: 11px; padding: 0 .4rem; border-radius: 9px; border: 1px solid #30363d; }
 .ok { color: #3fb950; border-color: #238636; } .err { color: #ff7b72; border-color: #f85149; } .warn { color: #d29922; border-color: #9e6a03; }
-button.b, select, input { background: #0e1116; color: #e6edf3; border: 1px solid #30363d; border-radius: 5px; padding: .2rem .5rem; font: inherit; }
+button.b, select, input, textarea { background: #0e1116; color: #e6edf3; border: 1px solid #30363d; border-radius: 5px; padding: .2rem .5rem; font: inherit; }
 button.b { cursor: pointer; } button.b:hover:not(:disabled) { border-color: #58a6ff; } button.b:disabled { opacity: .5; cursor: default; }
 input { min-width: 0; }
 .notice { padding: .4rem .6rem; border-radius: 6px; margin-bottom: .5rem; border: 1px solid #30363d; }
@@ -43,6 +43,9 @@ h4 { margin: .8rem 0 .3rem; font-size: 12px; color: #8b949e; font-weight: 600; t
 
 /** Nest `card(layer)` elements by dependency. */
 export const nest = (layers, children, card) => layers.map((l) => [card(l), children.has(l.digest) && h('div', { class: 'children' }, nest(children.get(l.digest), children, card))]);
+
+/** Says which values a layer needs before it can boot. */
+export const needs = (params) => params?.length > 0 && h('span', { class: 'chip warn', title: 'files in this layer are completed with these values when a machine boots' }, `needs ${params.join(', ')}`);
 
 export function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);

@@ -23,17 +23,18 @@ function unescapeName(s) {
   return dec.decode(Uint8Array.from(bytes));
 }
 
-const TYPES = { D: 'dir', O: 'opaque', F: 'file', L: 'link', W: 'whiteout' };
+const TYPES = { D: 'dir', O: 'opaque', F: 'file', T: 'file', L: 'link', W: 'whiteout' };
 
 /** Parse manifest text. Throws on anything malformed (callers should only pass checked manifests). */
 export function parseManifest(text) {
   const lines = text.split('\n');
   if (lines[0] !== 'subimago-layer 1') throw new Error('not a layer manifest');
   const builtOn = lines[1]?.startsWith('built_on ') ? lines[1].slice(9) : '-';
-  const entries = [];
+  const entries = [], params = [];
   for (const line of lines.slice(3)) {
     if (!line) continue;
     const f = line.split(' ');
+    if (f[0] === 'P') { params.push(f[1]); continue; } // a value its templates need
     const type = TYPES[f[0]];
     if (!type) throw new Error(`bad entry type ${f[0]}`);
     const e = { type, path: unescapeName(f[1]), mode: 0, uid: 0, gid: 0, mtime: 0, size: 0, chunks: [], target: '' };
@@ -42,11 +43,12 @@ export function parseManifest(text) {
     }
     if (type === 'file') {
       e.size = +f[6];
+      if (f[0] === 'T') e.template = true; // shown as stored, with its placeholders
       if (f[7] !== '-') e.chunks = f[7].split(',').map((c) => { const [digest, len] = c.split(':'); return { digest, len: +len }; });
     } else if (type === 'link') e.target = unescapeName(f[6]);
     entries.push(e);
   }
-  return { builtOn: builtOn === '-' ? null : builtOn, sealed: lines[2] === 'sealed 1', entries };
+  return { builtOn: builtOn === '-' ? null : builtOn, sealed: lines[2] === 'sealed 1', params, entries };
 }
 
 const parentOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
@@ -155,6 +157,118 @@ export function fmtMode(type, mode) {
   const t = type === 'dir' ? 'd' : type === 'link' ? 'l' : '-';
   const bits = 'rwxrwxrwx';
   return t + Array.from(bits, (c, i) => (mode & (1 << (8 - i)) ? c : '-')).join('');
+}
+
+// ---- making a layer ----
+
+/** `built_on` of a layer that goes on this stack (must match `stack_id` in crates/vfs/src/layer.rs). */
+export const stackId = (stack) => sha256hex(new TextEncoder().encode(`subimago-stack 1\n${stack.map((d) => `${d}\n`).join('')}`));
+
+/** The names in a file's {{subimago:NAME}} placeholders, sorted. Throws on a malformed one, as the mount would. */
+export function placeholders(bytes) {
+  const text = new TextDecoder('latin1').decode(bytes);
+  const names = new Set();
+  for (let i = text.indexOf('{{subimago:'); i >= 0; i = text.indexOf('{{subimago:', i + 1)) {
+    const m = /^\{\{subimago:([A-Za-z_][A-Za-z0-9_]{0,63})\}\}/.exec(text.slice(i, i + 80));
+    if (!m) throw new Error('a {{subimago:NAME}} placeholder is malformed (NAME is letters, digits and _)');
+    names.add(m[1]);
+  }
+  return [...names].sort();
+}
+
+const CHUNK = 64 * 1024, MAX_TEMPLATE = 1 << 20;
+const PLAIN = /[A-Za-z0-9._\-+@,=~/]/;
+const escapeName = (s) => Array.from(new TextEncoder().encode(s), (c) => (c < 128 && PLAIN.test(String.fromCharCode(c)) ? String.fromCharCode(c) : `%${c.toString(16).padStart(2, '0')}`)).join('');
+const byBytes = (a, b) => compare(new TextEncoder().encode(a), new TextEncoder().encode(b));
+// The guest mounts something else here, so a layer's files would never be seen.
+const COVERED = ['proc', 'sys', 'dev', 'tmp', 'run'];
+
+/**
+ * Make a layer. `items`: { kind: 'file'|'dir'|'link'|'delete', path, mode, bytes, template, target }; `below`: the
+ * merged stack it goes on (mergeStack), which says what exists already; `builtOn`: that stack's id.
+ * Directories missing on the way to a file are added. Returns { digest, blobs: [{ digest, bytes }], params };
+ * the manifest is the last blob. Throws, with a message for a person, on anything that cannot work.
+ */
+export async function buildLayer(items, below, builtOn) {
+  const out = new Map();
+  const params = new Set();
+  const blobs = new Map();
+  if (!items.length) throw new Error('the layer is empty');
+  for (const it of items) {
+    const path = it.path.trim().replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!path || path.split('/').some((c) => !c || c === '.' || c === '..') || path.includes('\0')) throw new Error(`"${it.path}" is not a usable path`);
+    if (COVERED.includes(path.split('/')[0])) throw new Error(`/${path}: the guest mounts something else over /${path.split('/')[0]}`);
+    if (out.has(path)) throw new Error(`/${path} is there twice`);
+    const mode = String(it.mode ?? (it.kind === 'dir' ? '755' : '644'));
+    if (!/^[01]?[0-7]{3}$/.test(mode)) throw new Error(`/${path}: "${mode}" is not a mode (such as 644 or 755)`);
+    const meta = `${escapeName(path)} ${mode.replace(/^0+(?=.)/, '')} 0 0 0`;
+    if (it.kind === 'delete') {
+      if (!below.has(path)) throw new Error(`/${path} is not there to delete`);
+      out.set(path, `W ${escapeName(path)}`);
+    } else if (it.kind === 'dir') out.set(path, `D ${meta}`);
+    else if (it.kind === 'link') {
+      if (!it.target) throw new Error(`/${path}: the link has no target`);
+      out.set(path, `L ${meta.replace(/ \d+ 0 0 0$/, ' 777 0 0 0')} ${escapeName(it.target)}`);
+    } else {
+      const bytes = it.bytes ?? new Uint8Array(0);
+      if (it.template) {
+        if (bytes.length > MAX_TEMPLATE) throw new Error(`/${path}: a file with values to fill in can have at most 1 MiB`);
+        const names = placeholders(bytes);
+        if (!names.length) throw new Error(`/${path}: it has no {{subimago:NAME}} placeholder`);
+        names.forEach((n) => params.add(n));
+      }
+      const refs = [];
+      for (let o = 0; o < bytes.length; o += CHUNK) {
+        const part = bytes.slice(o, o + CHUNK);
+        const digest = await sha256hex(part);
+        blobs.set(digest, part);
+        refs.push(`${digest}:${part.length}`);
+      }
+      out.set(path, `${it.template ? 'T' : 'F'} ${meta} ${bytes.length} ${refs.join(',') || '-'}`);
+    }
+  }
+  const made = new Map(items.map((it) => [it.path.trim().replace(/^\/+/, '').replace(/\/+$/, ''), it.kind]));
+  for (const [path, kind] of made) {
+    if (kind === 'delete') continue;
+    for (let p = parentOf(path); p; p = parentOf(p)) {
+      const type = made.get(p) ?? below.get(p)?.entry.type;
+      if (type === undefined) { if (!out.has(p)) out.set(p, `D ${escapeName(p)} 755 0 0 0`); }
+      else if (type !== 'dir') throw new Error(`/${path}: /${p} is not a directory${type === 'link' ? ' but a link: use the path it points to' : ''}`);
+    }
+  }
+  const names = [...params].sort();
+  const lines = [...out.keys()].sort(byBytes).map((p) => out.get(p));
+  const manifest = new TextEncoder().encode(['subimago-layer 1', `built_on ${builtOn}`, 'sealed 0', ...names.map((n) => `P ${n}`), ...lines, ''].join('\n'));
+  const digest = await sha256hex(manifest);
+  return { digest, params: names, blobs: [...Array.from(blobs, ([digest, bytes]) => ({ digest, bytes })), { digest, bytes: manifest }] };
+}
+
+/** The path as bytes, from the way a manifest writes it. */
+const pathBytes = (s) => Uint8Array.from(s.match(/%[0-9a-f]{2}|[^%]/g) ?? [], (c) => (c[0] === '%' ? parseInt(c.slice(1), 16) : c.charCodeAt(0)));
+const compare = (x, y) => {
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
+  return x.length - y.length;
+};
+
+/** Put the entries and parameters of `extra` (made by buildLayer to go on top of `layer`) into `layer`. Both and the result: { digest, blobs, params }. */
+export async function joinLayers(layer, extra) {
+  // Works on the lines as they are, so a name that is not UTF-8 survives.
+  const lines = (l) => new TextDecoder().decode(l.blobs.find((b) => b.digest === l.digest).bytes).split('\n').filter(Boolean);
+  const a = lines(layer), b = lines(extra);
+  const split = (list) => [list.slice(3).filter((l) => l.startsWith('P ')), list.slice(3).filter((l) => !l.startsWith('P '))];
+  const [pa, ea] = split(a), [pb, eb] = split(b);
+  const out = new Map(ea.map((l) => [l.split(' ')[1], l]));
+  for (const l of eb) {
+    const path = l.split(' ')[1];
+    // A folder deleted and made again must not show what the layers below have in it.
+    out.set(path, l[0] === 'D' && out.get(path)?.[0] === 'W' ? `O${l.slice(1)}` : l);
+  }
+  const entries = [...out].map(([p, l]) => [pathBytes(p), l]).sort((x, y) => compare(x[0], y[0])).map((x) => x[1]);
+  const params = [...new Set([...pa, ...pb])].sort();
+  const bytes = new TextEncoder().encode([...a.slice(0, 3), ...params, ...entries, ''].join('\n'));
+  const digest = await sha256hex(bytes);
+  const blobs = [...layer.blobs, ...extra.blobs].filter((x) => x.digest !== layer.digest && x.digest !== extra.digest);
+  return { digest, params: params.map((p) => p.slice(2)), blobs: [...blobs, { digest, bytes }] };
 }
 
 // ---- dependencies: which layers go together ----

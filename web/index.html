@@ -41,6 +41,10 @@
   nav#tabs button { background: none; color: var(--dim); border-radius: 0; border-bottom: 2px solid transparent; }
   nav#tabs button[aria-selected=true] { color: var(--fg); border-bottom-color: var(--accent); }
   #bootbar { border-top: 1px solid var(--line); background: var(--panel); padding: .6rem 1rem; display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; }
+  #params { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; }
+  #params[hidden] { display: none; }
+  #params input[type=password] { width: 16rem; }
+  subimago-builder { flex: 1; --content: 60rem; }
   #bootbar details { flex: 1; min-width: 0; }
   #bootbar details > div { display: flex; flex-wrap: wrap; gap: .6rem 1rem; padding-top: .6rem; }
   select { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; font: 12px ui-monospace, monospace; }
@@ -77,6 +81,7 @@
   <nav id="tabs" role="tablist">
     <button id="tab-machine" role="tab" aria-selected="true">Machine</button>
     <button id="tab-catalog" role="tab" aria-selected="false">Catalog</button>
+    <button id="tab-builder" role="tab" aria-selected="false">New layer</button>
   </nav>
   <button id="stop" class="secondary" disabled>Stop</button>
   <button id="commit" class="secondary" disabled title="Save what the guest changed on disk as a new layer">Commit layer</button>
@@ -97,10 +102,15 @@
         <div id="setup" class="screen active">
           <subimago-stack id="layers"></subimago-stack>
           <div id="bootbar">
+            <div id="params" hidden></div>
             <button id="boot">Boot Linux</button>
             <details>
-              <summary>Boot options: kernel, network, command line</summary>
+              <summary>Boot options: memory, cores, disk, network, kernel</summary>
               <div>
+                <label title="The guest's RAM. 2 GiB and more uses the 64-bit build, which is slower and runs one core at a time">memory <select id="ram"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option><option value="2048">2 GiB</option><option value="4096">4 GiB</option></select></label>
+                <label title="Several run at once, each on a core of this computer">cores <select id="harts"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
+                <label title="How much the machine can write before its disk is full. Kept in this tab's memory until it is committed">writable disk <select id="disk"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option></select></label>
+                <label title="Files come from the layer store. Ahead: all of them, in the background, so programs do not wait for each one. As needed: only what is opened, which saves memory and traffic">load layers <select id="load"><option value="ahead">ahead</option><option value="needed">as needed</option></select></label>
                 <label title="URL of a subimago relay (make relay). Empty: the guest has no network at all.">relay <input id="relay" type="text" placeholder="none: the guest is offline"></label>
                 <label title="Only if the relay was started with a token. Not saved.">token <input id="relaytoken" type="password" autocomplete="off"></label>
                 <label>kernel <select id="kernel"></select></label>
@@ -129,6 +139,9 @@
     </div>
     <div id="view-catalog" class="view">
       <subimago-catalog id="catalog"></subimago-catalog>
+    </div>
+    <div id="view-builder" class="view">
+      <subimago-builder id="maker"></subimago-builder>
     </div>
   </div>
 </main>

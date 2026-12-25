@@ -5,7 +5,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -125,6 +125,45 @@ test('browse: directories, search, and a verified file preview', async (t) => {
   q.value = 'busybox';
   q.dispatchEvent(new (catalog.ownerDocument.defaultView.Event)('input'));
   assert.ok(rows().some((r) => r === 'bin/busybox'), `search finds full paths: ${rows().slice(0, 5)}`);
+});
+
+test('data no layer uses is shown in the catalog and cleaned up on request', async (t) => {
+  if (!ready) return t.skip();
+  const d = sha('left behind');
+  writeFileSync(`${storeDir}/${d}`, 'left behind');
+  utimesSync(`${storeDir}/${d}`, 1e9, 1e9);
+  click($('tab-catalog'));
+  tab('Layers');
+  const prune = await wait(() => catalog.shadowRoot.querySelector('#prune'), 'the offer to clean up');
+  assert.match(catalog.shadowRoot.textContent, /blobs \(.*\) belong to no layer/);
+  click(prune);
+  await wait(() => !existsSync(`${storeDir}/${d}`), 'removed');
+  await wait(() => !catalog.shadowRoot.querySelector('#prune'), 'nothing left to offer');
+  assert.ok(panel.stack.every((l) => l.usable));
+});
+
+test('picking another stack while one is being checked never mixes the two up', async (t) => {
+  if (!ready) return t.skip();
+  await settled(1);
+  const l = await put(manifest('D quick 755 0 0 0'));
+  const remove = () => panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: l }, bubbles: true }));
+  add(l);
+  add(l);
+  await settled(2); // once, however often it was clicked
+  remove();
+  await settled(1);
+  const fast = globalThis.fetch, seen = new Set();
+  globalThis.fetch = async (u, o) => { if (String(u).startsWith('blob/')) await new Promise((r) => setTimeout(r, 300)); return fast(u, o); };
+  let watch = setTimeout(function look() { panel.stack.forEach((x) => seen.add(x.status)); watch = setTimeout(look, 2); }, 0);
+  try {
+    remove(); // not in it, but the stack is checked again
+    add(l);   // arrives while that waits for the base
+    await settled(2);
+    await new Promise((r) => setTimeout(r, 700));
+  } finally { clearTimeout(watch); globalThis.fetch = fast; }
+  assert.deepEqual([...seen], ['ok']);
+  remove();
+  await settled(1);
 });
 
 test('a damaged layer is flagged and blocks every layer above it; removing it heals the stack', async (t) => {
@@ -274,6 +313,121 @@ test('one health indicator, and saved states that bring their dependencies with 
   for (const d of saved) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
 });
 
+test('a layer with a key is made in the page, asks for it before boot, and gives it to the worker only', async (t) => {
+  if (!ready) return t.skip();
+  const Ev = panel.ownerDocument.defaultView.Event;
+  const maker = $('maker'), q = (sel) => maker.shadowRoot.querySelector(sel);
+  const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
+  const saved = panel.stack.slice(1).map((l) => l.digest), root = panel.stack[0].digest;
+  click($('tab-builder'));
+  await wait(() => q('#on')?.options.length > 0, 'states to build on');
+  assert.equal(q('#create').disabled, true, 'nothing to make yet');
+  q('#on').value = root;
+  q('#on').dispatchEvent(new Ev('change'));
+  click(q('[data-new=file]'));
+  type(q('[data-field=path]'), '/tmp/app.conf');
+  type(q('textarea'), 'key={{subimago:API_KEY}}\n');
+  assert.equal(q('[data-field=template]').checked, true, 'the placeholder is noticed');
+  assert.match(q('.card.item').textContent, /asks for API_KEY/);
+  click(q('#create'));
+  await wait(() => /Not saved: .*mounts something else/.test(q('.notice')?.textContent ?? ''), 'a path nobody would see is refused');
+  type(q('[data-field=path]'), '/etc/app.conf');
+  click(q('#create'));
+  await wait(() => /Saved layer .* asks for API_KEY/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
+  click(button(maker.shadowRoot, 'Select it in Machine'));
+  await wait(() => panel.stack.length === 2 && panel.stack[1].digest !== saved[0], 'selected');
+  const layer = panel.stack[1];
+  assert.deepEqual([layer.usable, layer.builtOn, panel.stack[0].digest], [true, true, root]);
+  await wait(() => /needs API_KEY/.test(card(panel, layer.digest).textContent), 'the card says so');
+
+  assert.equal($('params').hidden, false);
+  click($('boot'));
+  await wait(() => /enter a value for API_KEY/.test($('status').textContent), () => $('status').textContent);
+  assert.equal(workers.length, 0);
+  type($('params').querySelector('[data-param=API_KEY]'), 'sk-page-secret');
+  click($('boot'));
+  await wait(() => workers.length === 1, 'worker', 30000);
+  const { fs } = workers[0].sent[0];
+  assert.deepEqual(fs.params, { API_KEY: 'sk-page-secret' });
+  assert.equal(fs.blobs.length, 3, 'two manifests and the template');
+  assert.ok(!JSON.stringify({ ...localStorage }).includes('sk-page-secret'), 'not remembered');
+
+  workers[0].onmessage({ data: { type: 'commit-failed', message: 'commit refused: /etc/app.conf' } });
+  assert.match($('running').shadowRoot.textContent, /commit refused/);
+  assert.deepEqual([$('stop').disabled, $('commit').disabled], [false, false], 'the machine is still running');
+
+  click($('stop'));
+  workers.length = 0;
+  click(button(card(panel, root), 'select'));
+  await settled(1);
+  assert.equal($('params').hidden, true);
+  for (const d of saved) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
+});
+
+test('commands run in a machine of their own, and files, commands and templates make one layer', async (t) => {
+  if (!ready) return t.skip();
+  const Ev = panel.ownerDocument.defaultView.Event;
+  const maker = $('maker'), q = (sel) => maker.shadowRoot.querySelector(sel);
+  const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
+  const root = panel.stack[0].digest;
+  const file = (path, text) => { click(q('[data-new=file]')); type(q('[data-field=path]'), path); type(q('textarea:not(#commands)'), text); };
+  const say = (w, text) => w.onmessage({ data: { type: 'output', data: new TextEncoder().encode(text) } });
+  const typed = (w) => w.sent.filter((m) => m.type === 'input').map((m) => new TextDecoder().decode(m.data));
+  // The stub takes the place of the guest: it answers each thing typed with `reply(what)`.
+  const build = async (reply) => {
+    workers.length = 0;
+    click(q('#create'));
+    await wait(() => workers.length === 1, () => 'worker: ' + q('.notice')?.textContent, 30000);
+    const w = workers[0];
+    say(w, 'boot messages\r\n/ # \x1b[6n');
+    for (let n = 1; ; n++) {
+      await wait(() => typed(w).length >= n || w.sent.some((m) => m.type === 'commit') || q('#create').textContent === 'Create layer', () => `step ${n}`);
+      if (typed(w).length < n) return w;
+      say(w, reply(typed(w)[n - 1]));
+    }
+  };
+  click($('tab-builder'));
+  await wait(() => q('#on')?.options.length > 0, 'states');
+  q('#on').value = root;
+  q('#on').dispatchEvent(new Ev('change'));
+  file('/opt/tool/conf', 'plain');
+  file('/opt/tool/key', '{{subimago:TOOL_KEY}}');
+  type(q('#commands'), 'RUN apk add thing\necho hi');
+
+  // A command that fails: nothing is saved, and what was entered is still there.
+  await build((s) => (s.includes('apk add thing') ? 'ERROR: no such package\r\n@@subimago 1\r\n' : '@@subimago 0\r\n'));
+  await wait(() => /Not saved: .apk add thing. failed with status 1/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
+  assert.match(q('#log').textContent, /RUN apk add thing\nERROR: no such package/);
+  assert.match(q('#commands').value, /echo hi/);
+
+  // Cancelling while it boots.
+  workers.length = 0;
+  click(q('#create'));
+  await wait(() => workers.length === 1, 'worker', 30000);
+  click(q('#cancel'));
+  await wait(() => /Not saved: cancelled/.test(q('.notice')?.textContent ?? ''), 'cancelled');
+
+  const w = await build(() => '@@subimago 0\r\n');
+  const { fs, type: first } = w.sent[0];
+  assert.deepEqual([first, fs.base, fs.layers, fs.params], ['start', root, [], {}], 'no value is asked for');
+  const draft = fs.blobs.map((b) => new TextDecoder().decode(b)).find((b) => sha(b) === fs.draft);
+  assert.match(draft, /F opt\/tool\/conf/);
+  assert.doesNotMatch(draft, /key/, 'commands do not see a file that asks for a key');
+  assert.match(typed(w).at(-1), /^sync/);
+  // The guest's commit: the draft and what the commands did.
+  const made = draft.trimEnd() + '\nD opt/tool/zz 755 0 0 0\n';
+  w.onmessage({ data: { type: 'commit', digest: sha(made), blobs: [{ digest: sha(made), bytes: new Uint8Array(Buffer.from(made)) }] } });
+  await wait(() => /Saved layer .* asks for TOOL_KEY/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
+  const digest = q('#on').value; // the next one goes on top of it
+  const text = readFileSync(`${storeDir}/${digest}`, 'utf8');
+  assert.match(text, /P TOOL_KEY\n[\s\S]*F opt\/tool\/conf .*\nT opt\/tool\/key .*\nD opt\/tool\/zz/);
+  assert.ok(existsSync(`${storeDir}/${sha('plain')}`), 'the data of the files is uploaded');
+  assert.ok(!existsSync(`${storeDir}/${sha(made)}`), 'the layer without the template is not');
+  assert.equal(q('#commands').value, '');
+  workers.length = 0;
+  click($('tab-machine'));
+});
+
 test('before boot the machine is being set up, and the side panels are locked', async (t) => {
   if (!ready) return t.skip();
   assert.ok(active('view-machine') && active('setup') && !active('console'));
@@ -284,6 +438,7 @@ test('before boot the machine is being set up, and the side panels are locked', 
 
 test('boot passes only validated manifests; commit uploads chunks then the manifest, and the layer joins the stack', async (t) => {
   if (!ready) return t.skip();
+  for (const [id, v] of [['ram', '512'], ['disk', '1024']]) { $(id).value = v; $(id).onchange(); }
   click($('boot'));
   await wait(() => workers.length === 1, 'worker spawn', 30000);
   const start = workers[0].sent[0];
@@ -292,6 +447,10 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.deepEqual(start.fs.layers, [panel.stack[1].digest]);
   assert.equal(start.fs.blobs.length, 2, 'manifests only: data streams later');
   assert.equal(start.fs.storeUrl, 'blob/');
+  assert.deepEqual([start.ramMib, start.harts, start.fs.spaceMib], [512, 1, 1024], 'as set below, and one core');
+  assert.equal(localStorage.getItem('subimago.ram'), '512', 'remembered');
+  assert.equal(new Set(start.fs.ahead.map((c) => c.digest)).size, start.fs.ahead.length);
+  assert.ok(start.fs.ahead.length > 50 && start.fs.ahead.every((c) => c.len > 0), 'the layers’ data, to load ahead');
   assert.equal($('commit').disabled, false);
   assert.ok(panel.stack.every((l) => l.running), 'both layers are marked as part of the running guest');
   assert.ok(active('console') && !active('setup'), 'the stack builder gives way to the console');
@@ -306,7 +465,7 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.match(strip(), /guest memory 64-bit/);
   assert.match(strip(), /JIT on · 7 blocks · 2 KiB/);
   assert.match(strip(), /root layered 9p/);
-  assert.match(strip(), /layer data streamed lazily/);
+  assert.match(strip(), /layer data loaded ahead/);
 
   // The worker reports a commit: one chunk, one manifest.
   const chunk = Buffer.from('written by the guest');

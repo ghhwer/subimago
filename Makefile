@@ -48,14 +48,15 @@ baremetal: ## Build the bare-metal machine tests (needs fetch-isa's toolchain); 
 # (`rustup component add rust-src`) and builds the standard library from source.
 WASM64 = RUSTC_BOOTSTRAP=1 $(CARGO) build -p subimago-web --target wasm64-unknown-unknown --release -Zbuild-std=std,panic_abort
 
-web: ## Build the wasm modules for the web UI: web/subimago.wasm (32-bit memory) and web/subimago64.wasm (64-bit, if the toolchain can)
+web: ## Build the wasm modules for the web UI: web/subimago.wasm (32-bit memory) and, if the toolchain can, web/subimago64.wasm (64-bit) and web/subimago-mt.wasm (several harts at once)
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
 	cp target/wasm32-unknown-unknown/release/subimago_web.wasm web/subimago.wasm
 	@$(WASM64) && cp target/wasm64-unknown-unknown/release/subimago_web.wasm web/subimago64.wasm || echo "note: skipped the wasm64 build (needs the rust-src component); the page will use the 32-bit module"
+	@$(MAKE) web-threads && cp target/wasm-mt/wasm32-unknown-unknown/release/subimago_web.wasm web/subimago-mt.wasm || echo "note: skipped the threaded build (needs the rust-src component); several harts will take turns in the page"
 
 # The module with harts on threads: shared memory and atomics, so it IMPORTS its memory (the
-# ordinary modules import nothing). Not served by the page yet; see docs/SMP.md.
-THREADS_FLAGS = -C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=1073741824 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base -C link-arg=--export=__stack_pointer
+# ordinary modules import nothing). The page uses it for several harts; see docs/SMP.md.
+THREADS_FLAGS = -C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=4294967296 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base -C link-arg=--export=__stack_pointer
 
 web-threads: ## Build target/wasm-mt/.../subimago_web.wasm, the wasm module for harts on Workers (needs rust-src)
 	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(THREADS_FLAGS)" $(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release -Zbuild-std=std,panic_abort --target-dir target/wasm-mt

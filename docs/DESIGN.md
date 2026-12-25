@@ -237,8 +237,8 @@ the JavaScript API and the CLI.
 
 | Setting | Today | What it takes |
 |---|---|---|
-| **Memory** | settable in the CLI (`--mem`) and the JavaScript API (`ramMib`); the page always uses 256 MiB; above 4 GiB needs the wasm64 build | a control on the page, and sensible bounds checked against what the browser will allocate |
-| **Core count** | 1 to 16 in the CLI (`--harts`, `--threads`) and the JavaScript API (`harts`, interleaved); the page always uses one | a control on the page, and a Worker per hart for real parallelism there |
+| **Memory** | `--mem` in the CLI, `ramMib` in the JavaScript API, 256 MiB to 4 GiB in the page (from 2 GiB with the wasm64 build) | asking the browser what it can allocate before offering it |
+| **Core count** | 1 to 16 in the CLI (`--harts`, `--threads`) and the JavaScript API (`harts`, interleaved); 1, 2, 4 or 8 in the page, on a Worker each | faster boot with several |
 | **Max MIPS** | none: the machine runs as fast as the host allows | the host pacing `run()` slices against a budget per unit of real time |
 
 **Max MIPS** is for keeping many instances from starving each other and the page.
@@ -250,8 +250,6 @@ throttled guest would see its clock run slow unless the pacing accounts for it.
 which is deterministic and the default, and a thread per hart, which is faster but not
 deterministic. Lock-step testing relies on the first, so it stays. What is left:
 
-- The page starts one hart. It needs a control and, for threads, a Worker per hart running
-  the shared-memory module (`make web-threads`).
 - Threaded harts have no automated test with the 9p filesystem or networking.
 
 ## Why our own core

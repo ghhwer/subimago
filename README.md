@@ -37,9 +37,7 @@ Working:
 Not yet:
 
 - No inbound connections and no traceroute.
-- One CPU core. Python and Node inside the guest are still goals.
-- No machine size controls on the page: it always boots with 256 MiB and runs as fast as
-  it can.
+- No speed limit: a machine runs as fast as it can.
 
 ## Getting started
 
@@ -87,8 +85,12 @@ Downloads and build output go under `image/cache/`.
 To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
 `subimago run` gives the guest one CPU core. `--harts N` gives it up to 16 that take turns on one
-thread (repeatable, no faster); add `--threads` to run each on its own thread. The page uses one
-core for now. See [docs/SMP.md](docs/SMP.md).
+thread (repeatable, no faster); add `--threads` to run each on its own thread. In the page,
+choose *cores* under Boot options or in New layer; they run at once where the browser can share memory
+between Workers (localhost or https). See [docs/SMP.md](docs/SMP.md).
+
+Memory and writable disk are `--mem MiB` and `--disk MiB`, and selectors in the same two places in the page.
+2 GiB of memory and more uses the 64-bit module, which is slower and runs one core at a time.
 
 `make help` lists every target.
 
@@ -130,6 +132,26 @@ The layer goes into the page's store (`--store` to change it), so it appears on 
 view under its base. A recipe has networking unless you pass `--no-net`. There is no build cache:
 every run does all the steps again. Two layers built separately on `alpine` cannot be stacked on
 each other; to get both, put the first one's digest on the second recipe's `FROM` line.
+
+The page does the same under **New layer**: choose what to build on, add files if you need any, and write
+the commands one per line, for example `RUN apk add --no-cache python3`.
+
+### Layers that need a key
+
+A layer can hold a file with a placeholder, such as `key={{subimago:API_KEY}}`. Whoever runs the layer
+supplies the value on their own machine; the store never sees it:
+
+```sh
+subimago layer build mylayer --store STORE --template etc/app.conf   # prints the digest, and "needs API_KEY"
+API_KEY=... subimago run ... --layer DIGEST --param API_KEY          # or --param API_KEY=@file
+```
+
+In the page, make such a layer under **New layer**: write the file with its placeholder, press **Create
+layer**, then **Select it in Machine**. The page asks for the value above **Boot Linux** and keeps it in
+memory only.
+
+Saving a session is refused if it would put the value in a layer.
+See [docs/STORAGE.md](docs/STORAGE.md#template-layers).
 
 ### Page options
 

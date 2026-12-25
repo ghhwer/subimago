@@ -6,6 +6,7 @@
 //! Errors are Linux errno values, ready for 9P's `Rlerror`.
 
 use crate::layer::*;
+use crate::template::{render, Params, MAX_RENDERED};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -51,13 +52,23 @@ pub struct Quota {
 
 impl Default for Quota {
     fn default() -> Self {
-        Self { max_upper_bytes: 256 << 20, max_file: 256 << 20, max_inodes: 400_000 }
+        Self::with_space(256)
+    }
+}
+
+impl Quota {
+    /// Room for `mib` MiB of file data, in one file or many.
+    pub fn with_space(mib: u64) -> Self {
+        let bytes = mib.saturating_mul(1 << 20);
+        Self { max_upper_bytes: bytes, max_file: bytes, max_inodes: 400_000 }
     }
 }
 
 enum FileData {
     Chunks { size: u64, chunks: Vec<(Digest, u32)> },
     Owned(Vec<u8>),
+    /// A filled-in template. Never goes to the store: a commit sees the template it came from.
+    Rendered { data: Rc<Vec<u8>>, size: u64, chunks: Vec<(Digest, u32)> },
 }
 
 enum NodeKind {
@@ -75,6 +86,8 @@ struct Node {
     ctime: u64,
     nlink: u32,
     ro: bool,
+    /// Started as a filled-in template: whatever became of it since, it is never committed.
+    secret: bool,
     refs: u32,
 }
 
@@ -140,6 +153,10 @@ pub struct Vfs {
     failed: HashSet<Digest>,
     upper_bytes: u64,
     live: usize,
+    /// What the templates were filled in with, to recognise it at commit.
+    params: Params,
+    /// Filled-in templates by path, between `mount` and `build`.
+    rendered: HashMap<Vec<u8>, Rc<Vec<u8>>>,
     pub quota: Quota,
     pub limits: Limits,
     /// Seconds, set by the caller (guest time) before operations.
@@ -199,20 +216,53 @@ impl Vfs {
     /// Mount `base` plus up to [`MAX_LAYERS`] layers (bottom to top). Every manifest
     /// is verified against its digest and validated; nothing is trusted.
     pub fn mount(store: Rc<dyn Store>, base: &Digest, layers: &[Digest], quota: Quota, limits: Limits) -> Result<Vfs, String> {
+        Self::mount_with(store, base, layers, Params::default(), quota, limits)
+    }
+
+    /// [`Vfs::mount`] for a stack with templates: `params` must have a value for every parameter the
+    /// layers declare, and no others. The templates' chunks must be in the store already, even a lazy one.
+    pub fn mount_with(store: Rc<dyn Store>, base: &Digest, layers: &[Digest], params: Params, quota: Quota, limits: Limits) -> Result<Vfs, String> {
         if layers.len() > MAX_LAYERS {
             return Err(format!("too many layers (max {MAX_LAYERS})"));
         }
         let mut map = BTreeMap::new();
+        let mut declared = HashSet::new();
+        let mut rendered = HashMap::new();
+        let mut room = MAX_RENDERED;
         for d in std::iter::once(base).chain(layers) {
             let bytes = fetch(&*store, d).map_err(|e| e.to_string())?;
             let m = Manifest::decode(&bytes, &limits).map_err(|e| format!("layer {}: {e}", hex(d)))?;
             if m.sealed {
                 return Err(format!("layer {} is sealed; sealed layers are not supported yet", hex(d)));
             }
+            let missing: Vec<&str> = m.params.iter().map(|p| p.as_str()).filter(|p| !params.has(p)).collect();
+            if !missing.is_empty() {
+                return Err(format!("layer {} needs a value for: {}", hex(d), missing.join(", ")));
+            }
+            for e in &m.entries {
+                if let Kind::Template { chunks, .. } = &e.kind {
+                    let bad = |why: String| format!("layer {}: template {:?}: {why}", hex(d), String::from_utf8_lossy(&e.path));
+                    let mut text = Vec::new();
+                    for (c, len) in chunks {
+                        let data = fetch(&*store, c).map_err(|e| bad(e.to_string()))?;
+                        if data.len() != *len as usize {
+                            return Err(bad("a chunk has the wrong length".into()));
+                        }
+                        text.extend(data);
+                    }
+                    let data = render(&text, &m.params, &params, room).map_err(bad)?;
+                    room -= data.len();
+                    rendered.insert(e.path.clone(), Rc::new(data));
+                }
+            }
             apply_layer(&mut map, &m).map_err(|e| format!("layer {}: {e}", hex(d)))?;
+            declared.extend(m.params);
             if map.len() > limits.max_entries {
                 return Err("too many entries after merging layers".into());
             }
+        }
+        if let Some(p) = params.names().find(|p| !declared.contains(*p)) {
+            return Err(format!("no layer has a parameter {p}"));
         }
         let mut v = Vfs {
             nodes: Vec::new(),
@@ -226,11 +276,23 @@ impl Vfs {
             failed: HashSet::new(),
             upper_bytes: 0,
             live: 0,
+            params,
+            rendered,
             quota,
             limits,
             now: 0,
         };
         v.build(map)?;
+        Ok(v)
+    }
+
+    /// [`Vfs::mount_with`], with one more layer on top that counts as changes made since: a commit covers it
+    /// too, and is built on `base` and `layers` only.
+    pub fn mount_draft(store: Rc<dyn Store>, base: &Digest, layers: &[Digest], draft: &Digest, params: Params, quota: Quota, limits: Limits) -> Result<Vfs, String> {
+        let below = Self::mount_with(store.clone(), base, layers, params.clone(), quota, limits)?;
+        let mut v = Self::mount_with(store, base, &[layers, &[*draft]].concat(), params, quota, limits)?;
+        v.lower = below.lower;
+        v.layers.pop();
         Ok(v)
     }
 
@@ -245,7 +307,7 @@ impl Vfs {
         self.free.clear();
         self.live = 0;
         self.upper_bytes = 0;
-        let root = Node { kind: NodeKind::Dir { children: BTreeMap::new(), parent: ROOT }, mode: 0o755, uid: 0, gid: 0, mtime: 0, ctime: 0, nlink: 1, ro: false, refs: 0 };
+        let root = Node { kind: NodeKind::Dir { children: BTreeMap::new(), parent: ROOT }, mode: 0o755, uid: 0, gid: 0, mtime: 0, ctime: 0, nlink: 1, ro: false, secret: false, refs: 0 };
         self.nodes.push(Some(root));
         self.live = 1;
         let mut dirs: HashMap<Vec<u8>, u64> = HashMap::new();
@@ -258,11 +320,16 @@ impl Vfs {
             let kind = match &e.kind {
                 Kind::Dir { .. } => NodeKind::Dir { children: BTreeMap::new(), parent },
                 Kind::File { size, chunks } => NodeKind::File(FileData::Chunks { size: *size, chunks: chunks.clone() }),
+                Kind::Template { size, chunks } => {
+                    let data = self.rendered.get(path).ok_or("template not filled in")?.clone();
+                    NodeKind::File(FileData::Rendered { data, size: *size, chunks: chunks.clone() })
+                }
                 Kind::Symlink(t) => NodeKind::Symlink(t.clone()),
                 Kind::Whiteout => continue,
             };
             let is_dir = matches!(kind, NodeKind::Dir { .. });
-            let ino = self.alloc(Node { kind, mode: e.mode, uid: e.uid, gid: e.gid, mtime: e.mtime, ctime: e.mtime, nlink: 1, ro: false, refs: 0 }).map_err(|_| "too many inodes")?;
+            let secret = matches!(kind, NodeKind::File(FileData::Rendered { .. }));
+            let ino = self.alloc(Node { kind, mode: e.mode, uid: e.uid, gid: e.gid, mtime: e.mtime, ctime: e.mtime, nlink: 1, ro: false, secret, refs: 0 }).map_err(|_| "too many inodes")?;
             if is_dir {
                 dirs.insert(path.clone(), ino);
             }
@@ -272,6 +339,7 @@ impl Vfs {
         }
         // Root metadata comes from an explicit "" entry if a layer had one; v1 manifests cannot, so defaults stand.
         self.lower = map;
+        self.rendered.clear();
         Ok(())
     }
 
@@ -386,6 +454,7 @@ impl Vfs {
             }
             NodeKind::File(FileData::Chunks { size, .. }) => (NodeType::File, S_IFREG, *size, n.nlink),
             NodeKind::File(FileData::Owned(d)) => (NodeType::File, S_IFREG, d.len() as u64, n.nlink),
+            NodeKind::File(FileData::Rendered { data, .. }) => (NodeType::File, S_IFREG, data.len() as u64, n.nlink),
             NodeKind::Symlink(t) => (NodeType::Symlink, S_IFLNK, t.len() as u64, n.nlink),
         };
         Ok(Attr { ino, ty, mode: tbits | n.mode, nlink, uid: n.uid, gid: n.gid, size, mtime: n.mtime, ctime: n.ctime })
@@ -488,7 +557,7 @@ impl Vfs {
     }
 
     fn fresh(&self, kind: NodeKind, mode: u32, uid: u32, gid: u32) -> Node {
-        Node { kind, mode: mode & 0o1777, uid, gid, mtime: self.now, ctime: self.now, nlink: 1, ro: false, refs: 0 }
+        Node { kind, mode: mode & 0o1777, uid, gid, mtime: self.now, ctime: self.now, nlink: 1, ro: false, secret: false, refs: 0 }
     }
 
     pub fn create(&mut self, dir: u64, name: &[u8], mode: u32, uid: u32, gid: u32) -> R<u64> {
@@ -784,6 +853,10 @@ impl Vfs {
                 let s = (off as usize).min(d.len());
                 Ok(d[s..(s + len).min(d.len())].to_vec())
             }
+            NodeKind::File(FileData::Rendered { data, .. }) => {
+                let s = (off as usize).min(data.len());
+                Ok(data[s..(s + len).min(data.len())].to_vec())
+            }
             NodeKind::File(FileData::Chunks { size, chunks }) => {
                 let mut out = Vec::new();
                 if off < *size {
@@ -798,9 +871,18 @@ impl Vfs {
 
     /// Make a file's data owned (copy-up) so it can be changed in place.
     fn own(&mut self, ino: u64) -> R<()> {
+        if let NodeKind::File(FileData::Rendered { data, .. }) = &self.node(ino)?.kind {
+            let data = data.to_vec();
+            if self.upper_bytes + data.len() as u64 > self.quota.max_upper_bytes {
+                return Err(ENOSPC);
+            }
+            self.upper_bytes += data.len() as u64;
+            self.node_mut(ino)?.kind = NodeKind::File(FileData::Owned(data));
+            return Ok(());
+        }
         let (size, chunks) = match &self.node(ino)?.kind {
             NodeKind::File(FileData::Chunks { size, chunks }) => (*size, chunks.clone()),
-            NodeKind::File(FileData::Owned(_)) => return Ok(()),
+            NodeKind::File(_) => return Ok(()),
             NodeKind::Dir { .. } => return Err(EISDIR),
             _ => return Err(EINVAL),
         };
@@ -886,6 +968,9 @@ impl Vfs {
     fn chunkify(&mut self) {
         for i in 0..self.nodes.len() {
             let Some(n) = self.nodes[i].as_mut() else { continue };
+            if n.nlink == 0 {
+                continue; // deleted but still open: not part of the commit, and nobody checked what is in it
+            }
             if let NodeKind::File(FileData::Owned(d)) = &n.kind {
                 let chunks = chunk_into(&*self.store, d);
                 self.upper_bytes -= d.len() as u64;
@@ -917,6 +1002,7 @@ impl Vfs {
                         assert!(hash_owned, "chunkify first");
                         Kind::File { size: d.len() as u64, chunks: chunk_digests(d) }
                     }
+                    NodeKind::File(FileData::Rendered { size, chunks, .. }) => Kind::Template { size: *size, chunks: chunks.clone() },
                     NodeKind::Symlink(t) => Kind::Symlink(t.clone()),
                 };
                 out.insert(path.clone(), Entry { path, kind, mode: n.mode & 0o1777, uid: n.uid, gid: n.gid, mtime: n.mtime });
@@ -975,17 +1061,63 @@ impl Vfs {
             .collect()
     }
 
+    /// Paths that keep a commit from happening, because it would put a parameter's value in the store:
+    /// a template the guest changed, moved or replaced (deleting one is fine), and any changed file, link
+    /// or name that contains a value as it is. A value the guest encoded or split is not recognised.
+    pub fn commit_blockers(&self) -> Vec<Vec<u8>> {
+        if self.params.names().next().is_none() {
+            return Vec::new(); // nothing was filled in
+        }
+        let cur = self.flatten(true);
+        let mut out = Vec::new();
+        for e in self.diff(&cur) {
+            if e.kind == Kind::Whiteout {
+                continue;
+            }
+            let node = e.path.split(|&b| b == b'/').try_fold(ROOT, |d, c| self.lookup(d, c)).and_then(|i| self.node(i));
+            let leaks = self.params.found_in(&e.path)
+                || matches!(self.lower.get(&e.path), Some(Entry { kind: Kind::Template { .. }, .. }))
+                || node.map_or(true, |n| {
+                    n.secret
+                        || match &n.kind {
+                            NodeKind::File(FileData::Owned(d)) => self.params.found_in(d),
+                            NodeKind::Symlink(t) => self.params.found_in(t),
+                            _ => false,
+                        }
+                });
+            if leaks {
+                out.push(e.path);
+            }
+        }
+        out
+    }
+
+    /// What to tell a person about a failed [`Vfs::commit`].
+    pub fn commit_error(&self, errno: i32) -> String {
+        let blockers = self.commit_blockers();
+        if errno != EPERM || blockers.is_empty() {
+            return format!("commit failed (errno {errno})");
+        }
+        let show = |p: &Vec<u8>| if self.params.found_in(p) { "(a path that contains a value)".into() } else { format!("/{}", String::from_utf8_lossy(p).escape_debug()) };
+        let paths: Vec<String> = blockers.iter().map(show).collect();
+        format!("commit refused, nothing was saved: these files come from a template or contain a parameter's value: {}", paths.join(", "))
+    }
+
     /// Serialize everything the guest changed since mount (or the last commit) as a
     /// new layer in `store`. Returns its manifest digest, or `None` if nothing changed.
-    /// The Vfs then treats the new layer as part of its stack.
+    /// The Vfs then treats the new layer as part of its stack. `EPERM`: see [`Vfs::commit_blockers`].
     pub fn commit(&mut self) -> R<Option<Digest>> {
+        // Before anything reaches the store.
+        if !self.commit_blockers().is_empty() {
+            return Err(EPERM);
+        }
         self.chunkify();
         let cur = self.flatten(false);
         let entries = self.diff(&cur);
         if entries.is_empty() {
             return Ok(None);
         }
-        let m = Manifest { built_on: Some(self.stack_id()), sealed: false, entries };
+        let m = Manifest { built_on: Some(self.stack_id()), entries, ..Default::default() };
         // Never hand the store something a later mount would refuse.
         Manifest::decode(&m.encode(), &self.limits).map_err(|_| EFBIG)?;
         let d = self.store.put(&m.encode());
@@ -999,7 +1131,7 @@ impl Vfs {
 pub fn put_layer(store: &dyn Store, entries: Vec<Entry>, built_on: Option<Digest>) -> Digest {
     let mut entries = entries;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
-    store.put(&Manifest { built_on, sealed: false, entries }.encode())
+    store.put(&Manifest { built_on, entries, ..Default::default() }.encode())
 }
 
 pub fn file_entry(store: &dyn Store, path: &str, data: &[u8], mode: u32) -> Entry {

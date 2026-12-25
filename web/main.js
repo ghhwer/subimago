@@ -1,7 +1,10 @@
 import { Subimago, hasMemory64 } from './machine.js';
-import { parseManifest, applyDataChecks, sha256hex, compatibleStack } from './layers.js';
+import { parseManifest, applyDataChecks, fmtBytes, sha256hex, compatibleStack, mergeStack, buildLayer, joinLayers, stackId } from './layers.js';
+import { parseCommands, runCommands } from './recipe.js';
+import { uploadLayer } from './transfer.js';
 import './stack-panel.js';
 import './catalog-panel.js';
+import './builder-panel.js';
 import './changes-panel.js';
 import './telemetry-panel.js';
 
@@ -11,9 +14,9 @@ const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open($('term'));
 fit.fit();
-// Two views: the machine (set up before boot, a console after) and the catalog.
+// Three views: the machine (set up before boot, a console after), the catalog, and making a layer.
 function showView(name) {
-  for (const v of ['machine', 'catalog']) {
+  for (const v of ['machine', 'catalog', 'builder']) {
     $(`view-${v}`).classList.toggle('active', v === name);
     $(`tab-${v}`).setAttribute('aria-selected', String(v === name));
   }
@@ -24,10 +27,13 @@ function showScreen(name) {
 }
 $('tab-machine').onclick = () => showView('machine');
 $('tab-catalog').onclick = () => showView('catalog');
+$('tab-builder').onclick = () => { maker.suggested = [baseDigest, ...extra].at(-1); refreshKnown(); showView('builder'); };
 addEventListener('resize', () => fit.fit());
+// Its room also changes without the window: the strip below wraps as chips are added. (Hidden, it has no size to fit.)
+if (globalThis.ResizeObserver) new ResizeObserver(() => { if ($('termwrap').clientHeight) fit.fit(); }).observe($('termwrap'));
 
 const app = document.querySelector('main'); // every panel's events end up here
-const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes');
+const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes'), maker = $('maker');
 const HEX = /^[0-9a-f]{64}$/;
 const enc = new TextEncoder();
 const STORE = 'blob/'; // the dev layer store (scripts/serve.py), see docs/STORAGE.md
@@ -122,6 +128,29 @@ async function wasmBytes() {
   return fetchBytes('subimago.wasm');
 }
 
+const BIG = 2048; // MiB of guest RAM from which only the 64-bit build will do
+
+/** The module for a machine with `harts` cores. Several run at once if the page may share memory and the build for it
+ *  is there; otherwise they take turns on one thread, which works but is no faster. */
+async function machineWasm(harts, ramMib) {
+  if (ramMib >= BIG) {
+    if (!hasMemory64()) throw new Error('this browser cannot give a machine 2 GiB of memory or more: pick less');
+    const wasm = await fetchBytes('subimago64.wasm').catch(() => { throw new Error('2 GiB of memory or more needs subimago64.wasm (make web)'); });
+    build.file = 'subimago64.wasm';
+    build.why = 'for 2 GiB of memory or more';
+    return { wasm, threads: false };
+  }
+  if (harts > 1 && globalThis.crossOriginIsolated && !new URLSearchParams(location.search).has('nothreads')) {
+    try {
+      const wasm = await fetchBytes('subimago-mt.wasm');
+      build.file = 'subimago-mt.wasm';
+      build.why = 'shared memory, for several cores at once';
+      return { wasm, threads: true };
+    } catch { /* not built (make web) */ }
+  }
+  return { wasm: await wasmBytes(), threads: false };
+}
+
 // ---- feature strip: what this page is actually running ----
 let lazyFs = false;
 let relayName = null; // relay of the running guest
@@ -145,12 +174,13 @@ function renderFeatures() {
   if (r) {
     chips.push(chip('guest memory', `${r.bits}-bit`, r.bits === 64 ? 'on' : 'off', `${build.file}${build.why ? ` (${build.why})` : ''}: ${r.bits === 64 ? 'RAM can exceed 4 GiB' : 'RAM limited to under 4 GiB'}`));
     chips.push(chip('RAM', r.ramMib >= 1024 ? `${(r.ramMib / 1024).toFixed(1)} GiB` : `${r.ramMib} MiB`));
+    chips.push(chip('cores', `${r.harts}${r.harts > 1 ? (r.threads ? ' at once' : ' taking turns') : ''}`, r.threads ? 'on' : '', r.harts > 1 && !r.threads ? 'no faster than one: this needs subimago-mt.wasm (make web) and a page that may share memory (localhost or https)' : ''));
     const j = feat.jit;
     chips.push(chip('JIT', r.jit ? (j ? `on · ${j.blocks} blocks · ${(j.bytes / 1024).toFixed(0)} KiB` : 'on') : r.jitWhy ?? 'off', r.jit ? 'on' : 'off', 'hot blocks compiled to wasm'));
     chips.push(chip('SBI', 'built-in', 'on', 'the emulator answers supervisor calls (timer, shutdown)'));
     chips.push(chip('root', 'layered 9p', 'on', 'layered content-addressed filesystem over virtio-9p'));
     chips.push(chip('network', relayName ? 'relay' : 'none', relayName ? 'on' : '', relayName ? `TCP and DNS through ${relayName}` : 'no network card: the guest cannot reach anything'));
-    if (r.fs) chips.push(chip('layer data', r.lazy ? 'streamed lazily' : 'preloaded', r.lazy ? 'on' : ''));
+    if (r.fs) chips.push(chip('layer data', $('load').value === 'ahead' ? 'loaded ahead' : 'streamed as needed', 'on'));
   } else {
     chips.push(chip('build', build.file ?? (m64 && params.has('wasm64') ? 'subimago64.wasm' : 'subimago.wasm'), '', build.why));
     chips.push(chip('JIT', params.has('nojit') ? 'off (?nojit)' : 'on at boot', params.has('nojit') ? 'off' : 'on'));
@@ -277,7 +307,7 @@ async function loadCatalog() {
   renderBases();
 }
 function renderBases() {
-  builder.bases = runningView.bases = catalogView.bases = bases;
+  builder.bases = runningView.bases = catalogView.bases = maker.bases = bases;
 }
 
 // ---- the layer stack: what is in it, and whether it can be trusted ----
@@ -337,8 +367,11 @@ function refreshStack() {
 async function doRefresh() {
   if (!baseDigest) { info = null; return renderPanel(); }
   const digests = [baseDigest, ...extra];
+  // Another stack may be picked while this waits; what was fetched is then not for it.
+  const changed = () => digests.join() !== [baseDigest, ...extra].join();
   const got = await Promise.all(digests.map(fetchVerified));
   util ??= await Subimago.load(await wasmBytes());
+  if (changed()) return doRefresh();
   got.forEach((g) => g.bytes && util.putBlob(g.bytes));
   let report = util.checkStack(baseDigest, extra);
   // The wasm only sees "not there"; we know whether it was absent or damaged.
@@ -355,13 +388,49 @@ async function doRefresh() {
       for (const d of gone) dataBad.set(d, 'missing');
     } catch (e) { notice = { kind: 'error', text: `Could not check that the data is in the store (${e.message}).` }; }
   }
+  if (changed()) return doRefresh();
   report.ok = report.layers.every((l) => l.usable);
   report = applyDataChecks(report, parsed, dataBad);
   info = { report, parsed: parsed.map((p, i) => (report.layers[i].usable ? p : null)), manifestsOk: parsed, manifests: got.map((g) => g.bytes) };
   renderPanel(notice);
 }
 
+// ---- values for the stack's templates ----
+//
+// They stay in this page's memory and go to the worker at boot: never to the server, nor to localStorage.
+
+const values = new Map(); // name -> string, or bytes from a file
+let asked = '';           // the names on screen, so that typing is not disturbed by a refresh
+const neededParams = () => [...new Set((info?.parsed ?? []).flatMap((p) => p?.params ?? []))].sort();
+
+function renderParams() {
+  const names = neededParams();
+  if (names.join() === asked) return;
+  asked = names.join();
+  $('params').hidden = !names.length;
+  const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+  $('params').replaceChildren(el('span', { textContent: 'This stack needs:', title: 'Files in its layers are completed with these values. They stay in this page and are never sent to the server.' }), ...names.map((name) => {
+    const v = values.get(name);
+    const input = el('input', { type: 'password', autocomplete: 'off', value: typeof v === 'string' ? v : '', placeholder: v && typeof v !== 'string' ? 'from a file' : '' });
+    input.dataset.param = name;
+    input.oninput = () => { if (input.value) values.set(name, input.value); else values.delete(name); input.placeholder = ''; };
+    const file = el('input', { type: 'file', title: `read ${name} from a file (for keys of several lines)` });
+    file.onchange = async () => {
+      if (!file.files[0]) return;
+      let bytes = new Uint8Array(await file.files[0].arrayBuffer());
+      // Editors end a file with a newline that is not part of the value (the CLI does the same).
+      if (bytes.at(-1) === 10) bytes = bytes.slice(0, bytes.at(-2) === 13 ? -2 : -1);
+      if (!bytes.length) return setStatus(`the file for ${name} is empty`, true);
+      values.set(name, bytes);
+      input.value = '';
+      input.placeholder = `from ${file.files[0].name}`;
+    };
+    return el('label', {}, name, input, file);
+  }));
+}
+
 function renderPanel(notice) {
+  renderParams();
   if (notice !== undefined) builder.notice = runningView.notice = notice;
   catalogView.booted = running ? [...booted] : [];
   const layers = (info?.report.layers ?? []).map((l, i) => ({
@@ -376,9 +445,10 @@ function renderPanel(notice) {
 }
 
 async function refreshKnown() {
-  let list = [];
-  try { list = await (await fetch('layers')).json(); } catch { /* shown as empty */ }
-  builder.known = runningView.known = catalogView.store = listing = list;
+  const get = (url) => fetch(url).then((r) => (r.ok ? r.json() : null), () => null);
+  get('unused').then((v) => { catalogView.unused = v; }); // looks at every blob: nothing waits for it
+  const list = await get('layers') ?? []; // shown as empty
+  builder.known = runningView.known = catalogView.store = maker.store = listing = list;
 }
 
 catalogView.fetchBlob = async (d) => {
@@ -392,6 +462,7 @@ app.addEventListener('layer-add', async ({ detail: { digest } }) => {
   if (isBase(digest)) return setStatus('that is a base layer: pick it as the base instead', true);
   if (extra.includes(digest)) return setStatus('that layer is already in the stack');
   await refreshKnown();
+  if (extra.includes(digest)) return; // clicked twice
   if (!compatibleStack([baseDigest, ...extra, digest], listing)) return setStatus('that layer was built on a different stack: select it in the tree instead', true);
   extra.push(digest);
   saveExtra();
@@ -412,7 +483,7 @@ app.addEventListener('layer-remove', async ({ detail: { digest } }) => {
 
 app.addEventListener('layer-use', async ({ detail: { digest } }) => {
   if (running) return setStatus('stop the machine first', true);
-  await refreshKnown();
+  if (!listing.some((l) => l.digest === digest)) await refreshKnown();
   const layer = listing.find((l) => l.digest === digest);
   const stack = [...(layer?.chain ?? []), digest]; // a base has no chain: just itself
   const base = bases.find((b) => b.digest === stack[0]);
@@ -446,6 +517,18 @@ app.addEventListener('layer-delete', async ({ detail: { digest } }) => {
 
 app.addEventListener('refresh-known', refreshKnown);
 
+app.addEventListener('prune', async () => {
+  try {
+    const r = await fetch('unused', { method: 'DELETE' });
+    const reply = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(reply.error ?? String(r.status));
+    setStatus(`removed ${reply.blobs} unused blobs (${fmtBytes(reply.bytes)})`);
+  } catch (e) {
+    setStatus(`could not clean up: ${e.message}`, true);
+  }
+  await refreshKnown();
+});
+
 app.addEventListener('refresh-changes', () => worker?.postMessage({ type: 'changes' }));
 
 /** Download every data chunk the stack names and check its hash. Slow on big stacks, but it is the only way to
@@ -470,21 +553,10 @@ app.addEventListener('verify-data', async () => {
 
 // ---- committing: upload to the store, then add to the stack ----
 
-async function upload(digest, blobs) {
-  // Chunks first, the manifest last: the store never holds a layer whose data is not there yet.
-  const need = await missingChunks(blobs.map((b) => b.digest));
-  const ordered = [...blobs.filter((b) => b.digest !== digest), ...blobs.filter((b) => b.digest === digest)];
-  for (const b of ordered) {
-    if (!need.has(b.digest)) continue;
-    const r = await fetch(STORE + b.digest, { method: 'PUT', body: b.bytes });
-    if (!r.ok) throw new Error(`upload of ${b.digest.slice(0, 12)}… failed: ${r.status} ${await r.text().catch(() => '')}`.trim());
-  }
-}
-
 async function finishCommit(digest, blobs) {
-  setStatus(`uploading layer ${digest.slice(0, 12)}… (${blobs.length} blobs)`);
+  setStatus('uploading the layer…');
   try {
-    await upload(digest, blobs);
+    await uploadLayer({ digest, blobs, missing: missingChunks, progress: (done, total) => setStatus(`uploading the layer: ${fmtBytes(done)} of ${fmtBytes(total)}`) });
   } catch (e) {
     pending = { digest, blobs };
     if (!extra.includes(digest)) extra.push(digest); // so it shows up, flagged as not uploaded
@@ -513,6 +585,101 @@ app.addEventListener('retry-upload', () => pending && finishCommit(pending.diges
 
 // ---- the machine ----
 
+// Remembered from one visit to the next. A value that is not (or no longer) offered gives the first choice.
+for (const id of ['harts', 'ram', 'disk', 'load']) {
+  const key = `subimago.${id}`, saved = localStorage.getItem(key);
+  if ([...$(id).options].some((o) => o.value === saved)) $(id).value = saved;
+  $(id).onchange = () => localStorage.setItem(key, $(id).value);
+}
+
+/** The data of these layers, for the worker to download before it is needed; undefined if that is turned off. */
+function toLoadAhead(manifests) {
+  if ($('load').value !== 'ahead') return undefined;
+  return [...new Map(manifests.flatMap((p) => p.entries.flatMap((e) => e.chunks.map((c) => [c.digest, c])))).values()];
+}
+
+// ---- making a layer from files ----
+
+let made = null;     // the last one, for the "use it" button
+let building = null; // AbortController while a layer is being made
+app.addEventListener('layer-cancel', () => building?.abort());
+app.addEventListener('layer-create', async ({ detail: { on, items, commands, harts, ramMib, spaceMib } }) => {
+  if (building) return;
+  building = new AbortController();
+  maker.notice = null;
+  maker.busy = true;
+  try {
+    const steps = parseCommands(commands);
+    await refreshKnown();
+    const under = listing.find((l) => l.digest === on);
+    if (!under) throw new Error('what it was to be built on is no longer in the store');
+    const stack = [...(under.chain ?? []), on];
+    const got = await Promise.all(stack.map(fetchVerified));
+    const lost = got.findIndex((g) => !g.bytes);
+    if (lost >= 0) throw new Error(`layer ${lost} under it is ${got[lost].status}`);
+    const manifests = got.map((g) => parseManifest(new TextDecoder().decode(g.bytes)));
+    const below = mergeStack(manifests), builtOn = await stackId(stack);
+    const layer = steps.length ? await buildInMachine(stack, got.map((g) => g.bytes), manifests, items, steps, { harts, ramMib, spaceMib }, building.signal)
+      : await buildLayer(items, below, builtOn);
+    // The Rust validator has the last word, before anything is uploaded.
+    util ??= await Subimago.load(await wasmBytes());
+    got.forEach((g) => util.putBlob(g.bytes));
+    util.putBlob(layer.blobs.find((b) => b.digest === layer.digest).bytes);
+    const report = util.checkStack(stack[0], [...stack.slice(1), layer.digest]);
+    if (!report.ok) throw new Error(report.error ?? report.layers.find((l) => !l.usable).detail);
+    await uploadLayer({ digest: layer.digest, blobs: layer.blobs, missing: missingChunks, signal: building.signal, progress: (done, total) => { maker.progress = { done, total }; } });
+    if ((await fetchVerified(layer.digest)).status !== 'ok') throw new Error('the saved layer did not verify when read back');
+    made = layer.digest;
+    await refreshKnown();
+    maker.done(made);
+    maker.notice = { kind: 'info', text: `Saved layer ${made.slice(0, 12)}…${layer.params.length ? `. It asks for ${layer.params.join(', ')} at boot` : ''}.`, action: { event: 'layer-made-use', label: 'Select it in Machine' } };
+  } catch (e) {
+    maker.notice = { kind: 'error', text: `Not saved: ${building.signal.aborted ? 'cancelled' : e.message}` };
+  } finally {
+    building = null;
+    maker.busy = false;
+  }
+});
+
+/** One layer from files and commands: the files are in place when a machine boots, and what it holds after the
+ *  commands is saved. Files to fill in are added to the result, so building needs none of their values. */
+async function buildInMachine(stack, blobs, manifests, items, steps, { harts, ramMib, spaceMib }, signal) {
+  const builtOn = await stackId(stack), below = mergeStack(manifests);
+  const templates = items.filter((it) => it.kind === 'file' && it.template);
+  const files = items.filter((it) => !templates.includes(it));
+  if (templates.length) await buildLayer(templates, below, builtOn); // what is wrong with them should show before the long part
+  const draft = files.length ? await buildLayer(files, below, builtOn) : null;
+  // The layers under it may have templates of their own, and those are part of the machine.
+  const needed = [...new Set(manifests.flatMap((m) => m.params))].sort();
+  const missing = needed.filter((n) => !values.has(n));
+  if (missing.length) throw new Error(`what it is built on needs ${missing.join(', ')}: select that in Machine and enter it there first`);
+  const data = await templateData(manifests);
+  const { wasm, threads, kernel, initrd, net, cmdline } = await machineParts(harts, ramMib);
+  if (harts > 1 && !threads) maker.log(`note: the ${harts} cores take turns here, which is no faster than one`);
+  if (!net) maker.log('note: no relay, so this machine has no network');
+  const run = await runCommands({
+    start: {
+      type: 'start', wasm, kernel, initrd, net, cmdline: `${cmdline} quiet`, ramMib, harts, threads, nojit: new URLSearchParams(location.search).has('nojit'),
+      fs: { base: stack[0], layers: stack.slice(1), blobs: [...blobs, ...data, ...(draft?.blobs ?? []).map((b) => b.bytes)], params: Object.fromEntries(needed.map((n) => [n, values.get(n)])), draft: draft?.digest, spaceMib, ahead: toLoadAhead(manifests), storeUrl: STORE },
+    },
+    transfer: [wasm, kernel, initrd], commands: steps, log: (line) => maker.log(line), signal,
+  });
+  if (!run.digest && !templates.length) throw new Error('the commands changed nothing');
+  if (!run.digest) return buildLayer(templates, below, builtOn);
+  const manifest = parseManifest(new TextDecoder().decode(run.blobs.find((b) => b.digest === run.digest).bytes));
+  // Of the files' data, keep what the commands left in place.
+  const used = new Set(manifest.entries.flatMap((e) => e.chunks.map((c) => c.digest)));
+  const layer = { digest: run.digest, params: [], blobs: [...(draft?.blobs ?? []).filter((b) => used.has(b.digest)), ...run.blobs.filter((b) => used.has(b.digest) || b.digest === run.digest)] };
+  return templates.length ? joinLayers(layer, await buildLayer(templates, mergeStack([...manifests, manifest]), builtOn)) : layer;
+}
+
+app.addEventListener('layer-made-use', () => {
+  if (running) return setStatus('stop the machine first', true);
+  showView('machine');
+  showScreen('setup');
+  builder.emit('layer-use', { digest: made });
+});
+
 function spawn(first) {
   stop();
   term.reset();
@@ -535,6 +702,10 @@ function spawn(first) {
     } else if (m.type === 'commit') {
       if (!m.digest) return setStatus('nothing changed since boot: no layer to commit');
       finishCommit(m.digest, m.blobs);
+    } else if (m.type === 'commit-failed') {
+      setStatus('not committed', true);
+      showStack(true);
+      renderPanel({ kind: 'error', text: m.message });
     } else if (m.type === 'changes') {
       changesView.changes = m.changes;
     } else if (m.type === 'exit') {
@@ -570,15 +741,33 @@ function stop() {
   setRunning(false);
 }
 
+/** What every machine needs besides its disk. */
+async function machineParts(harts, ramMib) {
+  const image = catalog.kernels.find((k) => k.id === $('kernel').value);
+  if (!image) throw new Error('the server offers no kernel. Run `make linux` there.');
+  if (!catalog.initramfs) throw new Error('the server offers no initramfs. Run `make layer` there.');
+  const [{ wasm, threads }, kernel, initrd] = await Promise.all([machineWasm(harts, ramMib), fetchBytes(image.url), fetchBytes(catalog.initramfs.url)]);
+  await relayFound;
+  const net = netConfig();
+  // The guest has no clock of its own; certificates need a plausible date.
+  const cmdline = $('cmdline').value + (net ? ` subimago.epoch=${Math.floor(Date.now() / 1000)}` : '');
+  return { wasm, threads, kernel, initrd, net, cmdline };
+}
+
+/** The data of the templates in these manifests. */
+async function templateData(manifests) {
+  const digests = [...new Set(manifests.flatMap((p) => p.entries.filter((e) => e.template).flatMap((e) => e.chunks.map((c) => c.digest))))];
+  const data = await Promise.all(digests.map(fetchVerified));
+  if (data.some((d) => !d.bytes)) throw new Error('the data of a template is missing or damaged');
+  return data.map((d) => d.bytes);
+}
+
 $('boot').onclick = async () => {
   try {
     setStatus('loading…');
     await loadCatalog();
     await refreshStack();
-    const image = catalog.kernels.find((k) => k.id === $('kernel').value);
-    const { initramfs } = catalog;
-    if (!image) return setStatus('the server offers no kernel. Run `make linux` there.', true);
-    if (!initramfs || !baseDigest) return setStatus('the server offers no base layer. Run `make layer` there.', true);
+    if (!baseDigest) return setStatus('the server offers no base layer. Run `make layer` there.', true);
     // Never boot a stack that is not entirely valid: a bad layer would otherwise surface as odd guest errors.
     if (!info?.report.ok) {
       const bad = info?.report.layers.find((l) => !l.usable);
@@ -586,19 +775,21 @@ $('boot').onclick = async () => {
     }
     const misfit = info.report.layers.find((l) => l.builtOn === false);
     if (misfit) return setStatus(`layer ${misfit.index} was built on a different stack: pick a saved state, or remove it`, true);
-    const fs = { base: baseDigest, layers: extra, blobs: info.manifests, storeUrl: STORE };
+    const needed = neededParams();
+    const missing = needed.filter((n) => !values.has(n));
+    if (missing.length) {
+      $('params').querySelector(`[data-param="${missing[0]}"]`)?.focus();
+      return setStatus(`enter a value for ${missing.join(', ')}`, true);
+    }
+    // Templates are completed when the disk is attached, so unlike other files their data has to be there by then.
+    const data = await templateData(info.parsed);
+    const params = Object.fromEntries(needed.map((n) => [n, values.get(n)]));
+    const fs = { base: baseDigest, layers: extra, blobs: [...info.manifests, ...data], params, spaceMib: +$('disk').value, ahead: toLoadAhead(info.parsed), storeUrl: STORE };
     known = [];
-    const [wasm, kernel, initrd] = await Promise.all([
-      wasmBytes(),
-      fetchBytes(image.url),
-      fetchBytes(initramfs.url),
-    ]);
-    await relayFound;
-    const net = netConfig();
-    // The guest has no clock of its own; certificates need a plausible date.
-    const cmdline = $('cmdline').value + (net ? ` subimago.epoch=${Math.floor(Date.now() / 1000)}` : '');
+    const harts = +$('harts').value, ramMib = +$('ram').value;
+    const { wasm, threads, kernel, initrd, net, cmdline } = await machineParts(harts, ramMib);
     spawn({
-      msg: { type: 'start', wasm, kernel, initrd, net, cmdline, ramMib: 256, fs, nojit: new URLSearchParams(location.search).has('nojit') },
+      msg: { type: 'start', wasm, kernel, initrd, net, cmdline, ramMib, harts, threads, fs, nojit: new URLSearchParams(location.search).has('nojit') },
       transfer: [wasm, kernel, initrd],
     });
     $('commit').disabled = false;
