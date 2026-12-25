@@ -5,7 +5,7 @@ use crate::virtio_net::VirtioNet;
 use subimago_net::{Gateway, NetConfig, NetStats};
 use subimago_vfs::{self as vfs, P9Server, Vfs};
 use subimago_core::csr::Csr;
-use subimago_core::{Cpu, Hart, Prv};
+use subimago_core::{Cpu, Hart, Prv, Stats};
 pub use crate::clint::MAX_HARTS;
 
 /// `time` ticks at this rate (matches QEMU virt).
@@ -278,6 +278,15 @@ impl Machine {
             return m.sh.retired();
         }
         self.cpu.csr.instret + self.slots.iter().enumerate().filter(|(i, _)| *i != self.cur).map(|(_, s)| s.hart.csr.instret).sum::<u64>()
+    }
+
+    /// Totals of all harts, and their block caches: (live blocks, compiled ones, bytes). With threads, as of a
+    /// moment ago.
+    pub fn stats(&self) -> (Stats, (usize, usize, usize)) {
+        match &self.mt {
+            Some(m) => m.sh.totals(),
+            None => (self.cpu.stats, self.cpu.block_cache_usage()),
+        }
     }
 
     /// Advance guest time by `ticks` without executing anything (the host

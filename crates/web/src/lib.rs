@@ -642,8 +642,7 @@ pub extern "C" fn sm_ret_len() -> u64 {
 pub extern "C" fn sm_stats() -> u64 {
     with(|st| {
         let Some(m) = st.machine.as_ref() else { return 0 };
-        let s = m.cpu.stats;
-        let (live, compiled, cache_bytes) = m.cpu.block_cache_usage();
+        let (s, (live, compiled, cache_bytes)) = m.stats();
         let p9 = m.fs_stats().unwrap_or_default();
         let v = [
             s.jit_entries,

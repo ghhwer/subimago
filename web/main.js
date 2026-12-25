@@ -29,6 +29,8 @@ $('tab-machine').onclick = () => showView('machine');
 $('tab-catalog').onclick = () => showView('catalog');
 $('tab-builder').onclick = () => { maker.suggested = [baseDigest, ...extra].at(-1); refreshKnown(); showView('builder'); };
 addEventListener('resize', () => fit.fit());
+// Its room also changes without the window: the strip below wraps as chips are added. (Hidden, it has no size to fit.)
+if (globalThis.ResizeObserver) new ResizeObserver(() => { if ($('termwrap').clientHeight) fit.fit(); }).observe($('termwrap'));
 
 const app = document.querySelector('main'); // every panel's events end up here
 const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes'), maker = $('maker');

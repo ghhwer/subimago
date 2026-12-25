@@ -27,7 +27,7 @@ use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
 use subimago_core::csr::Csr;
-use subimago_core::{Bus, BusError, Cpu, Hart, Prv};
+use subimago_core::{Bus, BusError, Cpu, Hart, Prv, Stats};
 
 const SSIP: u64 = 1 << 1;
 const MSIP: u64 = 1 << 3;
@@ -40,6 +40,9 @@ const TICKS_PER_US: u64 = TIMEBASE_HZ as u64 / 1_000_000;
 /// Instructions a hart runs between looking at its interrupt flags and fence requests (each exit
 /// from a chain of blocks or a compiled loop costs speed; a long slice delays interrupts).
 const SLICE: u64 = 8192;
+
+/// Slices between looks at how full a hart's block cache is: a few times a second at full speed.
+const SCAN: u32 = 2048;
 
 /// Guest time from the host. Reading the OS clock can cost microseconds (some hosts have only a
 /// slow clock source), and a hart looks at it every slice, so on x86-64 the time-stamp counter
@@ -161,6 +164,8 @@ pub(crate) struct HartCtl {
     fence_ack: AtomicU32,
     parker: Parker,
     retired: AtomicU64,
+    /// The hart's own totals (`Stats`, then `block_cache_usage`), published for telemetry.
+    totals: [AtomicU64; 10],
 }
 
 pub struct Shared {
@@ -250,6 +255,13 @@ impl Shared {
 
     pub(crate) fn retired(&self) -> u64 {
         self.ctl.iter().map(|c| c.retired.load(Relaxed)).sum()
+    }
+
+    /// All harts' totals, as each last published them.
+    pub(crate) fn totals(&self) -> (Stats, (usize, usize, usize)) {
+        let [jit_entries, jit_instr, decodes, flushes, tlb_misses, exceptions, interrupts, live, compiled, bytes] =
+            std::array::from_fn(|i| self.ctl.iter().map(|c| c.totals[i].load(Relaxed)).sum::<u64>());
+        (Stats { jit_entries, jit_instr, decodes, flushes, tlb_misses, exceptions, interrupts }, (live as usize, compiled as usize, bytes as usize))
     }
 
     fn all_parked(&self) -> bool {
@@ -532,6 +544,7 @@ pub struct HartRunner {
     sh: Arc<Shared>,
     h: usize,
     cpu: Cpu<HartBus>,
+    slices: u32,
 }
 
 impl HartRunner {
@@ -546,7 +559,23 @@ impl HartRunner {
         if let Some(mut hart) = sh.boot.lock().unwrap().get_mut(h).and_then(|s| s.take()) {
             cpu.swap_hart(&mut hart);
         }
-        Self { sh, h, cpu }
+        Self { sh, h, cpu, slices: 0 }
+    }
+
+    /// Make this hart's totals readable by the device thread. The block cache has to be scanned, so not every time.
+    fn publish(&mut self) {
+        let s = self.cpu.stats;
+        let to = &self.sh.ctl[self.h].totals;
+        for (to, v) in to.iter().zip([s.jit_entries, s.jit_instr, s.decodes, s.flushes, s.tlb_misses, s.exceptions, s.interrupts]) {
+            to.store(v, Relaxed);
+        }
+        if self.slices % SCAN == 0 {
+            let (live, compiled, bytes) = self.cpu.block_cache_usage();
+            for (to, v) in to[7..].iter().zip([live, compiled, bytes]) {
+                to.store(v as u64, Relaxed);
+            }
+        }
+        self.slices = self.slices.wrapping_add(1);
     }
 
     /// Compiled code (wasm): see `Cpu::jit_enable`.
@@ -625,6 +654,8 @@ impl HartRunner {
         // Between LR and SC another hart's turn is not the problem here (the bus compares values),
         // so there is nothing to finish before looking at the outside world.
         c.retired.fetch_add(done, Relaxed);
+        self.publish();
+        let cpu = &mut self.cpu;
         if cpu.wfi {
             cpu.wfi = false;
             refresh(sh, h, cpu);
@@ -686,6 +717,7 @@ impl Machine {
                 fence_ack: AtomicU32::new(0),
                 parker: Parker::default(),
                 retired: AtomicU64::new(0),
+                totals: Default::default(),
             })
             .collect();
         let mut boot: Vec<Option<Hart>> = (1..n).map(|h| Some(Hart::new(h as u64))).collect();

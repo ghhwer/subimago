@@ -11,7 +11,6 @@ const SLICE = 300_000; // instructions per slice; keeps each turn of the event l
 let sm = null;
 let jit = null; // what the JIT has installed so far: { installed, bytes, installMs }
 let slice = SLICE;
-let threads = false; // whether each hart runs on a Worker of its own
 let net = null; // the guest's way out, when a relay was configured
 let baseline = new Set(); // blobs the store held at boot, plus every chunk fetched since: a commit never sends these back
 let storeUrl = '';
@@ -78,7 +77,6 @@ function sample() {
     instret: sm.instret,
     stats,
     jit: jit ? { modules: jit.installed, bytes: jit.bytes, installMs: jit.installMs } : null,
-    threads,
     wasmBytes: sm.raw.memory.buffer.byteLength,
     ram,
     fetches: { ...fetches, recent: fetches.recent.slice() },
@@ -193,7 +191,6 @@ onmessage = async (e) => {
       const shared = m.threads ? await loadShared(m.wasm) : null;
       const harts = m.harts ?? 1;
       sm = (shared?.sm ?? await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, sbi: true, fastForward: false, harts });
-      threads = !!shared;
       if (shared) slice = SLICE * harts; // counted over all of them
       // Compile hot blocks to wasm (see crates/core/src/jit.rs). `?nojit` on the page URL turns it off.
       let jitWhy = m.nojit ? 'off (?nojit)' : null;

@@ -37,7 +37,7 @@ const STYLE = `
   .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: .4rem; }
   .tile { border: 1px solid #30363d; border-radius: 6px; padding: .3rem .5rem; min-width: 0; }
   .tile small { color: #9c9c9c; display: block; }
-  .tile b { font-size: 1.15rem; font-weight: 600; white-space: nowrap; }
+  .tile b { font-size: 1.15rem; font-weight: 600; white-space: nowrap; display: block; overflow: hidden; text-overflow: ellipsis; }
   .spark { margin: .45rem 0 0; }
   .spark header { display: flex; justify-content: space-between; color: #9c9c9c; }
   .spark header b { color: #efefef; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -302,7 +302,7 @@ class Telemetry extends HTMLElement {
     if (!this.built) this.build();
     const u = this.ui, h = this.history.at(-1), t = s.stats;
     u.mips(h.time.idle > 0.9 ? 'idle' : `${rate(h.mips)} MIPS`);
-    u.share(!s.jit ? 'JIT off' : s.threads ? 'on, not counted with several cores' : pct(h.compiled));
+    u.share(s.jit ? pct(h.compiled) : 'JIT off');
     u.mem(bytes(s.wasmBytes));
     for (const update of u.sparks) update();
     u.cols();
