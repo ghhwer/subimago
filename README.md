@@ -155,12 +155,18 @@ target/release/subimago build recipes/example_python.recipe  # prints the new la
 
 ```
 FROM alpine                     # alpine, hello or a digest, then any layers to stack on it
+BUILD memory=1024 cores=4       # the machine that builds (see below); optional
 COPY hello.sh /usr/local/bin/   # from the recipe's directory; only before the first RUN
 RUN apk add --no-cache python3  # stops at the first failure; `\` continues a line
 TEMPLATE app.conf /etc/app.conf # a file that needs a key (see below); only at the end
 ```
 
 Git ignores everything in `recipes/` that is not named `example_...`, so your own recipes stay private.
+
+`BUILD` sets the machine the commands run in: `memory` (512 MiB unless set), `disk`, how much they may write (1024 MiB), `cores`
+(1; on Linux they run at the same time) and `timeout`, the seconds each command may take (1800). It does not affect whoever boots the layer.
+More cores help commands that do several things at once, such as `make -j`; a package install is no faster.
+`--mem`, `--disk`, `--cores` and `--timeout` win over it.
 
 The layer goes into the page's store (`--store` to change it), so it appears on the **Machine**
 view under its base. A recipe has networking unless you pass `--no-net`. There is no build cache:

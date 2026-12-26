@@ -330,6 +330,7 @@ impl Machine {
     }
 
     /// Start the cores' processes now instead of with the first `run`: best before the program has threads.
+    /// The machine must not be moved afterwards: they know where its devices are.
     pub fn start_cores(&mut self) {
         if self.cfg.processes {
             self.ensure_cores();

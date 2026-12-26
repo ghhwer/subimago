@@ -23,11 +23,12 @@ const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--appe
                      [--until TEXT] [--fast-forward] [--stats] [--cores N] [--quantum INSTR] [--processes]
                      [--store DIR --base DIGEST [--layer DIGEST]... [--param NAME[=@FILE]]... [--disk MiB] [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
                      [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
-       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--disk MiB] [--no-net] [--timeout SECONDS]   (a layer from FROM/COPY/RUN/TEMPLATE)
+       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--disk MiB] [--cores N] [--no-net] [--timeout SECONDS]   (a layer from FROM/BUILD/COPY/RUN/TEMPLATE)
        subimago layer build DIR --store DIR [--exclude PATH]... [--template PATH]...   (print the digest of a new layer)
 
        --processes (Linux) runs the cores at the same time, each in a process of its own
        --disk is how much the guest can write (256 MiB; 1024 for a build)
+       a build's --mem, --disk, --cores and --timeout win over the recipe's BUILD line; its cores run at the same time (Linux)
        --param NAME takes a value a layer needs from the environment variable NAME, --param NAME=@FILE from a file";
 
 enum Event {
@@ -306,10 +307,8 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         images: "image/cache/linux".into(),
         store: Default::default(),
         params: Params::default(),
-        mem: 512,
-        disk: 1024,
+        settings: Default::default(),
         network: true,
-        step_timeout: Duration::from_secs(1800),
     };
     let mut store = None;
     while let Some(a) = args.next() {
@@ -317,11 +316,12 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         match a.as_str() {
             "--images" => o.images = val().into(),
             "--store" => store = Some(val().into()),
-            "--mem" => o.mem = val().parse().unwrap_or_else(|_| die("bad --mem")),
-            "--disk" => o.disk = val().parse().unwrap_or_else(|_| die("bad --disk")),
+            "--mem" | "--disk" | "--cores" | "--timeout" => {
+                let name = if a == "--mem" { "memory" } else { &a[2..] };
+                o.settings.set(name, &val()).unwrap_or_else(|e| die(&format!("{a}: {e}")));
+            }
             "--param" => add_param(&mut o.params, &val()).unwrap_or_else(|e| die(&e)),
             "--no-net" => o.network = false,
-            "--timeout" => o.step_timeout = Duration::from_secs(val().parse().unwrap_or_else(|_| die("bad --timeout"))),
             _ => die(USAGE),
         }
     }

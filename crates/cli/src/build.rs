@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! FROM alpine [LAYER-DIGEST]...   # a base ("alpine", "hello" or a digest), plus layers on top
+//! BUILD memory=1024 cores=4       # the machine that builds: memory, disk (MiB), cores, timeout (seconds)
 //! COPY src /dest                  # from the recipe's directory; only before the first RUN
 //! RUN apk add --no-cache python3  # sh, stops at the first failing command; `\` continues a line
 //! TEMPLATE app.conf /etc/app.conf # a file with {{subimago:NAME}} in it; only at the end
@@ -35,10 +36,42 @@ pub enum Step {
     Template(String, String),
 }
 
+/// The machine a layer is built in. What is not set is up to the next in line: options, recipe, defaults.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Settings {
+    /// MiB.
+    pub memory: Option<u64>,
+    /// MiB the guest can write.
+    pub disk: Option<u64>,
+    pub cores: Option<u64>,
+    /// Seconds one step may take.
+    pub timeout: Option<u64>,
+}
+
+impl Settings {
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let (field, range) = match name {
+            "memory" => (&mut self.memory, 64..=65536),
+            "disk" => (&mut self.disk, 1..=65536),
+            "cores" => (&mut self.cores, 1..=16),
+            "timeout" => (&mut self.timeout, 1..=604_800),
+            _ => return Err(format!("unknown setting {name:?}: there are memory, disk, cores and timeout")),
+        };
+        let n = value.parse().ok().filter(|n| range.contains(n));
+        *field = Some(n.ok_or_else(|| format!("{name} is a number from {} to {}, not {value:?}", range.start(), range.end()))?);
+        Ok(())
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self { memory: self.memory.or(other.memory), disk: self.disk.or(other.disk), cores: self.cores.or(other.cores), timeout: self.timeout.or(other.timeout) }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Recipe {
     pub base: String,
     pub layers: Vec<String>,
+    pub settings: Settings,
     pub steps: Vec<Step>,
 }
 
@@ -68,7 +101,7 @@ pub fn parse(text: &str) -> Result<Recipe, String> {
         return Err("a recipe starts with FROM".into());
     }
     let base = words.next().ok_or("FROM needs a base")?.to_string();
-    let mut r = Recipe { base, layers: words.map(String::from).collect(), steps: Vec::new() };
+    let mut r = Recipe { base, layers: words.map(String::from).collect(), settings: Settings::default(), steps: Vec::new() };
     for (n, line) in lines {
         let (op, rest) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
         let rest = rest.trim();
@@ -76,6 +109,14 @@ pub fn parse(text: &str) -> Result<Recipe, String> {
             return Err(format!("line {n}: TEMPLATE lines come last, because the files are added after every command has run"));
         }
         match op {
+            "BUILD" if !r.steps.is_empty() => return Err(format!("line {n}: BUILD comes right after FROM")),
+            "BUILD" if rest.is_empty() => return Err(format!("line {n}: BUILD needs settings, such as memory=1024")),
+            "BUILD" => {
+                for word in rest.split_whitespace() {
+                    let (name, value) = word.split_once('=').ok_or_else(|| format!("line {n}: BUILD takes name=value, not {word:?}"))?;
+                    r.settings.set(name, value).map_err(|e| format!("line {n}: BUILD: {e}"))?;
+                }
+            }
             "RUN" if rest.is_empty() => return Err(format!("line {n}: RUN needs a command")),
             "RUN" if rest.len() > MAX_COMMAND => return Err(format!("line {n}: command is too long (COPY a script instead)")),
             "RUN" => r.steps.push(Step::Run(rest.to_string())),
@@ -195,7 +236,8 @@ fn copy(fs: &mut Vfs, context: &Path, src: &str, dest: &str) -> Result<(), Strin
 
 /// A machine that runs our commands.
 struct Guest<F: Fn(Vec<u8>) + Clone + Send + 'static> {
-    m: Machine,
+    /// Boxed: it must not move once its cores have started.
+    m: Box<Machine>,
     sockets: net::Host<F>,
     net: Receiver<Vec<u8>>,
     /// Its end of the console output: only to see its shell come up.
@@ -302,11 +344,9 @@ pub struct Options {
     pub store: PathBuf,
     /// Values for the templates of the layers the recipe starts from.
     pub params: vfs::Params,
-    pub mem: usize,
-    /// MiB the guest can write.
-    pub disk: u64,
+    /// These win over the recipe's.
+    pub settings: Settings,
     pub network: bool,
-    pub step_timeout: Duration,
 }
 
 /// Returns the new layer's digest, or `None` if the recipe changed nothing.
@@ -315,6 +355,11 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     let text = read(o.recipe.clone())?;
     let recipe = parse(&String::from_utf8_lossy(&text)).map_err(|e| format!("{}: {e}", o.recipe.display()))?;
     let context = o.recipe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+
+    let defaults = Settings { memory: Some(512), disk: Some(1024), cores: Some(1), timeout: Some(1800) };
+    let settings = o.settings.or(recipe.settings).or(defaults);
+    let [memory, disk, cores, timeout] = [settings.memory, settings.disk, settings.cores, settings.timeout].map(|v| v.expect("has a default"));
+    let step_timeout = Duration::from_secs(timeout);
 
     let digest = |s: &str| parse_hex(s).ok_or_else(|| format!("bad digest {s:?}"));
     let base = match recipe.base.as_str() {
@@ -326,7 +371,7 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     };
     let layers = recipe.layers.iter().map(|l| digest(l)).collect::<Result<Vec<_>, _>>()?;
     let store = Rc::new(DirStore(o.store.clone()));
-    let mut fs = Vfs::mount_with(store, &base, &layers, o.params.clone(), Quota::with_space(o.disk), Limits::default()).map_err(|e| format!("mount: {e}"))?;
+    let mut fs = Vfs::mount_with(store, &base, &layers, o.params.clone(), Quota::with_space(disk), Limits::default()).map_err(|e| format!("mount: {e}"))?;
     for step in &recipe.steps {
         if let Step::Copy(src, dest) = step {
             eprintln!("subimago: COPY {src} {dest}");
@@ -342,7 +387,14 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     }
     let needs = fs.check_templates(&templates)?;
 
-    let mut m = Machine::new(MachineConfig { ram_mib: o.mem, firmware: true, fast_forward: false, ..Default::default() });
+    let mut m = Box::new(Machine::new(MachineConfig {
+        ram_mib: memory as usize,
+        firmware: true,
+        fast_forward: false,
+        cores: cores as usize,
+        processes: cores > 1 && cfg!(target_os = "linux"), // or they take turns
+        ..Default::default()
+    }));
     m.attach_fs("root", fs);
     m.attach_vsock();
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -357,26 +409,28 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     let initrd = read(o.images.join("initramfs-9p.cpio.gz"))?;
     m.boot_linux(&read(o.images.join("Image"))?, Some(&initrd), &cmdline)?;
 
+    m.start_cores(); // before there are threads: they are forks
+
     let (tx, rx) = channel();
     let sockets = net::Host::new(true, move |frames| {
         let _ = tx.send(frames);
     });
     let mut g = Guest { m, sockets, net: rx, console: Vec::new(), streams: 0, met: false };
-    eprintln!("subimago: booting");
+    eprintln!("subimago: booting ({memory} MiB of memory, {disk} MiB of disk, {cores} core{})", if cores == 1 { "" } else { "s" });
     g.command("true", Instant::now() + Duration::from_secs(300))?;
 
     for step in &recipe.steps {
         let Step::Run(cmd) = step else { continue };
         eprintln!("subimago: RUN {cmd}");
         let began = Instant::now();
-        let status = g.command(&format!("set -e; exec 2>&1\n{cmd}\n"), began + o.step_timeout)?;
+        let status = g.command(&format!("set -e; exec 2>&1\n{cmd}\n"), began + step_timeout)?;
         if status != 0 {
             return Err(format!("RUN {cmd}: exit status {status}; nothing committed"));
         }
         eprintln!("subimago: done in {:.1}s", began.elapsed().as_secs_f64());
     }
     // The guest caches writes (9p cache=loose): flush before reading its changes.
-    if g.command("sync", Instant::now() + o.step_timeout)? != 0 {
+    if g.command("sync", Instant::now() + step_timeout)? != 0 {
         return Err("sync failed".into());
     }
     let fs = g.m.fs_mut().expect("attached above");
@@ -405,6 +459,13 @@ mod tests {
         assert_eq!(r.steps[1..], [Step::Template("a.conf".into(), "/etc/".into()), Step::Template("b".into(), "/b".into())]);
         for bad in ["FROM alpine\nTEMPLATE a", "FROM alpine\nTEMPLATE a /a\nRUN ls", "FROM alpine\nTEMPLATE a /a\nCOPY b /b"] {
             assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let r = parse("FROM alpine\nBUILD memory=2048 cores=4\nBUILD disk=3072\nRUN ls").unwrap();
+        assert_eq!(r.settings, Settings { memory: Some(2048), disk: Some(3072), cores: Some(4), timeout: None });
+        let given = Settings { memory: Some(1024), ..Default::default() };
+        assert_eq!(given.or(r.settings), Settings { memory: Some(1024), ..r.settings }, "what is given as an option wins");
+        for bad in ["BUILD", "BUILD memory", "BUILD memory=lots", "BUILD memory=1", "BUILD cores=0", "BUILD cores=17", "BUILD speed=9", "RUN ls\nBUILD cores=2"] {
+            assert!(parse(&format!("FROM alpine\n{bad}")).is_err(), "{bad:?}");
         }
         for bad in ["", "RUN ls", "FROM alpine\nRUN", "FROM alpine\nENV A=1", "FROM alpine\nRUN ls\nCOPY a /a", "FROM alpine\nRUN ls \\"] {
             assert!(parse(bad).is_err(), "{bad:?}");
