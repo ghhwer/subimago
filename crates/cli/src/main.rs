@@ -8,6 +8,7 @@
 //! skips idle time instead of waiting for it in real time; `--stats` prints instructions and wall time.
 
 mod build;
+mod cache;
 mod config;
 mod layer;
 mod net;
@@ -27,12 +28,14 @@ use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 const USAGE: &str = "usage:
   subimago run LAYER [options]              boot a layer by its name or digest (Ctrl-A x quits)
   subimago build RECIPE [options]           make a layer from a recipe, and print its digest
+  subimago build [NAME...] [options]        make the project's layers, or some and what they start from
   subimago layer list                       the layers in the store
   subimago layer show LAYER [--verify]      one of them; --verify reads all its data
   subimago layer name LAYER NAME            give it a name to call it by, which the page shows too
   subimago layer unname NAME                forget a name; the layer stays
   subimago layer remove LAYER...            delete layers, with the data nothing else uses
-  subimago layer prune [--dry-run]          delete what unfinished builds and uploads left (not while one is under way)
+  subimago layer prune [--dry-run]          delete what unfinished uploads left (not while one is under way)
+  subimago layer prune --builds             delete the steps that builds saved to go on from
   subimago layer build DIR [--exclude PATH]... [--template PATH]...
                                             make a layer from a directory
   subimago config show                      the settings, and where each is set
@@ -57,9 +60,15 @@ run:
 
 build:
   --name NAME                               name the new layer
+  --force                                   do everything again; otherwise only what has changed, and what follows it
   --mem MiB, --disk MiB, --cores N, --timeout SECONDS
                                             the machine that builds; they win over the recipe's BUILD line
-  --param NAME[=@FILE], --no-net";
+  --param NAME[=@FILE], --no-net
+
+The project's layers are listed in subimago.toml:
+  [layers]
+  python = \"recipes/python.recipe\"
+  tools = \"recipes/tools.recipe\"            which may say FROM python";
 
 enum Event {
     Input(Vec<u8>),
@@ -386,7 +395,7 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
             (_, "--store") => places.store = Some(val().into()),
             ("build", "--exclude") => exclude.push(val()),
             ("build", "--template") => templates.push(val()),
-            ("show", "--verify") | ("prune", "--dry-run") => flags.push(a),
+            ("show", "--verify") | ("prune", "--dry-run" | "--builds") => flags.push(a),
             _ if a.starts_with('-') => unknown(&a),
             _ => given.push(a),
         }
@@ -418,6 +427,12 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
                     Err(e) => die(&e),
                 }
             }
+        }
+        ("prune", []) if flags.iter().any(|f| f == "--builds") => {
+            if flags.len() > 1 {
+                die("--builds and --dry-run do not go together");
+            }
+            println!("removed the saved steps, {}", size(cache::clear(&places.dirs().1).unwrap_or_else(|e| die(&e))));
         }
         ("prune", []) => {
             let dry = !flags.is_empty();
@@ -489,8 +504,8 @@ fn config_command(args: impl Iterator<Item = String>) {
 }
 
 fn recipe_build(mut args: impl Iterator<Item = String>) {
-    let (mut recipe, mut places, mut name) = (None, Places::default(), None);
-    let (mut params, mut settings, mut network) = (Params::default(), build::Settings::default(), true);
+    let (mut wanted, mut places, mut name) = (Vec::<String>::new(), Places::default(), None);
+    let (mut params, mut settings, mut network, mut force) = (Params::default(), build::Settings::default(), true, false);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
@@ -503,23 +518,72 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
             }
             "--param" => add_param(&mut params, &val()).unwrap_or_else(|e| die(&e)),
             "--no-net" => network = false,
-            _ if !a.starts_with('-') && recipe.is_none() => recipe = Some(a.into()),
+            "--force" => force = true,
+            _ if !a.starts_with('-') => wanted.push(a),
             _ => unknown(&a),
         }
     }
     if let Some(name) = &name {
         store::check_name(name).unwrap_or_else(|e| die(&e));
     }
+    let config = load_config();
     let (images, store) = places.dirs();
-    let o = build::Options { recipe: recipe.unwrap_or_else(|| die(USAGE)), images, store, params, settings, fallback: load_config().build(), network };
-    match build::build(&o) {
-        Ok(Some(d)) => {
-            println!("{d}");
-            if let Some(name) = name {
-                places.layers().set_name(&name, &parse_hex(&d).expect("a digest")).unwrap_or_else(|e| die(&e));
-            }
+    let mut o = build::Options { recipe: PathBuf::new(), images, store, params, settings, fallback: config.build(), network, force };
+    let project = config.layers();
+    let named = wanted.iter().filter(|w| project.iter().any(|(n, _)| n == *w)).count();
+
+    // One recipe, by its file.
+    if named == 0 && !wanted.is_empty() {
+        let [recipe] = &wanted[..] else { die("give one recipe, or names from [layers] in the configuration") };
+        o.recipe = recipe.into();
+        if !o.recipe.exists() && !recipe.contains(['/', '.']) {
+            die(&format!("{recipe} is neither a file nor in [layers] of the configuration"));
         }
-        Ok(None) => eprintln!("subimago: the recipe changed nothing"),
-        Err(e) => die(&e),
+        let built = build::build(&o).unwrap_or_else(|e| die(&e));
+        match built.digest {
+            Some(d) => {
+                if built.unchanged {
+                    eprintln!("subimago: nothing has changed since it was built (--force builds it again)");
+                }
+                println!("{}", vfs::hex(&d));
+                if let Some(name) = name {
+                    places.layers().set_name(&name, &d).unwrap_or_else(|e| die(&e));
+                }
+            }
+            None => eprintln!("subimago: the recipe changed nothing"),
+        }
+        return;
+    }
+
+    // The project's layers.
+    if name.is_some() {
+        die("--name goes with a recipe; the project's layers have their names in the configuration");
+    }
+    if named < wanted.len() {
+        die("give one recipe, or names from [layers] in the configuration, not both");
+    }
+    if project.is_empty() {
+        die("give a recipe, or list the project's under [layers] in subimago.toml: see `subimago help`");
+    }
+    let all: Vec<_> = project.iter().map(|(n, path)| (n.clone(), build::read_recipe(path).unwrap_or_else(|e| die(&e)))).collect();
+    let order = build::order(&all, &wanted).unwrap_or_else(|e| die(&e));
+    let given = std::mem::take(&mut o.params);
+    let mut used = std::collections::HashSet::new();
+    for i in order {
+        let (name, recipe) = &all[i];
+        o.recipe = project[i].1.clone();
+        o.force = force && (wanted.is_empty() || wanted.contains(name));
+        // Each gets the values that what it starts from needs.
+        let needs = build::needs(&places.layers(), recipe).unwrap_or_else(|e| die(&format!("{name}: FROM: {e}")));
+        o.params = given.only(&needs);
+        used.extend(needs);
+        eprintln!("subimago: {name}");
+        let built = build::build(&o).unwrap_or_else(|e| die(&format!("{name}: {e}")));
+        let Some(d) = built.digest else { die(&format!("{name}: the recipe changes nothing, so there is no layer to name")) };
+        places.layers().set_name(name, &d).unwrap_or_else(|e| die(&e));
+        println!("{}  {name}{}", vfs::hex(&d), if built.unchanged { "  (unchanged)" } else { "" });
+    }
+    for p in given.names().filter(|p| !used.contains(*p)) {
+        eprintln!("subimago: --param {p} was not needed");
     }
 }

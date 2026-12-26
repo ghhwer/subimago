@@ -268,9 +268,24 @@ and commits, as `subimago build` does (`sdk/recipe.js`, `crates/cli/src/build.rs
   changes, so the commit is one layer on the chosen stack. If a command fails, nothing is saved.
 - Templates of the new layer are added to its manifest afterwards. Commands do not see them, and building
   needs no value for them. Templates in the stack underneath do need theirs.
-- The network is the page's relay, if there is one. There is no build cache.
+- The network is the page's relay, if there is one. Every command runs each time: only the command line saves steps.
 
 The Rust validator checks the result before anything is uploaded.
+
+## What builds save
+
+`subimago build` keeps what the next build can use in `.build` inside the store (`crates/cli/src/cache.rs`):
+
+- **Keys.** The stack a recipe starts from and whether there is a network give the first key; every step adds itself, and for `COPY` and
+  `TEMPLATE` a hash of the files (names, contents, modes, links). Comments and the machine's memory, disk and cores are not part of it.
+- **`layer-KEY`** names the layer a whole recipe gave. If the store still has it, nothing runs.
+- **`step-KEY`** names a manifest with all changes up to a command (`Vfs::save_draft`), saved after commands that took 3 seconds
+  or more, together. The next build mounts it as a draft and goes on, so the result is still one layer. A step is not a layer: neither the
+  server nor `layer list` shows it. Processes and the contents of `/tmp` and `/run` are not in it.
+- **Data** is hard-linked between `.build` and the store where the filesystem allows. A build writes to `.build` only, and a finished layer
+  is put in the store with its manifest last, so a failed build leaves nothing there.
+- A finished build drops the steps its recipe no longer leads to. `subimago layer prune --builds` drops all of them.
+- With `--param` nothing is saved or reused: a result may depend on the values, and not even a hash of those is written down.
 
 ## Scope
 

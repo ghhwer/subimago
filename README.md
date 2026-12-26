@@ -121,6 +121,21 @@ cores = 4
 `subimago config set build.cores 4` writes them (`--user` for all projects) and `subimago config show` tells where each comes
 from. Options win over the environment (`SUBIMAGO_IMAGES`, `SUBIMAGO_STORE`), which wins over the files.
 
+A project with several layers lists their recipes there too:
+
+```toml
+[layers]
+python = "recipes/python.recipe"
+tools = "recipes/tools.recipe"    # begins with FROM python
+```
+
+`subimago build` then makes them all, each after what it starts from, and names them. `subimago build tools` makes that one and
+what it starts from.
+
+A build does only what has changed: it goes on from the last command that is the same as before, with the same files copied and
+the same layers underneath. It cannot tell that a download has a newer version: `--force` does everything again. What a command leaves
+in `/tmp` is not kept for the next build, so clean up and use such files in the same `RUN`.
+
 `subimago run` gives the guest one CPU core. `--cores N` gives it up to 16 that take turns
 (repeatable, no faster); add `--processes` (Linux) to run each in a process of its own. In the page,
 choose *cores* under Boot options or in New layer; they run at once where the browser can share memory

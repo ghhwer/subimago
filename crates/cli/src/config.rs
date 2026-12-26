@@ -9,11 +9,15 @@
 //! [build]                        # as in a recipe's BUILD line, which wins over this
 //! memory = 1024
 //! cores = 4
+//!
+//! [layers]                       # what the project consists of: `subimago build` makes them all
+//! python = "recipes/python.recipe"
 //! ```
 //!
 //! Relative paths start at the file's own directory. The files are a small part of TOML: strings and whole numbers.
 
 use super::build::Settings;
+use super::store::check_name;
 use std::path::{Path, PathBuf};
 
 const PROJECT_FILE: &str = "subimago.toml";
@@ -78,19 +82,26 @@ fn parse_line(line: &str) -> Result<Line, String> {
     Ok(Line::Pair(key.trim().into(), value))
 }
 
+/// Whether the value is a path, relative to the file.
+fn is_path(key: &str) -> bool {
+    PATHS.contains(&key) || key.starts_with("layers.")
+}
+
 /// Refuse a key there is not, or a value it cannot have.
 fn check(key: &str, value: &str) -> Result<(), String> {
     if let Some(name) = key.strip_prefix("build.").filter(|_| BUILD.contains(&key)) {
         return Settings::default().set(name, value);
     }
-    if !PATHS.contains(&key) {
-        return Err(format!("unknown setting {key:?}: there are {}", [&PATHS[..], &BUILD[..]].concat().join(", ")));
+    if let Some(name) = key.strip_prefix("layers.") {
+        check_name(name)?;
+    } else if !PATHS.contains(&key) {
+        return Err(format!("unknown setting {key:?}: there are {} and layers.NAME", [&PATHS[..], &BUILD[..]].concat().join(", ")));
     }
     if value.is_empty() || value.chars().any(char::is_control) {
-        return Err(format!("{key} is the path of a directory"));
+        return Err(format!("{key} is the path of a {}", if PATHS.contains(&key) { "directory" } else { "recipe" }));
     }
     if value.contains("://") {
-        return Err(format!("{key}: servers are not supported yet, only directories"));
+        return Err(format!("{key}: servers are not supported yet, only paths"));
     }
     Ok(())
 }
@@ -107,7 +118,7 @@ fn parse(text: &str, file: &Path) -> Result<Vec<Found>, String> {
                 if out.iter().any(|f| f.key == key) {
                     return Err(bad(format!("{key} is set twice")));
                 }
-                let value = if PATHS.contains(&key.as_str()) { file.parent().unwrap_or(Path::new("")).join(value).display().to_string() } else { value };
+                let value = if is_path(&key) { file.parent().unwrap_or(Path::new("")).join(value).display().to_string() } else { value };
                 out.push(Found { key, value, from: file.display().to_string() });
             }
             Line::Nothing => {}
@@ -119,7 +130,7 @@ fn parse(text: &str, file: &Path) -> Result<Vec<Found>, String> {
 /// `text` with `key` set to `value`, everything else as it was.
 fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
     let (section, name) = key.split_once('.').unwrap_or(("", key));
-    let value = if PATHS.contains(&key) { format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")) } else { value.into() };
+    let value = if is_path(key) { format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")) } else { value.into() };
     let new = format!("{name} = {value}");
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
     // After the last setting of the section, if the key is not there yet.
@@ -204,6 +215,17 @@ impl Config {
         s
     }
 
+    /// The project's layers and their recipes, as written: `(name, recipe)`.
+    pub fn layers(&self) -> Vec<(String, PathBuf)> {
+        let mut out: Vec<(String, PathBuf)> = Vec::new();
+        for f in &self.found {
+            if let Some(name) = f.key.strip_prefix("layers.").filter(|n| out.iter().all(|o| o.0 != *n)) {
+                out.push((name.into(), f.value.clone().into()));
+            }
+        }
+        out
+    }
+
     pub fn show(&self) -> String {
         let images = self.images();
         let defaults = [images.display().to_string(), self.store(&images).display().to_string()];
@@ -214,6 +236,10 @@ impl Config {
                 None => (defaults.get(i).map_or("-", |s| s), "default"),
             };
             out += &format!("{key:<14} {value}   ({from})\n");
+        }
+        for (name, recipe) in self.layers() {
+            let key = format!("layers.{name}");
+            out += &format!("{key:<14} {}   ({})\n", recipe.display(), self.get(&key).map_or("", |f| &f.from));
         }
         out
     }
@@ -232,7 +258,7 @@ pub fn set(key: &str, value: &str, user: bool) -> Result<PathBuf, String> {
     };
     parse(&text, &file)?;
     // The path was typed relative to here, not to the file.
-    let value = if PATHS.contains(&key) && dir != here { here.join(value).display().to_string() } else { value.into() };
+    let value = if is_path(key) && dir != here { here.join(value).display().to_string() } else { value.into() };
     let text = edit(&text, key, &value)?;
     std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, text)).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(file)
@@ -261,6 +287,8 @@ mod tests {
             ("[build]\ncores = 99", "1 to 16"),
             ("[build]\ncores = 1.5", "after the value"),
             ("[build]\ncores = 1\ncores = 2", "twice"),
+            ("[layers]\nalpine = \"x\"", "name of a base"),
+            ("[layers]\nx = \"\"", "a recipe"),
             ("[build\ncores = 1", "[name]"),
         ] {
             let e = parse(bad, Path::new("f.toml")).unwrap_err();
@@ -273,6 +301,8 @@ mod tests {
         let c = Config { found: [parse("store = \"s\"\n[build]\ncores = 2", Path::new("/p/f")).unwrap(), parse("store = \"u\"\n[build]\ncores = 4\ndisk = 9", Path::new("/u/f")).unwrap()].concat() };
         assert_eq!(c.store(Path::new("i")), Path::new("/p/s"));
         assert_eq!(c.build(), Settings { cores: Some(2), disk: Some(9), ..Default::default() });
+        let c = Config { found: parse("[layers]\nb = \"r/b\"\na = \"/a\"", Path::new("/p/f")).unwrap() };
+        assert_eq!(c.layers(), [("b".to_string(), PathBuf::from("/p/r/b")), ("a".to_string(), PathBuf::from("/a"))]);
         assert_eq!(Config::default().store(Path::new("i")), Path::new("i/store"));
     }
 

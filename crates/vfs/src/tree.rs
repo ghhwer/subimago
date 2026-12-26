@@ -1183,7 +1183,21 @@ impl Vfs {
         Ok(params.into_iter().collect())
     }
 
+    /// Save everything changed since the mount (or the last commit) in the store, without committing it: the next commit
+    /// covers it all the same. For [`Vfs::mount_draft`], to go on from here another time.
+    pub fn save_draft(&mut self) -> R<Option<Digest>> {
+        Ok(self.write_layer(&[], Vec::new())?.map(|(d, _)| d))
+    }
+
     fn commit_layer(&mut self, templates: &[TemplateFile], params: Vec<String>) -> R<Option<Digest>> {
+        let Some((d, cur)) = self.write_layer(templates, params)? else { return Ok(None) };
+        self.layers.push(d);
+        self.lower = cur;
+        Ok(Some(d))
+    }
+
+    /// Returns the new layer and the tree it leads to.
+    fn write_layer(&mut self, templates: &[TemplateFile], params: Vec<String>) -> R<Option<(Digest, BTreeMap<Vec<u8>, Entry>)>> {
         // Before anything reaches the store.
         if !self.commit_blockers().is_empty() {
             return Err(EPERM);
@@ -1204,10 +1218,7 @@ impl Vfs {
         let m = Manifest { built_on: Some(self.stack_id()), params, entries, ..Default::default() };
         // Never hand the store something a later mount would refuse.
         Manifest::decode(&m.encode(), &self.limits).map_err(|_| EFBIG)?;
-        let d = self.store.put(&m.encode());
-        self.layers.push(d);
-        self.lower = cur;
-        Ok(Some(d))
+        Ok(Some((self.store.put(&m.encode()), cur)))
     }
 }
 
