@@ -24,7 +24,7 @@ use crate::machine::{Machine, Stop, TICKS_PER_US};
 use crate::psci::{self, PsciEnv};
 use crate::share::{Lock, Parker, Seg};
 #[cfg(not(target_os = "linux"))]
-use crate::soc::{NET_BASE, VIRTIO_BASE, VIRTIO_SIZE};
+use crate::soc::{VIRTIO_BASE, VIRTIO_SIZE, VSOCK_BASE};
 use crate::soc::{Soc, MAX_CORES, RAM_BASE};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
@@ -370,7 +370,7 @@ impl CoreBus {
                 Some(v) => soc.store(addr, size, v).map(|_| 0),
                 None => soc.load(addr, size),
             });
-            if (VIRTIO_BASE..NET_BASE + VIRTIO_SIZE).contains(&addr) {
+            if (VIRTIO_BASE..VSOCK_BASE + VIRTIO_SIZE).contains(&addr) {
                 self.sh.kick_device();
             }
             r
