@@ -64,7 +64,7 @@ field under **Boot options** to boot a guest with no network.
 
 The page shows the boot on the machine's console and then opens a terminal. **+** opens more, and closing one ends
 what runs in it. **Console**, on the right, goes back to the serial console, which has a shell of its own: leaving that one
-powers the machine off. A terminal starts the shell that `/etc/passwd` has for root, so a layer can choose another. The environment variable `PORT` changes the
+powers the machine off. The environment variable `PORT` changes the
 page's port, and `RELAY_ARGS` passes options to the relay (see [networking](#networking)).
 
 Everything the page offers to boot comes from the server (`GET /catalog`): kernels (`Image*` in
