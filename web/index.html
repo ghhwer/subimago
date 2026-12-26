@@ -57,7 +57,7 @@
   #params { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; }
   #params[hidden] { display: none; }
   #params input[type=password] { width: 16rem; }
-  subimago-builder, subimago-secrets { flex: 1; --content: 60rem; }
+  subimago-secrets { flex: 1; --content: 60rem; }
   #params button { padding: .2rem .5rem; }
   #bootbar details { flex: 1; min-width: 0; }
   #bootbar details > div { display: flex; flex-wrap: wrap; gap: .6rem 1rem; padding-top: .6rem; }
@@ -95,7 +95,6 @@
   <nav id="tabs" role="tablist">
     <button id="tab-machine" role="tab" aria-selected="true">Machine</button>
     <button id="tab-catalog" role="tab" aria-selected="false">Catalog</button>
-    <button id="tab-builder" role="tab" aria-selected="false">New layer</button>
     <button id="tab-secrets" role="tab" aria-selected="false">Secrets</button>
   </nav>
   <button id="stop" class="secondary" disabled>Stop</button>
@@ -157,9 +156,6 @@
     </div>
     <div id="view-catalog" class="view">
       <subimago-catalog id="catalog"></subimago-catalog>
-    </div>
-    <div id="view-builder" class="view">
-      <subimago-builder id="maker"></subimago-builder>
     </div>
     <div id="view-secrets" class="view">
       <subimago-secrets id="secrets"></subimago-secrets>

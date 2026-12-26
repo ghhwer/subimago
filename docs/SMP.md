@@ -62,7 +62,7 @@ The same loop, built with shared memory and atomics (`make web-threads`, which n
 - Serving the page needs `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`;
   `scripts/serve.py` sends both. The page must also be a secure context: localhost or https.
 
-In the page (`sdk/cores.js`, `sdk/core-worker.js`), *cores* under Boot options and in New layer picks 1, 2, 4 or 8. More than one
+In the page (`sdk/cores.js`, `sdk/core-worker.js`), *cores* under Boot options picks 1, 2, 4 or 8. More than one
 uses `sdk/subimago-mt.wasm` (built by `make web` if the toolchain can); without that module or shared memory, or with
 `?nothreads`, the cores take turns and the page says so. The machine's Worker waits for every core to report before its
 first `sm_run`: that call blocks, and a browser starts nested Workers only while their parent is free. There is no

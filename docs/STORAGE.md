@@ -76,8 +76,8 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
 
 - **Template layers**: a public layer can hold files with placeholders that whoever mounts it fills in;
   the values never reach the store. See "Template layers".
-- **Making layers in the page**: the *New layer* view (`<subimago-builder>`) builds one from files, commands
-  or both, on top of any saved state, see "Making layers in the page".
+- **Making layers with the SDK**: from files, commands or both, on top of any saved state, see "Making layers with
+  the SDK". The page has no view for it: `subimago build` makes its layers.
 
 Not yet (deliberately):
 
@@ -239,8 +239,7 @@ T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:AP
   the field, or the *Secrets* view) is kept in this browser's IndexedDB and fills in by name for every stack that
   asks for it; a typed value goes before it. None of them is in localStorage or in any request.
   - They are not encrypted: whoever can use the browser profile, or run a script on the page's origin, can read them.
-  - Any layer can ask for any name. The boot bar names what a stack is about to get, and the log of the
-    *New layer* view does the same.
+  - Any layer can ask for any name. The boot bar names what a stack is about to get.
   A refused commit leaves
   the machine running, so the file in the way can be removed. In the CLI a commit happens as the machine
   goes away, so a refused one loses the session.
@@ -249,28 +248,27 @@ T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:AP
   into the manifest at the commit (`Vfs::commit_with`), over whatever the commands left at those paths, so
   building needs no value. Missing folders on the way are added.
 
-## Making layers in the page
+## Making layers with the SDK
 
-The *New layer* view makes a layer from files, commands, or both. Without commands no machine runs: files (typed or uploaded), folders, links and
-deletions, on top of a base or a saved state. `buildLayer` in `sdk/layers.js` writes the manifest:
+`buildLayer` in `sdk/layers.js` makes a layer of files, folders, links and deletions, on top of a base or a saved state. No
+machine runs:
 
 - `built_on` is the chosen stack, so the layer shows up under it.
 - Folders missing on the way to a file are added; which ones exist is read from the stack's manifests, so
   the mode of an existing folder (`/root` is 700) is not touched.
 - Everything belongs to root, with time 0, so the same files give the same digest.
 - Paths under `/tmp`, `/run`, `/dev`, `/proc` and `/sys` are refused: the guest mounts over them.
-- A file with a `{{subimago:NAME}}` placeholder becomes a template unless told otherwise.
+- A file marked `template` has its `{{subimago:NAME}}` placeholders filled in at boot; `placeholders` finds them.
 
-With commands (one per line, `RUN` optional), a Worker boots a separate machine, runs them in it
-and commits, as `subimago build` does (`sdk/recipe.js`, `crates/cli/src/build.rs`):
+`runCommands` in `sdk/recipe.js` runs commands in a machine and commits, as `subimago build` does (`crates/cli/src/build.rs`):
 
-- The files are mounted as a *draft* (`Vfs::mount_draft`): in place for the commands, but still counted as
+- Give `Machine.boot` the files as its `draft` (`Vfs::mount_draft`): they are in place for the commands, but still count as
   changes, so the commit is one layer on the chosen stack. If a command fails, nothing is saved.
-- Templates of the new layer are added to its manifest afterwards. Commands do not see them, and building
+- `joinLayers` adds templates to the result. Commands do not see them, and building
   needs no value for them. Templates in the stack underneath do need theirs.
-- The network is the page's relay, if there is one. Every command runs each time: only the command line saves steps.
+- Every command runs each time: only the command line saves steps.
 
-The Rust validator checks the result before anything is uploaded.
+`checkLayer` runs the Rust validator on the result; do that before uploading it.
 
 ## What builds save
 

@@ -4,7 +4,7 @@ NODE  ?= node
 RELAY_ARGS ?=
 
 
-.PHONY: help build wasm web web-threads serve test-web test-threads bench test test-rust test-relay baremetal programs linux layer boot relay check fmt clean distclean FORCE
+.PHONY: help alias build wasm web web-threads serve test-web test-threads bench test test-rust test-relay baremetal programs linux layer boot relay check fmt clean distclean FORCE
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z_-]+:.*## /{printf "  \033[1m%-12s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -48,6 +48,10 @@ THREADS_FLAGS = -C target-feature=+atomics,+bulk-memory,+mutable-globals -C link
 
 web-threads: ## Build target/wasm-mt/.../subimago_web.wasm, the wasm module for cores on Workers (needs rust-src)
 	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(THREADS_FLAGS)" $(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release -Zbuild-std=std,panic_abort --target-dir target/wasm-mt
+
+alias: ## Build the command line and print an alias for it. For this shell only: eval "$(make alias)"
+	@$(CARGO) build --release -p subimago-cli >&2
+	@echo "alias subimago='$(CURDIR)/target/release/subimago'"
 
 serve: ## The web UI at http://127.0.0.1:8000 with networking: build what is missing, then run the page and a relay
 	scripts/serve.sh
