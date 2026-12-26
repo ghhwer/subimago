@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
+import { fakeAgent } from './fake-agent.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
 const linux = `${root}image/cache/linux/`;
@@ -66,7 +67,7 @@ before(async () => {
   globalThis.fetch = (u, o) => { fetched.push(String(u)); return realFetch(served(u), o); };
   workers = [];
   globalThis.Worker = class { constructor() { this.sent = []; workers.push(this); } postMessage(m) { this.sent.push(m); } terminate() {} };
-  globalThis.Terminal = class { loadAddon() {} open() {} reset() {} write() {} writeln() {} onData() {} focus() {} };
+  globalThis.Terminal = class { cols = 80; rows = 24; text = ''; loadAddon() {} open(el) { el.term = this; } reset() { this.text = ''; } write(d) { this.text += new TextDecoder().decode(d); } writeln(l) { this.text += `${l}\n`; } onData(f) { this.type = f; } onResize() {} focus() {} dispose() {} };
   globalThis.FitAddon = { FitAddon: class { fit() {} } };
   globalThis.addEventListener = () => {};
   globalThis.confirm = () => true;
@@ -490,19 +491,18 @@ test('commands run in a machine of their own, and files, commands and templates 
   const root = panel.stack[0].digest;
   const file = (path, text) => { click(q('[data-new=file]')); type(q('[data-field=path]'), path); type(q('textarea:not(#commands)'), text); };
   const say = (w, text) => w.onmessage({ data: { type: 'output', data: new TextEncoder().encode(text) } });
-  const typed = (w) => w.sent.filter((m) => m.type === 'input').map((m) => new TextDecoder().decode(m.data));
-  // The stub takes the place of the guest: it answers each thing typed with `reply(what)`.
+  let agent;
+  const typed = () => agent.seen.map((args) => args[2]);
+  // The stub takes the place of the guest: it answers each command with `reply(command)`.
   const build = async (reply) => {
     workers.length = 0;
     click(q('#create'));
     await wait(() => workers.length === 1, () => 'worker: ' + q('.notice')?.textContent, 30000);
     const w = workers[0];
+    agent = fakeAgent(w, ([, , command]) => reply(command));
     say(w, 'boot messages\r\n/ # \x1b[6n');
-    for (let n = 1; ; n++) {
-      await wait(() => typed(w).length >= n || w.sent.some((m) => m.type === 'commit') || q('#create').textContent === 'Create layer', () => `step ${n}`);
-      if (typed(w).length < n) return w;
-      say(w, reply(typed(w)[n - 1]));
-    }
+    await wait(() => w.sent.some((m) => m.type === 'commit') || q('#create').textContent === 'Create layer', () => typed().join());
+    return w;
   };
   click($('tab-builder'));
   await wait(() => q('#on')?.options.length > 0, 'states');
@@ -513,7 +513,7 @@ test('commands run in a machine of their own, and files, commands and templates 
   type(q('#commands'), 'RUN apk add thing\necho hi');
 
   // A command that fails: nothing is saved, and what was entered is still there.
-  await build((s) => (s.includes('apk add thing') ? 'ERROR: no such package\r\n@@subimago 1\r\n' : '@@subimago 0\r\n'));
+  await build((s) => (s.includes('apk add thing') ? { print: 'ERROR: no such package\n', status: 1 } : {}));
   await wait(() => /Not saved: .apk add thing. failed with status 1/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
   assert.match(q('#log').textContent, /RUN apk add thing\nERROR: no such package/);
   assert.match(q('#commands').value, /echo hi/);
@@ -525,13 +525,13 @@ test('commands run in a machine of their own, and files, commands and templates 
   click(q('#cancel'));
   await wait(() => /Not saved: cancelled/.test(q('.notice')?.textContent ?? ''), 'cancelled');
 
-  const w = await build(() => '@@subimago 0\r\n');
+  const w = await build(() => ({}));
   const { fs, type: first } = w.sent[0];
   assert.deepEqual([first, fs.base, fs.layers, fs.params], ['start', root, [], {}], 'no value is asked for');
   const draft = fs.blobs.map((b) => new TextDecoder().decode(b)).find((b) => sha(b) === fs.draft);
   assert.match(draft, /F opt\/tool\/conf/);
   assert.doesNotMatch(draft, /key/, 'commands do not see a file that asks for a key');
-  assert.match(typed(w).at(-1), /^sync/);
+  assert.match(typed().at(-1), /^sync/);
   // The guest's commit: the draft and what the commands did.
   const made = draft.trimEnd() + '\nD opt/tool/zz 755 0 0 0\n';
   w.onmessage({ data: { type: 'commit', digest: sha(made), blobs: [{ digest: sha(made), bytes: new Uint8Array(Buffer.from(made)) }] } });
@@ -628,6 +628,38 @@ test('the machine panel turns worker samples into rates, memory and disk figures
   assert.match($('machine').shadowRoot.textContent, /guest MIPS0\.30/);
   click($('machinetoggle'));
   assert.deepEqual(workers[0].sent.at(-1), { type: 'telemetry', on: false });
+});
+
+test('terminals have tabs, and the page goes to the first when the guest has it', async (t) => {
+  if (!ready) return t.skip();
+  const names = () => [...$('terms').querySelectorAll('.tab span')].map((s) => s.textContent);
+  const shown = () => $('panes').querySelector('.pane.active').term;
+  const selected = () => $('terms').querySelector('[aria-selected=true]').textContent;
+  const [w] = workers;
+  assert.deepEqual([names(), selected()], [[], 'Console'], 'the console shows the boot');
+  w.onmessage({ data: { type: 'output', data: new TextEncoder().encode('booting') } });
+  assert.match(shown().text, /booting/);
+  const agent = fakeAgent(w, (args, stream) => { agent?.print(stream, `shell ${stream}`); });
+  await wait(() => agent.streams.size === 1, 'the terminal the page asked for');
+  agent.print(1, 'localhost:~# ');
+  assert.deepEqual([names(), selected()], [['Terminal 1'], 'Terminal 1✕']);
+  assert.match(shown().text, /localhost/);
+
+  click($('terms').querySelector('.plus'));
+  await wait(() => /shell 2/.test(shown().text), 'a second one');
+  assert.deepEqual([names(), selected()], [['Terminal 1', 'Terminal 2'], 'Terminal 2✕']);
+  agent.exit(2, 3);
+  await wait(() => /ended with status 3/.test(shown().text), 'its end');
+  assert.ok($('terms').querySelectorAll('.tab')[1].classList.contains('ended'), 'it stays, marked, until it is closed');
+  click($('terms').querySelectorAll('.close')[1]);
+  assert.deepEqual([names(), selected()], [['Terminal 1'], 'Terminal 1✕']);
+
+  const before = w.sent.length;
+  click($('terms').querySelector('.close'));
+  assert.deepEqual([names(), selected()], [[], 'Console'], 'the console is always there');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.doesNotMatch(shown().text, /no terminals/);
+  assert.equal(w.sent.slice(before).filter((m) => m.type === 'guest' && m.data[0] === 5).length, 1, 'closing a tab ends its programs');
 });
 
 test('a failed upload is reported with a retry, never silently dropped', async (t) => {

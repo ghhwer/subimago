@@ -288,6 +288,43 @@ pub unsafe extern "C" fn sm_net_deliver(ptr: u64, len: u64) -> i64 {
     })
 }
 
+// ---- streams to the guest's agent (see crates/machine/src/virtio_vsock.rs and crates/agent) ----
+
+/// Let the host open streams to the guest. Call after `sm_create`, before booting.
+#[no_mangle]
+pub extern "C" fn sm_vsock_attach() -> i64 {
+    with(|st| match st.machine.as_mut() {
+        Some(m) => {
+            m.attach_vsock();
+            0
+        }
+        None => fail(st, "sm_create first"),
+    })
+}
+
+/// Move the frames for the host into the return buffer. Returns their length.
+#[no_mangle]
+pub extern "C" fn sm_vsock_take() -> u64 {
+    with(|st| {
+        st.ret = st.machine.as_mut().map(|m| m.vsock_frames()).unwrap_or_default();
+        st.ret.len() as u64
+    })
+}
+
+/// # Safety
+/// `ptr` must be valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sm_vsock_deliver(ptr: u64, len: u64) -> i64 {
+    let data = bytes(ptr, len);
+    with(|st| {
+        let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
+        match m.vsock_deliver(data) {
+            Ok(()) => 0,
+            Err(e) => fail(st, e),
+        }
+    })
+}
+
 // ---- JIT (see crates/core/src/jit.rs) ----
 //
 // JS grows the exported function table by `sm_jit_slots()`, passes the first new index to

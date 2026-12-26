@@ -165,6 +165,18 @@ export class Subimago {
     this._with(frames, (p, l) => this._check(this.x.sm_net_deliver(p, l)));
   }
 
+  /** Let the host open streams to the guest's agent (call after create, before bootLinux). sdk/guest.js speaks the frames. */
+  attachVsock() { this._check(this.x.sm_vsock_attach()); }
+
+  /** Frames from the guest's streams (empty if none). */
+  vsockTake() {
+    return this.x.sm_vsock_take() ? this._ret() : new Uint8Array(0);
+  }
+
+  vsockDeliver(frames) {
+    this._with(frames, (p, l) => this._check(this.x.sm_vsock_deliver(p, l)));
+  }
+
   /** Seed the guest's random pool (call before bootLinux): without it anything using TLS hangs. */
   seedRng(bytes = crypto.getRandomValues(new Uint8Array(64))) {
     this._with(bytes, (p, l) => this.x.sm_seed_rng(p, l));

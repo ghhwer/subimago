@@ -1,8 +1,11 @@
 // A running machine, in a Worker of its own (worker.js, which has the protocol).
 import { fetchBytes, pickBuild } from './builds.js';
+import { Guest } from './guest.js';
 import { paramsOf } from './store.js';
 
 const enc = new TextEncoder();
+const dec = new TextDecoder('latin1');
+const PROMPT = '\x1b[6n'; // busybox's shell asks where the cursor is
 const CMDLINE = 'console=ttyS0 panic=-1 rdinit=/init';
 /** The same URL for the worker, which has another base than the page. */
 const absolute = (url) => new URL(url, globalThis.document?.baseURI ?? globalThis.location?.href).href;
@@ -11,6 +14,7 @@ export class Machine {
   #worker;
   #listeners = new Map(); // type -> Set of functions
   #waiting = [];          // answers the worker owes: { type, resolve, reject }
+  #guest = new Guest((frames) => this.#worker.postMessage({ type: 'guest', data: frames }, [frames.buffer]));
 
   /**
    * Boot a stack. Resolves once the machine's Worker is started, before the guest says anything: listeners added right
@@ -99,8 +103,10 @@ export class Machine {
   }
 
   #receive(m) {
+    if (m.type === 'guest') return this.#guest.receive(m.data);
+    if (m.type === 'output' && dec.decode(m.data).includes(PROMPT)) this.#guest.shellSeen();
     for (const f of [...this.#listeners.get(m.type) ?? []]) f(m);
-    if (m.type === 'exit') return this.#abandon('the machine ended');
+    if (m.type === 'exit') return this.#abandon(m.reboot ? 'the machine rebooted' : `the machine powered off (status ${m.code})`);
     if (m.type === 'error') return this.#abandon(m.message);
     const answered = m.type === 'commit-failed' ? 'commit' : m.type;
     const at = this.#waiting.findIndex((w) => w.type === answered);
@@ -111,6 +117,7 @@ export class Machine {
 
   #abandon(why) {
     for (const w of this.#waiting.splice(0)) w.reject(new Error(why));
+    this.#guest.end(why);
   }
 
   #ask(type, more) {
@@ -125,6 +132,43 @@ export class Machine {
     const data = typeof input === 'string' ? enc.encode(input) : input;
     this.#worker.postMessage({ type: 'input', data }, [data.buffer]);
   }
+
+  // ---- commands, terminals and files. All may be asked for right after boot(): they wait until the guest is up. ----
+
+  /**
+   * Run a command to its end: a string for the shell, or a program and its arguments. Resolves with
+   * { stdout, stderr, exitCode, signal }, whatever the status. Aborting, or `timeoutMs`, ends all it started and rejects.
+   * More than `maxOutput` bytes (16 MiB) do so, too: use spawn() for much output.
+   * @param {string | string[]} command
+   * @param {{ cwd?: string, env?: Record<string, string>, user?: string, input?: string | Uint8Array, signal?: AbortSignal, timeoutMs?: number, maxOutput?: number }} [options]
+   *   it runs as root in its home folder unless told otherwise
+   */
+  exec(command, options) { return this.#guest.exec(command, options); }
+
+  /** Start a program: { stdout, stderr, write(data), endInput(), kill(signal), close(), exited }. Options: cwd, env, user. */
+  spawn(args, options) { return this.#guest.spawn(args, options); }
+
+  /** Open a terminal: { on('data', listener), write(data), resize({ cols, rows }), close(), exited }. There can be several.
+   *  Options: cols, rows, command (otherwise a login shell), cwd, env, user. */
+  terminal(options) { return this.#guest.terminal(options); }
+
+  /** The terminals that are open. */
+  get terminals() { return [...this.#guest.terminals]; }
+
+  /** The content of a file: a Uint8Array, or a string with `encoding` ('utf-8'). */
+  readFile(path, encoding) { return this.#guest.readFile(path, encoding); }
+
+  /** Write a file: a string or bytes. Programs see the old one or the new one, never a part. Options: mode. */
+  writeFile(path, data, options) { return this.#guest.writeFile(path, data, options); }
+
+  /** What is in a folder: [{ name, type: 'file' | 'directory' | 'link' | 'other', mode, size, modified, target? }]. */
+  list(path) { return this.#guest.list(path); }
+
+  /** Remove a file, or a folder with all that is in it. */
+  remove(path) { return this.#guest.remove(path); }
+
+  /** Make a folder, and those above it. It may exist. */
+  mkdir(path) { return this.#guest.mkdir(path); }
 
   /** Make a layer of everything the guest changed since boot: { digest, blobs }, with a null digest if nothing did. It is
    *  saved nowhere: see Store.upload(). `known`: digests of blobs that need not be returned again. The machine runs on, also

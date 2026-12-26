@@ -22,6 +22,8 @@ if [ ! -s $L/base.digest ] || [ ! -s $L/demo.digest ] || [ ! -s $L/initramfs-9p.
 fi
 [ -x $L/rootfs/sbin/subimago-net ] || echo "note: this guest image predates networking; run 'make linux layer' to get it (committed layers are kept)"
 
+[ -e $L/initrd9p/bin/subimago-agent ] || echo "note: this guest image cannot open terminals for the page; run 'make linux layer' to get them (committed layers are kept)"
+
 $MAKE web
 cargo build --release -p subimago-relay
 

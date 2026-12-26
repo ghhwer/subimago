@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import * as sdk from '../sdk/index.js';
+import { fakeAgent } from './fake-agent.mjs';
 
 const { Machine, Store, runCommands } = sdk;
 const root = new URL('..', import.meta.url).pathname;
@@ -115,14 +116,43 @@ test('commit and changes answer, a refusal leaves the machine running, and its e
 
 test('commands stop the machine when they fail', async () => {
   const m = await boot(), [w] = workers;
-  const say = (text) => w.onmessage({ data: { type: 'output', data: bytes(text) } });
-  const run = runCommands(m, ['false']);
-  const typed = async (n) => { while (w.sent.length < n + 1) await new Promise((r) => setTimeout(r, 1)); return new TextDecoder().decode(w.sent[n].data); };
-  say('/ # \x1b[6n');
-  await typed(1);
-  say('@@subimago 0\r\n');
-  assert.match(await typed(2), /false/);
-  say('@@subimago 1\r\n');
+  const agent = fakeAgent(w, ([, , command]) => (/false/.test(command) ? { print: 'why\n', status: 1 } : {}));
+  const lines = [];
+  const run = runCommands(m, ['false', 'never'], { log: (l) => lines.push(l) });
   await assert.rejects(run, /failed with status 1/);
   assert.equal(w.ended, true);
+  assert.deepEqual(lines.slice(-2), ['RUN false', 'why']);
+  assert.ok(!agent.seen.some((a) => /never/.test(a[2])));
+});
+
+test('commands and terminals of a machine that ends or has no agent are told so', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const m = await boot(), [w] = workers;
+  const old = m.exec('ls');
+  w.onmessage({ data: { type: 'output', data: bytes('/ # \x1b[6n') } }); // its shell is up, and nothing has answered
+  t.mock.timers.tick(5000);
+  await assert.rejects(old, /build it again/);
+  const running = m.exec('ls'), term = m.terminal();
+  assert.deepEqual(m.terminals, [term]);
+  w.onmessage({ data: { type: 'exit', code: 0 } });
+  await assert.rejects(running, /powered off/);
+  await assert.rejects(term.exited, /powered off/);
+  await assert.rejects(m.readFile('/etc/passwd'), /powered off/);
+  assert.deepEqual(m.terminals, []);
+});
+
+test('what the guest sends cannot do more than fail a call', async () => {
+  const m = await boot(), [w] = workers;
+  const { encodeFrame } = await import('../sdk/relay-client.js');
+  const frame = (kind, stream, ...payload) => w.onmessage({ data: { type: 'guest', data: encodeFrame(kind, stream, new Uint8Array(payload)) } });
+  const a = m.exec('a'), b = m.exec('b'), c = m.exec('c'), d = m.exec('d');
+  frame(2, 99, 1, 2, 3); // no such stream
+  frame(2, 1, 32, 0, 0, 0, 1, 9); // another version
+  await assert.rejects(a, /build it again/);
+  frame(2, 2, 32, 0xff, 0xff, 0xff, 0xff); // a record of 4 GiB
+  await assert.rejects(b, /broke the protocol/);
+  frame(5, 3); frame(7, 3, 1); frame(3, 3);
+  await assert.rejects(c, /ended early/);
+  frame(4, 4, ...bytes('the guest refused the connection'));
+  await assert.rejects(d, /refused/);
 });

@@ -54,8 +54,8 @@ serve: ## The web UI at http://127.0.0.1:8000 with networking: build what is mis
 
 test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), SDK, layer explorer, store server; page test needs `npm i --no-save jsdom fake-indexeddb`, layered-root tests need `make layer`
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
-	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/sdk.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
-	@if $(WASM64); then WASM_TARGET=wasm64-unknown-unknown $(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs; else echo "note: skipped the wasm64 tests (needs the rust-src component)"; fi
+	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/guest.test.mjs tests/sdk.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
+	@if $(WASM64); then WASM_TARGET=wasm64-unknown-unknown $(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs tests/guest.test.mjs; else echo "note: skipped the wasm64 tests (needs the rust-src component)"; fi
 
 test-threads: ## Linux with a Worker per core on the shared-memory wasm build (needs rust-src and `make linux`)
 	@if $(MAKE) web-threads; then $(NODE) --test tests/threads-wasm.test.mjs; else echo "note: skipped the threaded wasm test (needs the rust-src component)"; fi
@@ -64,7 +64,7 @@ linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initra
 	scripts/build-rootfs.sh
 	scripts/build-linux.sh
 
-layer: ## Package the guest userland as a content-addressed base layer + the 9p-root initramfs (needs `make linux`)
+layer: ## Package the guest userland as a content-addressed base layer + the 9p-root initramfs with the agent (needs `make linux` and the aarch64-unknown-linux-musl Rust target)
 	scripts/build-layer.sh
 
 # Deleting a layer from the store leaves its .digest behind, which would pass for built: build it again then.

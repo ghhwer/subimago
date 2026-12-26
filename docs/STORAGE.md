@@ -257,8 +257,8 @@ deletions, on top of a base or a saved state. `buildLayer` in `sdk/layers.js` wr
 - Paths under `/tmp`, `/run`, `/dev`, `/proc` and `/sys` are refused: the guest mounts over them.
 - A file with a `{{subimago:NAME}}` placeholder becomes a template unless told otherwise.
 
-With commands (one per line, `RUN` optional), a Worker boots a separate machine, types them into its
-shell and commits, as `subimago build` does (`sdk/recipe.js`, `crates/cli/src/build.rs`):
+With commands (one per line, `RUN` optional), a Worker boots a separate machine, runs them in it
+and commits, as `subimago build` does (`sdk/recipe.js`, `crates/cli/src/build.rs`):
 
 - The files are mounted as a *draft* (`Vfs::mount_draft`): in place for the commands, but still counted as
   changes, so the commit is one layer on the chosen stack. If a command fails, nothing is saved.

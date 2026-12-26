@@ -9,6 +9,7 @@ pub struct DtbConfig<'a> {
     pub initrd: Option<(u64, u64)>,
     pub virtio_9p: bool,
     pub virtio_net: bool,
+    pub virtio_vsock: bool,
     /// Randomness for the guest's pool, or empty.
     pub rng_seed: &'a [u8],
     pub cores: usize,
@@ -92,7 +93,11 @@ pub fn build(c: &DtbConfig) -> Vec<u8> {
     f.cells("interrupts", &[0, UART_IRQ as u32 - 32, LEVEL]);
     f.end();
 
-    for (present, name, base, irq) in [(c.virtio_9p, "virtio_mmio@a000000", VIRTIO_BASE, VIRTIO_IRQ), (c.virtio_net, "virtio_mmio@a001000", NET_BASE, NET_IRQ)] {
+    for (present, name, base, irq) in [
+        (c.virtio_9p, "virtio_mmio@a000000", VIRTIO_BASE, VIRTIO_IRQ),
+        (c.virtio_net, "virtio_mmio@a001000", NET_BASE, NET_IRQ),
+        (c.virtio_vsock, "virtio_mmio@a002000", VSOCK_BASE, VSOCK_IRQ),
+    ] {
         if present {
             f.begin(name);
             f.str("compatible", "virtio,mmio");
@@ -157,7 +162,7 @@ mod tests {
 
     #[test]
     fn device_tree_roundtrips() {
-        let dtb = build(&DtbConfig { ram_size: 256 << 20, cmdline: "console=ttyS0", initrd: Some((0x4800_0000, 0x4810_0000)), virtio_9p: true, virtio_net: true, rng_seed: &[7; 32], cores: 2 });
+        let dtb = build(&DtbConfig { ram_size: 256 << 20, cmdline: "console=ttyS0", initrd: Some((0x4800_0000, 0x4810_0000)), virtio_9p: true, virtio_net: true, virtio_vsock: true, rng_seed: &[7; 32], cores: 2 });
         assert_eq!(be(&dtb, 0), 0xd00d_feed);
         assert_eq!(be(&dtb, 4) as usize, dtb.len(), "totalsize matches");
         let p = props(&dtb);
@@ -171,5 +176,6 @@ mod tests {
         assert_eq!(find(&p, "/serial@9000000", "interrupts"), cells(&[0, 1, 4]));
         assert_eq!(find(&p, "/virtio_mmio@a000000", "interrupts"), cells(&[0, 16, 4]));
         assert_eq!(find(&p, "/virtio_mmio@a001000", "interrupts"), cells(&[0, 17, 4]));
+        assert_eq!(find(&p, "/virtio_mmio@a002000", "interrupts"), cells(&[0, 18, 4]));
     }
 }

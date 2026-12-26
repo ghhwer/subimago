@@ -2,8 +2,8 @@
 //
 // Started by Machine (machine.js), which speaks this protocol. URLs in it are absolute: here, a relative one would not mean what it does in the page.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory: cores run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, storeUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
-// worker -> main: {type:'output', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'commit-failed', message} | {type:'error', message}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory: cores run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, storeUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
+// worker -> main: {type:'output', data} | {type:'guest', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'commit-failed', message} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './emulator.js';
 import { NetBridge } from './net.js';
 import { loadShared, startCores } from './cores.js';
@@ -19,6 +19,7 @@ let baseline = new Set(); // blobs the store held at boot, plus every chunk fetc
 let storeUrl = '';
 let fetchedBytes = 0;
 let wake = null;
+let early = []; // frames for the guest from before there is a machine; null once there is
 let t0 = 0;
 let lastStatus = 0;
 
@@ -102,6 +103,8 @@ const yieldNow = () => new Promise((r) => {
 function flush() {
   const out = sm.takeOutput();
   if (out.length) postMessage({ type: 'output', data: out }, [out.buffer]);
+  const frames = sm.vsockTake();
+  if (frames.length) postMessage({ type: 'guest', data: frames }, [frames.buffer]);
 }
 
 function status(state, force = false) {
@@ -230,6 +233,9 @@ onmessage = async (e) => {
         }
       }
       sm.seedRng();
+      sm.attachVsock();
+      for (const frames of early) sm.vsockDeliver(frames);
+      early = null;
       if (m.net) {
         sm.attachNet({ allowPrivate: m.net.allowPrivate });
         // Results arrive between run() slices; wake the loop if the guest was waiting for them.
@@ -252,6 +258,10 @@ onmessage = async (e) => {
       postMessage({ type: 'changes', changes: sm.fsChanges() });
     } else if (m.type === 'input' && sm) {
       sm.pushInput(new Uint8Array(m.data));
+      wake?.();
+    } else if (m.type === 'guest') {
+      if (early) return void early.push(m.data);
+      sm.vsockDeliver(m.data);
       wake?.();
     }
   } catch (err) {

@@ -49,6 +49,8 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=linux
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+/bin/busybox mkdir -p /dev/pts
+/bin/busybox mount -t devpts -o ptmxmode=666 devpts /dev/pts
 /sbin/subimago-net
 echo "subimago: userspace is up (busybox $(/bin/busybox | head -1 | cut -d' ' -f2))"
 # Not exec: PID 1 must never exit (the kernel would panic). When the shell ends, power off.

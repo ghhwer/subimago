@@ -7,11 +7,17 @@
 #   store/            dev layer store: blobs named by sha256. Kept across rebuilds: it holds committed layers
 #   base.digest       manifest digest of the Alpine base layer
 #   demo.digest       manifest digest of the "hello" base: busybox only, greets and opens a shell
-#   initramfs-9p.cpio.gz   busybox + /init: mount 9p "root", tmpfs scratch, switch_root
+#   initramfs-9p.cpio.gz   busybox + the agent + /init: mount 9p "root", tmpfs scratch, start the agent, switch_root
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 L="$ROOT/image/cache/linux"
 [ -d "$L/rootfs/bin" ] || { echo "no rootfs: run 'make linux' first" >&2; exit 1; }
+
+# The agent runs commands and terminals for the host (crates/agent). Rust brings all it takes to link it.
+TARGET=aarch64-unknown-linux-musl
+rustc --print target-libdir --target "$TARGET" | xargs -I{} test -d {} || { echo "the guest's agent needs a Rust target: rustup target add $TARGET" >&2; exit 1; }
+RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes -C opt-level=s -C strip=symbols" \
+  cargo build --release -p subimago-agent --target "$TARGET" --manifest-path "$ROOT/Cargo.toml"
 
 # The userspace session the real root runs after switch_root. It lives in the layer,
 # so it can be replaced by a later layer.
@@ -57,7 +63,8 @@ rm -rf "$I" && mkdir -p "$I/bin" "$I/lib"
 cp "$L/rootfs/bin/busybox" "$I/bin/busybox"
 cp "$L/rootfs/lib/ld-musl-aarch64.so.1" "$I/lib/"
 ln -s ld-musl-aarch64.so.1 "$I/lib/libc.musl-aarch64.so.1"
-for a in sh mount mkdir umount switch_root echo sleep poweroff; do ln -s busybox "$I/bin/$a"; done
+cp "$ROOT/target/$TARGET/release/subimago-agent" "$I/bin/"
+for a in sh mount mkdir umount switch_root echo sleep poweroff cp chroot; do ln -s busybox "$I/bin/$a"; done
 cat > "$I/init" <<'INIT'
 #!/bin/sh
 export PATH=/bin
@@ -78,8 +85,14 @@ mount -t tmpfs tmpfs /newroot/run
 mount -o move /proc /newroot/proc
 mount -o move /sys /newroot/sys
 mount -o move /dev /newroot/dev
-mkdir -p /newroot/dev/shm
+mkdir -p /newroot/dev/shm /newroot/dev/pts
 mount -t tmpfs tmpfs /newroot/dev/shm
+mount -t devpts -o ptmxmode=666 devpts /newroot/dev/pts
+# It lives in memory: nothing of it is in the layers, and nothing in them can be missing for it.
+mkdir -p /newroot/run/subimago
+cp /bin/subimago-agent /newroot/run/subimago/agent
+# It returns when it is listening and goes on in the background (with &, switch_root could be faster than it starts).
+chroot /newroot /run/subimago/agent </newroot/dev/null >/newroot/dev/null 2>&1
 exec switch_root /newroot /sbin/subimago-init
 INIT
 chmod 755 "$I/init"

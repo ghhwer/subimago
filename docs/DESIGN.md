@@ -8,7 +8,7 @@
  ┌─────────────────────────▼───────────────────────────────────┐
  │ subimago.wasm (Rust)                                         │
  │  core      AArch64: block-cached interpreter + wasm JIT       │
- │  devices   GICv3, timer, UART, virtio-9p, virtio-net         │
+ │  devices   GICv3, timer, UART, virtio-9p, -net, -vsock       │
  │  netstack  userspace gateway: DHCP, DNS, TCP/UDP termination │
  └───────────────────────────────┬──────────────────────────────┘
                                  │ Transport (trait; JS implements it)
@@ -80,6 +80,27 @@ The guest filesystem is an immutable base plus content-addressed diff layers, se
 by a VFS inside the WASM over virtio-9p, with layers fetched from an untrusted
 store. See docs/STORAGE.md.
 
+## Commands, terminals and files
+
+The host runs programs in the guest over virtio-vsock (`crates/machine/src/virtio_vsock.rs`), with a stream for each command,
+terminal or file operation. The guest's kernel brings the flow control, so one that is not read does not hold up the others.
+
+- **The agent** (`crates/agent`) is the other end: a static program in the initramfs, which copies it to `/run` and starts it
+  before the root's own init. So it needs nothing from the layers and is never committed. `proto.rs` has the records it
+  speaks, `sdk/guest.js` the host's side of them; `subimago build` uses them too.
+- **Only the host opens streams.** One from the guest is refused. The agent tries one when it is ready: until the device has
+  seen that, streams wait, so nothing has to be timed or repeated.
+- **Frames**, in the relay's format, carry the streams between the module and its host (`sm_vsock_take`, `sm_vsock_deliver`),
+  so the module still has no imports. Without `sm_vsock_attach` the device does not exist.
+- **Limits**: 64 streams, 256 KiB on the way in each direction of each, and 256 KiB of input a command has not read, which
+  leaves room for signals. The host treats everything that comes back as untrusted.
+- **Ends.** Each command has a session of its own. It is over when its own process ends, whatever that left running. When the
+  host leaves first (a closed terminal, a timeout), the whole session gets SIGHUP or SIGTERM, and SIGKILL two seconds later.
+- A command asked for during boot waits for the network's lease, if there is a card, for at most 8 seconds.
+
+`exec(['true'])` takes about 16 ms on the development machine, and output arrives at about 4 MB/s, a little less than
+what a pipe between two programs in the guest does (Node 25, wasm32).
+
 ## Status
 
 Linux 6.12 boots with an Alpine userland in the browser, under Node and natively; the layered filesystem streams and commits;
@@ -132,7 +153,7 @@ Not implemented:
 
 ## Machine
 
-RAM at 0x4000_0000, a GICv3 at 0x0800_0000, a 16550 UART at 0x0900_0000, virtio-9p and virtio-net at 0x0a00_0000, a test finisher at
+RAM at 0x4000_0000, a GICv3 at 0x0800_0000, a 16550 UART at 0x0900_0000, virtio-9p, virtio-net and virtio-vsock at 0x0a00_0000, a test finisher at
 0x0b00_0000, a 10 MHz virtual timer, and PSCI over HVC answered by the emulator, so there is no firmware blob.
 
 ## How the processor is tested
