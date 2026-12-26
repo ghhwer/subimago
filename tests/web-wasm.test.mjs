@@ -1,10 +1,10 @@
-// Drives subimago.wasm through web/machine.js, the same wrapper the page's worker uses.
+// Drives subimago.wasm through sdk/emulator.js, the same wrapper the page's worker uses.
 // Build first: cargo build -p subimago-web --target wasm32-unknown-unknown --release
 // Bare-metal programs come from `make baremetal`; tests that need them skip otherwise.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
-import { Subimago } from '../web/machine.js';
+import { Subimago } from '../sdk/emulator.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const target = process.env.WASM_TARGET ?? 'wasm32-unknown-unknown'; // or wasm64-unknown-unknown

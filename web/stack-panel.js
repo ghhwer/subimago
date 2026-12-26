@@ -7,7 +7,7 @@
 // Events (bubbling): layer-use {digest}, layer-add {digest}, layer-remove {digest}, verify-data,
 //                    refresh-known, retry-upload
 
-import { fmtBytes, dependencyTree } from './layers.js';
+import { fmtBytes, dependencyTree } from '../sdk/index.js';
 import { Panel, h, nest, needs, colorOf, short } from './ui.js';
 
 class StackPanel extends Panel {

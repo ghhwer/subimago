@@ -15,7 +15,7 @@ filesystem and the relay.
 | `make web` | rebuild the wasm modules the page serves |
 | `make bench` | time guest workloads in wasm (builds the Python and Node layers first) |
 
-- `cargo build` and `make test-web` do **not** update `web/*.wasm`. Run `make web`
+- `cargo build` and `make test-web` do **not** update `sdk/*.wasm`. Run `make web`
   before trying a change in the browser.
 - Keep builds free of compiler warnings, on native and on both wasm targets.
 - The code is not `rustfmt`-clean. Don't run `make fmt`: it would bury your change
@@ -35,7 +35,7 @@ Check the skip count before saying something is tested.
 | `rustup component add rust-src` | wasm64 and threaded wasm builds and tests |
 
 The page tests stub the Worker and the terminal. A change to the page's looks or to
-`web/worker.js` still needs a real browser.
+`sdk/worker.js` still needs a real browser.
 
 ## Rules that are easy to break
 
@@ -54,11 +54,14 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 
 **Wasm and JavaScript**
 
+- `sdk/index.js` is the public API. `web/` imports that and nothing else of `sdk/`, and `sdk/` imports nothing of `web/`;
+  there is a test. If the page needs something that is not there, add it to the SDK.
+- No URL in `sdk/` may be relative to the page: use `import.meta.url` or an option. The worker's own base is `/sdk/`.
 - The emulator module has no imports. Keep it that way; there is a test.
 - The same Rust builds for wasm32 and wasm64. Every integer crossing to JS is 64-bit
   (`sm_jit_ld` and `sm_jit_st` take a `u32` size, but only compiled code calls them).
-  `web/machine.js` converts.
-- `sm_stats` in `crates/web/src/lib.rs` and `STAT_NAMES` in `web/machine.js` must list
+  `sdk/emulator.js` converts.
+- `sm_stats` in `crates/web/src/lib.rs` and `STAT_NAMES` in `sdk/emulator.js` must list
   the same values in the same order.
 
 **Safety**

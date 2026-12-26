@@ -5,7 +5,7 @@
 //   node scripts/threads-wasm.mjs [--cores 4] [--jit] [--script FILE]
 import { Worker, isMainThread, workerData, parentPort } from 'node:worker_threads';
 import { readFileSync, writeSync } from 'node:fs';
-import { Subimago } from '../web/machine.js';
+import { Subimago } from '../sdk/emulator.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const WASM = process.env.THREADS_WASM ?? `${root}target/wasm-mt/wasm32-unknown-unknown/release/subimago_web.wasm`;

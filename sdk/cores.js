@@ -1,7 +1,7 @@
 // Cores at once, each on a Worker of its own (docs/SMP.md). Needs subimago-mt.wasm, the build with shared
 // memory, and a page that may share memory (cross-origin isolated: see the headers in scripts/serve.py).
 // The machine's own Worker keeps the devices, the console and the network, and calls run() as ever.
-import { Subimago } from './machine.js';
+import { Subimago } from './emulator.js';
 
 const STACK = 2 << 20;
 
@@ -25,7 +25,7 @@ export async function startCores({ sm, module, memory }, { jit, onerror }) {
   const n = sm._check(sm.x.sm_mt_prepare());
   const seen = Array(n).fill(null);
   await Promise.all(Array.from({ length: n }, (_, h) => new Promise((ready, failed) => {
-    const w = new Worker('core-worker.js', { type: 'module' });
+    const w = new Worker(new URL('./core-worker.js', import.meta.url), { type: 'module' });
     w.onerror = (e) => {
       const message = `core ${h}: ${e.message || 'its worker failed'}`;
       failed(new Error(message));

@@ -36,11 +36,11 @@ programs: ## Build those and about 5400 instruction-set test programs from GCC's
 # (`rustup component add rust-src`) and builds the standard library from source.
 WASM64 = RUSTC_BOOTSTRAP=1 $(CARGO) build -p subimago-web --target wasm64-unknown-unknown --release -Zbuild-std=std,panic_abort
 
-web: ## Build the wasm modules for the web UI: web/subimago.wasm (32-bit memory) and, if the toolchain can, web/subimago64.wasm (64-bit) and web/subimago-mt.wasm (several cores at once)
+web: ## Build the wasm modules for the web UI: sdk/subimago.wasm (32-bit memory) and, if the toolchain can, sdk/subimago64.wasm (64-bit) and sdk/subimago-mt.wasm (several cores at once)
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
-	cp target/wasm32-unknown-unknown/release/subimago_web.wasm web/subimago.wasm
-	@$(WASM64) && cp target/wasm64-unknown-unknown/release/subimago_web.wasm web/subimago64.wasm || echo "note: skipped the wasm64 build (needs the rust-src component); the page will use the 32-bit module"
-	@$(MAKE) web-threads && cp target/wasm-mt/wasm32-unknown-unknown/release/subimago_web.wasm web/subimago-mt.wasm || echo "note: skipped the threaded build (needs the rust-src component); several cores will take turns in the page"
+	cp target/wasm32-unknown-unknown/release/subimago_web.wasm sdk/subimago.wasm
+	@$(WASM64) && cp target/wasm64-unknown-unknown/release/subimago_web.wasm sdk/subimago64.wasm || echo "note: skipped the wasm64 build (needs the rust-src component); the page will use the 32-bit module"
+	@$(MAKE) web-threads && cp target/wasm-mt/wasm32-unknown-unknown/release/subimago_web.wasm sdk/subimago-mt.wasm || echo "note: skipped the threaded build (needs the rust-src component); several cores will take turns in the page"
 
 # The module with cores on threads: shared memory and atomics, so it IMPORTS its memory (the
 # ordinary modules import nothing). The page uses it for several cores; see docs/SMP.md.
@@ -52,9 +52,9 @@ web-threads: ## Build target/wasm-mt/.../subimago_web.wasm, the wasm module for 
 serve: ## The web UI at http://127.0.0.1:8000 with networking: build what is missing, then run the page and a relay
 	scripts/serve.sh
 
-test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), layer explorer, store server; page test needs `npm i --no-save jsdom fake-indexeddb`, layered-root tests need `make layer`
+test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), SDK, layer explorer, store server; page test needs `npm i --no-save jsdom fake-indexeddb`, layered-root tests need `make layer`
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
-	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
+	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/sdk.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
 	@if $(WASM64); then WASM_TARGET=wasm64-unknown-unknown $(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs; else echo "note: skipped the wasm64 tests (needs the rust-src component)"; fi
 
 test-threads: ## Linux with a Worker per core on the shared-memory wasm build (needs rust-src and `make linux`)

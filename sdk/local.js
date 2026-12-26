@@ -1,4 +1,4 @@
-// What this browser keeps for the user, in IndexedDB: copies of layers, and secrets. Used by the page and its worker.
+// What this browser keeps for the user, in IndexedDB: copies of layers, and secrets. Used by the page's thread and the machine's worker.
 //
 // A copy of a layer saves downloads and is never trusted more than the store: whoever reads a blob checks its
 // digest. Reading works without IndexedDB (nothing is there then); only writing reports that it is missing.
@@ -58,11 +58,11 @@ export async function keptBlobs(digests) {
 
 /**
  * Keep every layer of `stack`. `progress(done, total)` is called with bytes. What arrived stays when this is
- * interrupted, so trying again downloads only the rest.
+ * interrupted, so trying again downloads only the rest. `url`: where the store is.
  */
-export async function keepLayers(stack, { progress = () => {}, signal } = {}) {
+export async function keepLayers(stack, { url = '', progress = () => {}, signal } = {}) {
   const fetchOne = async (digest) => {
-    const r = await fetch(`blob/${digest}`, { signal });
+    const r = await fetch(`${url}blob/${digest}`, { signal });
     if (!r.ok) throw new Error(`the store answered ${r.status} for ${digest.slice(0, 12)}…`);
     const bytes = new Uint8Array(await r.arrayBuffer());
     if ((await sha256hex(bytes)) !== digest) throw new Error(`${digest.slice(0, 12)}… is damaged in the store`);
@@ -90,7 +90,7 @@ export async function keepLayers(stack, { progress = () => {}, signal } = {}) {
   await each(batches(rest, undefined, (c) => c.len), 4, async (list) => {
     signal?.throwIfAborted();
     const got = new Map();
-    const many = await getBlobs('blobs/get', list.map((c) => c.digest), signal).catch((e) => { if (e.status !== 404) throw e; return []; });
+    const many = await getBlobs(`${url}blobs/get`, list.map((c) => c.digest), signal).catch((e) => { if (e.status !== 404) throw e; return []; });
     for (const bytes of many) got.set(await sha256hex(bytes), bytes);
     // What it left out or damaged, or all of it from a store that only gives one blob at a time.
     for (const { digest } of list) if (!got.has(digest)) got.set(digest, await fetchOne(digest));

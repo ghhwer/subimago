@@ -6,7 +6,7 @@
 // Events (bubbling): layer-create {on, items, commands, cores, ramMib, spaceMib} (see buildLayer in layers.js, parseCommands in recipe.js),
 //                    layer-cancel
 
-import { fmtBytes, placeholders } from './layers.js';
+import { fmtBytes, placeholders } from '../sdk/index.js';
 import { Panel, h, short } from './ui.js';
 
 const enc = new TextEncoder();

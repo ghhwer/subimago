@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Dev server for the web UI: serves web/ plus the locally built guest images.
+"""Dev server for the web UI: serves web/ and the SDK it uses, plus the locally built guest images.
 
   /            -> web/
+  /sdk/*       -> sdk/
   /guest/*     -> image/cache/linux/      (Image from `make linux`;
                                  store/, *.digest, initramfs-9p.cpio.gz from `make layer`)
 
@@ -38,7 +39,7 @@ import hashlib, http.client, http.server, json, os, re, sys, threading, time, ur
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGES = os.environ.get("SUBIMAGO_IMAGES") or os.path.join(ROOT, "image/cache/linux")
-MOUNTS = {"/guest/": IMAGES}
+MOUNTS = {"/guest/": IMAGES, "/sdk/": os.path.join(ROOT, "sdk")}
 STORE = os.environ.get("SUBIMAGO_STORE") or os.path.join(ROOT, "image/cache/linux/store")
 MAX_BLOB = 64 << 20
 HEX = re.compile(r"^[0-9a-f]{64}$")

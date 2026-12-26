@@ -40,7 +40,7 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   hash and refuses a mismatch, writes atomically, same-origin only), plus `/layers` (manifest
   listing, flagging damaged ones), `POST /have` (which digests are missing) and `POST /blobs` (many blobs
   in one request). A request costs a round trip whatever its size, and a layer is mostly small files, so
-  the page uploads in 2 MiB batches, four at a time (`web/transfer.js`). Commit uploads chunks first and the manifest last, reads the layer back verified, and only then adds it to the
+  the page uploads in 2 MiB batches, four at a time (`sdk/transfer.js`). Commit uploads chunks first and the manifest last, reads the layer back verified, and only then adds it to the
   stack (remembered in localStorage). A failed upload is shown with a retry, never dropped.
 - **Deleting layers** (`DELETE /layers/<digest>` on the dev server): removes the manifest and the
   chunks no other layer refers to. Base layers (`base.digest`,
@@ -63,7 +63,7 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
 - **Dependencies**: the dev server works out from `built_on` which stack each layer was committed on.
   The page only composes a layer onto exactly that stack (a layer with no `built_on` fits anywhere) and
   will not boot a mismatch; the server will not delete a layer others were built on.
-- **Cached layers** (`web/local.js`): *cache* in the catalog keeps a copy of a layer, and of what it was built on,
+- **Cached layers** (`sdk/local.js`): *cache* in the catalog keeps a copy of a layer, and of what it was built on,
   in the browser's IndexedDB. The page and its worker look there before they ask the store, and check the digest
   either way, so a damaged copy only costs a download. *Verify all data* always asks the store. An interrupted
   copy resumes where it was. Nothing is cached unless asked for, and it is no offline mode: the listing, the
@@ -248,7 +248,7 @@ T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:AP
 ## Making layers in the page
 
 The *New layer* view makes a layer from files, commands, or both. Without commands no machine runs: files (typed or uploaded), folders, links and
-deletions, on top of a base or a saved state. `buildLayer` in `web/layers.js` writes the manifest:
+deletions, on top of a base or a saved state. `buildLayer` in `sdk/layers.js` writes the manifest:
 
 - `built_on` is the chosen stack, so the layer shows up under it.
 - Folders missing on the way to a file are added; which ones exist is read from the stack's manifests, so
@@ -258,7 +258,7 @@ deletions, on top of a base or a saved state. `buildLayer` in `web/layers.js` wr
 - A file with a `{{subimago:NAME}}` placeholder becomes a template unless told otherwise.
 
 With commands (one per line, `RUN` optional), a Worker boots a separate machine, types them into its
-shell and commits, as `subimago build` does (`web/recipe.js`, `crates/cli/src/build.rs`):
+shell and commits, as `subimago build` does (`sdk/recipe.js`, `crates/cli/src/build.rs`):
 
 - The files are mounted as a *draft* (`Vfs::mount_draft`): in place for the commands, but still counted as
   changes, so the commit is one layer on the chosen stack. If a command fails, nothing is saved.

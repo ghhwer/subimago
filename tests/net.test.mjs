@@ -1,4 +1,4 @@
-// The guest's network end to end: Linux in wasm, the gateway, web/net.js, the real relay
+// The guest's network end to end: Linux in wasm, the gateway, sdk/net.js, the real relay
 // binary and real sockets. Needs `make linux layer web` and `cargo build -p subimago-relay`
 // (skipped otherwise). Also covers the relay's lookup and flow-control frames directly.
 import { test, before, after } from 'node:test';
@@ -11,9 +11,9 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { networkInterfaces } from 'node:os';
 import { existsSync, readFileSync } from 'node:fs';
-import { Subimago, TICKS_PER_MS } from '../web/machine.js';
-import { NetBridge } from '../web/net.js';
-import { RelayClient } from '../web/relay-client.js';
+import { Subimago, TICKS_PER_MS } from '../sdk/emulator.js';
+import { NetBridge } from '../sdk/net.js';
+import { RelayClient } from '../sdk/relay-client.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const BIN = `${root}target/debug/subimago-relay`;

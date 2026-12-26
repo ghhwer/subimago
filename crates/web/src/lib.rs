@@ -1,4 +1,4 @@
-//! C-ABI surface of the machine for JavaScript (see web/machine.js).
+//! C-ABI surface of the machine for JavaScript (see sdk/emulator.js).
 //!
 //! Single instance per module, single-threaded. Buffers cross the boundary by
 //! allocating in wasm memory (`sm_alloc`), writing from JS, then passing the
@@ -51,7 +51,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 // Every integer crossing the boundary is 64-bit, whatever the build's pointer width, so the
-// wasm32 and wasm64 modules look identical to JS (which sees BigInts; web/machine.js adapts).
+// wasm32 and wasm64 modules look identical to JS (which sees BigInts; sdk/emulator.js adapts).
 
 fn ptr(p: u64) -> *const u8 {
     p as usize as *const u8
@@ -656,7 +656,7 @@ pub unsafe extern "C" fn sm_round(chunk: u64, exact: u64, counts: u64) -> i64 {
 }
 
 /// Telemetry: little-endian u64 totals in the return buffer (`sm_ret_ptr`), in the order of
-/// `STAT_NAMES` in web/machine.js. Returns how many.
+/// `STAT_NAMES` in sdk/emulator.js. Returns how many.
 #[no_mangle]
 pub extern "C" fn sm_stats() -> u64 {
     with(|st| {

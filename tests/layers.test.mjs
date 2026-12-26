@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree, buildLayer, joinLayers, stackId } from '../web/layers.js';
-import { Subimago } from '../web/machine.js';
-import { parseCommands, plain } from '../web/recipe.js';
-import { batches, downloadAhead, packBlobs, unpackBlobs, uploadLayer } from '../web/transfer.js';
+import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree, buildLayer, joinLayers, stackId } from '../sdk/layers.js';
+import { Subimago } from '../sdk/emulator.js';
+import { parseCommands, plain } from '../sdk/recipe.js';
+import { batches, downloadAhead, packBlobs, unpackBlobs, uploadLayer } from '../sdk/transfer.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const D = (n) => n.repeat(64).slice(0, 64);
