@@ -4,10 +4,12 @@
 // It manages the store and knows nothing about the machine being set up; only `booted`, the digests a running
 // machine is reading from, matters here, because those cannot be deleted.
 //
-// Set from outside:  store (the store listing), unused ({blobs, bytes, recent} no layer refers to), bases, kernels, booted, notice, fetchBlob
-// Events (bubbling): layer-delete {digest}, refresh-known, prune
+// Set from outside:  store (the store listing), unused ({blobs, bytes, recent} no layer refers to), bases, kernels, booted, notice, fetchBlob,
+//                    kept (the layers this browser has a copy of, see local.js), caching ({done, total} while one is made)
+// Events (bubbling): layer-delete {digest}, refresh-known, prune, cache-add {digest}, cache-remove {digest}, cache-cancel, cache-clear
 
 import { parseManifest, mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode, dependencyTree } from './layers.js';
+import { keptBytes } from './local.js';
 import { Panel, h, nest, needs, colorOf, short } from './ui.js';
 
 class CatalogPanel extends Panel {
@@ -22,6 +24,8 @@ class CatalogPanel extends Panel {
   #bases = [];
   #kernels = [];
   #booted = [];
+  #kept = [];
+  #caching = null;
   #loaded = new Map(); // digest -> parsed manifest, { error }, or null while it loads
   #view_ = null; // cache: { key, map, index }
   fetchBlob = async () => { throw new Error('no fetchBlob'); };
@@ -30,7 +34,11 @@ class CatalogPanel extends Panel {
   set unused(v) { this.#unused = v; this.update(); }
   set bases(v) { this.#bases = v ?? []; this.update(); }
   set kernels(v) { this.#kernels = v ?? []; this.update(); }
+  set kept(v) { this.#kept = v ?? []; this.#updateLayers(); }
+  set caching(v) { this.#caching = v; this.#updateLayers(); }
   set booted(v) { this.#booted = v ?? []; this.update(); }
+
+  #updateLayers() { if (this.#tab === 'layers') this.update(); } // elsewhere it would only disturb a search
 
   /** Look through a layer's stack: the layer and everything it was built on. */
   browse(digest) {
@@ -90,6 +98,7 @@ class CatalogPanel extends Panel {
       const running = this.#booted.includes(k.digest);
       const base = this.#bases.find((b) => b.digest === k.digest);
       const dependents = (children.get(k.digest) ?? []).length;
+      const kept = this.#kept.find((l) => l.digest === k.digest);
       const locked = running ? 'the running machine uses it: stop it first' : dependents ? 'other layers are built on it: delete those first' : null;
       return h('div', { class: `card store ${k.base ? 'base' : ''} ${k.corrupt ? 'bad' : ''}`, 'data-digest': k.digest, style: '--c:#30363d' },
         h('div', { class: 'row' },
@@ -97,9 +106,12 @@ class CatalogPanel extends Panel {
           base && h('b', {}, base.name),
           needs(k.params),
           k.corrupt && h('span', { class: 'chip err' }, 'corrupt'),
+          kept && h('span', { class: `chip ${kept.complete ? 'ok' : 'warn'}` }, kept.complete ? 'cached' : 'partly cached'),
           h('span', { class: 'grow' }),
           h('button', { class: 'b', title: 'copy digest', onclick: () => navigator.clipboard?.writeText(k.digest) }, 'copy'),
           !k.corrupt && h('button', { class: 'b', title: 'look through this layer and what it was built on', onclick: () => this.browse(k.digest) }, 'browse stack'),
+          !k.corrupt && !kept?.complete && h('button', { class: 'b', title: 'keep a copy of this layer, and of what it was built on, in this browser', disabled: !!this.#caching, onclick: () => this.emit('cache-add', { digest: k.digest }) }, kept ? 'finish caching' : 'cache'),
+          kept && this.#uncache(k.digest),
           !k.base && h('button', { class: 'b danger', title: locked ?? 'delete from the store, for good', disabled: !!locked, onclick: () => this.emit('layer-delete', { digest: k.digest }) }, 'delete')),
         h('div', { class: 'mono', title: k.digest }, short(k.digest) + '…'),
         h('div', { class: 'dim' }, `${k.entries} entries`, k.mtime ? ` · saved ${new Date(k.mtime * 1000).toLocaleString()}` : ''));
@@ -109,6 +121,7 @@ class CatalogPanel extends Panel {
     const orphans = roots.filter((k) => !k.base && k.builtOn);
     const group = (title, list) => list.length > 0 && [h('h4', {}, title), nest(list, children, card)];
     return [
+      this.#renderKept(),
       this.#store.length ? null : h('div', { class: 'dim' }, 'No layers in the store.'),
       group('Bases and what was built on them', bases),
       group('No recorded dependency', loose),
@@ -118,6 +131,26 @@ class CatalogPanel extends Panel {
         h('button', { class: 'b danger', id: 'prune', onclick: () => this.emit('prune') }, 'Clean up'))],
       this.#unused?.recent > 0 && h('div', { class: 'dim', style: 'margin-top:.4rem' }, `${this.#unused.recent} more are too recent to judge: their layer may still be uploading.`),
       h('div', { class: 'row', style: 'margin-top:.6rem' }, h('button', { class: 'b', onclick: () => this.emit('refresh-known') }, 'Refresh list')),
+    ];
+  }
+
+  #uncache(digest) {
+    return h('button', { class: 'b', title: 'remove the copy in this browser; the layer stays in the store', disabled: !!this.#caching, onclick: () => this.emit('cache-remove', { digest }) }, 'uncache');
+  }
+
+  /** The copies this browser holds. */
+  #renderKept() {
+    const c = this.#caching;
+    const listed = new Set(this.#store.map((k) => k.digest));
+    const unlisted = this.#kept.filter((l) => !listed.has(l.digest));
+    if (!c && !this.#kept.length) return null;
+    return [
+      h('h4', {}, 'Cached in this browser'),
+      h('div', { class: 'row', id: 'kept' },
+        h('span', { class: 'grow' }, c ? `caching: ${fmtBytes(c.done)} of ${fmtBytes(c.total)}` : `${this.#kept.length} ${this.#kept.length === 1 ? 'layer' : 'layers'}, ${fmtBytes(keptBytes(this.#kept))}`),
+        c ? h('button', { class: 'b', onclick: () => this.emit('cache-cancel') }, 'Cancel')
+          : h('button', { class: 'b danger', title: 'remove every copy; the layers stay in the store', onclick: () => this.emit('cache-clear') }, 'Clear cache')),
+      unlisted.map((l) => h('div', { class: 'row', 'data-digest': l.digest, style: 'margin-top:.3rem' }, h('span', { class: 'mono', title: l.digest }, short(l.digest) + '…'), h('span', { class: 'dim grow' }, 'no longer in the store'), this.#uncache(l.digest))),
     ];
   }
 

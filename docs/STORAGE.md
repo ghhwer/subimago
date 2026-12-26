@@ -63,6 +63,11 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
 - **Dependencies**: the dev server works out from `built_on` which stack each layer was committed on.
   The page only composes a layer onto exactly that stack (a layer with no `built_on` fits anywhere) and
   will not boot a mismatch; the server will not delete a layer others were built on.
+- **Cached layers** (`web/local.js`): *cache* in the catalog keeps a copy of a layer, and of what it was built on,
+  in the browser's IndexedDB. The page and its worker look there before they ask the store, and check the digest
+  either way, so a damaged copy only costs a download. *Verify all data* always asks the store. An interrupted
+  copy resumes where it was. Nothing is cached unless asked for, and it is no offline mode: the listing, the
+  kernel and the initramfs still come from the server.
 - **Health**: one indicator for the catalog, the layer store and the relay.
 
 - **Template layers**: a public layer can hold files with placeholders that whoever mounts it fills in;
@@ -225,8 +230,14 @@ T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:AP
 - **The guest can read the values**, and so can every program in the stack. Give keys only to layers you
   trust, and limit the network (`--net-allow-ports`) if the guest has one.
 
-- **In the page**, fields for the values appear above the boot button when the chosen stack needs any.
-  They stay in the page's memory: not in localStorage, and not in any request. A refused commit leaves
+- **In the page** the values are called *secrets*. Fields for them appear above the boot button when the chosen
+  stack asks for any. A typed value stays in the page's memory unless it is saved. A saved one (*Save* next to
+  the field, or the *Secrets* view) is kept in this browser's IndexedDB and fills in by name for every stack that
+  asks for it; a typed value goes before it. None of them is in localStorage or in any request.
+  - They are not encrypted: whoever can use the browser profile, or run a script on the page's origin, can read them.
+  - Any layer can ask for any name. The boot bar names what a stack is about to get, and the log of the
+    *New layer* view does the same.
+  A refused commit leaves
   the machine running, so the file in the way can be removed. In the CLI a commit happens as the machine
   goes away, so a refused one loses the session.
 

@@ -5,7 +5,8 @@
 import { Subimago, TICKS_PER_MS } from './machine.js';
 import { NetBridge } from './net.js';
 import { loadShared, startCores } from './cores.js';
-import { downloadAhead } from './transfer.js';
+import { batches, downloadAhead } from './transfer.js';
+import { keptBlobs } from './local.js';
 
 const SLICE = 300_000; // instructions per slice; keeps each turn of the event loop short
 let sm = null;
@@ -109,8 +110,14 @@ function status(state, force = false) {
   }
 }
 
+/** Take what this browser keeps of these chunks. The module hashes it, so a damaged copy is as good as none. */
+async function fromCopies(digests) {
+  for (const [d, bytes] of await keptBlobs(digests)) if (!baseline.has(d) && sm.putBlob(bytes) === d) baseline.add(d);
+}
+
 /** Fill the store in the background. The module hashes what it is given, so a wrong blob is only a wasted download. */
-function loadAhead(chunks) {
+async function loadAhead(chunks) {
+  for (const list of batches(chunks, undefined, (c) => c.len)) await fromCopies(list.map((c) => c.digest));
   const store = (bytes) => {
     baseline.add(sm.putBlob(bytes));
     fetchedBytes += bytes.length;
@@ -118,7 +125,7 @@ function loadAhead(chunks) {
     fetches.chunks++;
     fetches.ahead++;
   };
-  downloadAhead({ url: 'blobs/get', chunks, wanted: (d) => !baseline.has(d), store }).catch((e) => console.warn('not loading ahead:', e));
+  await downloadAhead({ url: 'blobs/get', chunks, wanted: (d) => !baseline.has(d), store });
 }
 
 async function loop() {
@@ -137,7 +144,10 @@ async function loop() {
       // The module re-hashes what arrives, so a wrong or tampered blob never satisfies the request.
       status('fetching', true);
       enter('fetch');
-      await Promise.all(sm.fsWanted().map(async (d) => {
+      const wanted = sm.fsWanted();
+      await fromCopies(wanted);
+      await Promise.all(wanted.map(async (d) => {
+        if (baseline.has(d)) return;
         try {
           const began = performance.now();
           const res = await fetch(storeUrl + d);
@@ -214,7 +224,7 @@ onmessage = async (e) => {
         if (m.fs.storeUrl) {
           storeUrl = m.fs.storeUrl;
           sm.setLazy(true);
-          if (m.fs.ahead) loadAhead(m.fs.ahead);
+          if (m.fs.ahead) loadAhead(m.fs.ahead).catch((e) => console.warn('not loading ahead:', e));
         }
       }
       sm.seedRng();

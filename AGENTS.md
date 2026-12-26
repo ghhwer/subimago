@@ -31,7 +31,7 @@ Check the skip count before saying something is tested.
 | `make linux` | Linux boot, JIT lock-step, process and threaded wasm tests |
 | `make linux layer web` | guest networking test (`tests/net.test.mjs`) |
 | `make layer` | layered filesystem tests |
-| `npm i --no-save jsdom` | page tests (`tests/page.test.mjs`) |
+| `npm i --no-save jsdom fake-indexeddb` | page tests (`tests/page.test.mjs`) |
 | `rustup component add rust-src` | wasm64 and threaded wasm builds and tests |
 
 The page tests stub the Worker and the terminal. A change to the page's looks or to

@@ -49,7 +49,7 @@ async function send(url, method, body, signal) {
 }
 
 /** Run `work` on every item, `n` at a time. The first failure stops the rest. */
-async function each(items, n, work) {
+export async function each(items, n, work) {
   const queue = items.values();
   let failed = false;
   await Promise.all(Array.from({ length: n }, async () => {
@@ -89,6 +89,13 @@ export async function uploadLayer({ digest, blobs, missing, progress = () => {},
   await send(`blob/${digest}`, 'PUT', manifest.bytes, signal);
 }
 
+/** Blobs by digest, many to a request: their bytes, without those the store left out. Not verified. */
+export async function getBlobs(url, digests, signal) {
+  const r = await fetch(url, { method: 'POST', body: JSON.stringify(digests), signal });
+  if (!r.ok) throw Object.assign(new Error(`the store answered ${r.status}`), { status: r.status });
+  return unpackBlobs(new Uint8Array(await r.arrayBuffer()));
+}
+
 /**
  * Download `chunks` [{digest, len}] before anything asks for them. `wanted(digest)` says whether one is still needed
  * when its turn comes; `store(bytes)` takes each. Only a head start: when it fails, chunks are fetched as they are needed.
@@ -97,8 +104,6 @@ export async function downloadAhead({ url, chunks, wanted, store }) {
   await each(batches(chunks, BATCH, (c) => c.len), AT_ONCE, async (list) => {
     const digests = list.map((c) => c.digest).filter(wanted);
     if (!digests.length) return;
-    const r = await fetch(url, { method: 'POST', body: JSON.stringify(digests) });
-    if (!r.ok) throw new Error(`the store answered ${r.status}`);
-    unpackBlobs(new Uint8Array(await r.arrayBuffer())).forEach(store);
+    (await getBlobs(url, digests)).forEach((bytes) => store(bytes));
   });
 }
