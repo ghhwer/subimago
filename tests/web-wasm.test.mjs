@@ -8,11 +8,12 @@ import { Subimago } from '../web/machine.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const target = process.env.WASM_TARGET ?? 'wasm32-unknown-unknown'; // or wasm64-unknown-unknown
-const wasm = readFileSync(`${root}target/${target}/release/subimago_web.wasm`);
+const wasm = readFileSync(process.env.WASM ?? `${root}target/${target}/release/subimago_web.wasm`);
 const prog = (n) => {
   const p = `${root}image/cache/baremetal/${n}.bin`;
   return existsSync(p) ? readFileSync(p) : null;
 };
+const linuxDir = process.env.IMAGES ? `${process.env.IMAGES}/` : `${root}image/cache/linux/`;
 const text = (b) => new TextDecoder().decode(b);
 
 function runToEnd(sm, maxSlices = 1000) {
@@ -35,7 +36,7 @@ test('module is self-contained: no imports, expected exports', async () => {
 test('bare-metal hello prints over the UART and powers off', async (t) => {
   const p = prog('hello');
   if (!p) return t.skip('run `make baremetal`');
-  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, sbi: false });
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, firmware: false });
   sm.loadFlat(p);
   assert.deepEqual(runToEnd(sm), { r: 'exit', out: 'hello from subimago\n' });
   assert.equal(sm.exitCode, 0);
@@ -43,28 +44,28 @@ test('bare-metal hello prints over the UART and powers off', async (t) => {
 });
 
 test('console input reaches the guest and wakes it from idle', async (t) => {
-  const p = prog('plic_uart');
+  const p = prog('echo');
   if (!p) return t.skip('run `make baremetal`');
-  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, sbi: false });
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, firmware: false });
   sm.loadFlat(p);
   assert.equal(runToEnd(sm).r, 'idle', 'waits for input');
   sm.pushInput('q'); // string input is UTF-8 encoded
   assert.deepEqual(runToEnd(sm), { r: 'exit', out: 'Q' });
 });
 
-test('S-mode program uses the native SBI (timer + shutdown)', async (t) => {
-  const p = prog('sbi');
+test('a program gets its timer interrupt and powers off through the firmware', async (t) => {
+  const p = prog('timer');
   if (!p) return t.skip('run `make baremetal`');
-  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, sbi: true });
-  sm.loadFlat(p, { supervisor: true });
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 16 });
+  sm.loadFlat(p);
   assert.deepEqual(runToEnd(sm), { r: 'exit', out: 'SK' });
 });
 
 test('booting garbage reports the machine error instead of crashing', async () => {
-  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, sbi: true });
-  assert.throws(() => sm.bootLinux(new Uint8Array(10), null, ''), /too small/);
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, firmware: true });
+  assert.throws(() => sm.bootLinux(new Uint8Array(10), null, ''), /not an ARM64 kernel/);
   const huge = new Uint8Array(4096);
-  huge.set([0x52, 0x53, 0x43, 0x05], 0x38);
+  huge.set([0x41, 0x52, 0x4d, 0x64], 0x38);
   new DataView(huge.buffer).setBigUint64(16, 64n << 20n, true); // claims a 64 MiB image
   assert.throws(() => sm.bootLinux(huge, null, ''), /fit/);
 });
@@ -72,7 +73,7 @@ test('booting garbage reports the machine error instead of crashing', async () =
 test('output is delivered once, in order, and survives wasm memory growth', async (t) => {
   const p = prog('hello');
   if (!p) return t.skip('run `make baremetal`');
-  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, sbi: false });
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, firmware: false });
   sm.loadFlat(p);
   sm.run(10_000_000);
   const first = sm.takeOutput();
@@ -81,10 +82,10 @@ test('output is delivered once, in order, and survives wasm memory growth', asyn
 });
 
 test('Linux boots to a shell and answers typed commands (needs `make linux`)', { timeout: 300_000 }, async (t) => {
-  const kp = `${root}image/cache/linux/Image`, ip = `${root}image/cache/linux/initramfs.cpio.gz`;
+  const kp = `${linuxDir}Image`, ip = `${linuxDir}initramfs.cpio.gz`;
   if (!existsSync(kp) || !existsSync(ip)) return t.skip('run `make linux`');
-  const sm = (await Subimago.load(wasm)).create({ ramMib: 256, sbi: true });
-  sm.bootLinux(readFileSync(kp), readFileSync(ip), 'console=ttyS0 earlycon=sbi rdinit=/init');
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 256, firmware: true });
+  sm.bootLinux(readFileSync(kp), readFileSync(ip), 'console=ttyS0 rdinit=/init');
   let out = '';
   // Run until `needle` shows up in the console, answering the shell's cursor-position query like a terminal would.
   const until = (needle, maxSlices = 20_000) => {
@@ -99,19 +100,18 @@ test('Linux boots to a shell and answers typed commands (needs `make linux`)', {
   };
   until('userspace is up');
   assert.match(out, /Linux version 6\.12\.\d+/);
-  assert.match(out, /SBI implementation ID=0x5342494d/);
+  assert.match(out, /psci: PSCIv1\.\d+ detected in firmware/);
   until('/ #');
   out = '';
   sm.pushInput('echo $((6*7)) $(uname -m)\n'); // arithmetic done by the guest's shell, arch by its kernel
-  until('42 riscv64');
+  until('42 aarch64');
   out = '';
-  sm.pushInput('cat /proc/cpuinfo | grep isa; exit\n');
-  until('rv64imafdc');
+  sm.pushInput('grep Features /proc/cpuinfo; exit\n');
+  until('fp asimd');
 });
 
 // ---- layered guest filesystem over virtio-9p, through the same wasm/JS wrapper ----
 // Needs `make linux` and `make layer`; skips otherwise. Boots a full kernel (~20 s).
-const linuxDir = `${root}image/cache/linux/`;
 const layered = existsSync(`${linuxDir}base.digest`) && existsSync(`${linuxDir}Image`) && existsSync(`${linuxDir}initramfs-9p.cpio.gz`);
 
 function loadStack(sm, digests) {
@@ -133,10 +133,10 @@ function loadStack(sm, digests) {
 function bootLayered(layers, script, spaceMib) {
   return async () => {
     const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
-    const sm = (await Subimago.load(wasm)).create({ ramMib: 256, sbi: true, fastForward: true });
+    const sm = (await Subimago.load(wasm)).create({ ramMib: 256, firmware: true, fastForward: true });
     loadStack(sm, [base, ...layers]);
     sm.attachFs(base, layers, {}, null, spaceMib);
-    sm.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 earlycon=sbi panic=-1 rdinit=/init');
+    sm.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 panic=-1 rdinit=/init');
     let out = '';
     const pump = (until) => {
       for (let i = 0; i < 5000 && !out.includes(until); i++) {
@@ -171,11 +171,11 @@ test('layered root boots over 9p, a commit captures only the change, and the new
 
   // Restore from the digest list alone, in a fresh machine, after moving the blobs across.
   const blobs = new Map(sm.storeDigests().map((d) => [d, sm.getBlob(d)]));
-  const sm2 = (await Subimago.load(wasm)).create({ ramMib: 256, sbi: true, fastForward: true });
+  const sm2 = (await Subimago.load(wasm)).create({ ramMib: 256, firmware: true, fastForward: true });
   for (const b of blobs.values()) sm2.putBlob(b);
   const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
   sm2.attachFs(base, [layer]);
-  sm2.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 earlycon=sbi panic=-1 rdinit=/init');
+  sm2.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 panic=-1 rdinit=/init');
   let out = '';
   const until = (s) => { for (let i = 0; i < 5000 && !out.includes(s); i++) { sm2.run(1_000_000); out += text(sm2.takeOutput()); } assert.ok(out.includes(s), out.slice(-400)); };
   until('userspace is up');
@@ -215,7 +215,7 @@ test('the guest caches what it reads, writes in large pieces at once, and is tol
 test('a hostile store cannot slip in a different blob', async (t) => {
   if (!layered) return t.skip('run `make linux` then `make layer`');
   const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
-  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, sbi: true });
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 16, firmware: true });
   sm.putBlob(Buffer.from('not the manifest'));
   assert.throws(() => sm.attachFs(base, []), /not in store|verification|blob/);
 });
@@ -223,11 +223,11 @@ test('a hostile store cannot slip in a different blob', async (t) => {
 test('layer data streams lazily: boot needs only the chunks the guest touches', async (t) => {
   if (!layered) return t.skip('run `make linux` then `make layer`');
   const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
-  const sm = (await Subimago.load(wasm)).create({ ramMib: 256, sbi: true, fastForward: true });
+  const sm = (await Subimago.load(wasm)).create({ ramMib: 256, firmware: true, fastForward: true });
   sm.putBlob(readFileSync(`${linuxDir}store/${base}`)); // only the manifest up front
   sm.attachFs(base, []);
   sm.setLazy(true);
-  sm.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 earlycon=sbi panic=-1 rdinit=/init');
+  sm.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 panic=-1 rdinit=/init');
   const total = readdirSync(`${linuxDir}store`).length;
   const fetched = new Set();
   let out = '', rounds = 0;
@@ -285,9 +285,11 @@ test('guest RAM beyond the build\'s address space is refused, not silently trunc
   }
 });
 
-test('telemetry totals count what the machine did', async () => {
+test('telemetry totals count what the machine did', async (t) => {
+  const p = prog('hello');
+  if (!p) return t.skip('run `make baremetal`');
   const sm = (await Subimago.load(wasm)).create({ ramMib: 16 });
-  sm.loadFlat(readFileSync(`${root}image/cache/baremetal/hello.bin`));
+  sm.loadFlat(p);
   const before = sm.stats();
   sm.run(1_000_000);
   const after = sm.stats();

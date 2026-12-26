@@ -1,10 +1,10 @@
 // Runs the machine off the main thread, in slices, so the page stays responsive.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, harts?, threads? (wasm is the build with shared memory: harts run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory: cores run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
 // worker -> main: {type:'output', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'commit-failed', message} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './machine.js';
 import { NetBridge } from './net.js';
-import { loadShared, startHarts } from './harts.js';
+import { loadShared, startCores } from './cores.js';
 import { downloadAhead } from './transfer.js';
 
 const SLICE = 300_000; // instructions per slice; keeps each turn of the event loop short
@@ -68,7 +68,7 @@ function sample() {
   const ram = scanRam();
   const stats = sm.stats();
   if (!stats) return;
-  // Harts on Workers of their own compile on their own time, not on this one's.
+  // Cores on Workers of their own compile on their own time, not on this one's.
   const install = sm.jit?.installMs ?? 0;
   postMessage({
     type: 'telemetry',
@@ -189,13 +189,13 @@ onmessage = async (e) => {
   try {
     if (m.type === 'start') {
       const shared = m.threads ? await loadShared(m.wasm) : null;
-      const harts = m.harts ?? 1;
-      sm = (shared?.sm ?? await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, sbi: true, fastForward: false, harts });
-      if (shared) slice = SLICE * harts; // counted over all of them
+      const cores = m.cores ?? 1;
+      sm = (shared?.sm ?? await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, firmware: true, fastForward: false, cores });
+      if (shared) slice = SLICE * cores; // counted over all of them
       // Compile hot blocks to wasm (see crates/core/src/jit.rs). `?nojit` on the page URL turns it off.
       let jitWhy = m.nojit ? 'off (?nojit)' : null;
       if (!m.nojit) {
-        // With threads each hart compiles for itself.
+        // With threads each core compiles for itself.
         try { if (shared) jit = { installed: 0, bytes: 0, installMs: 0 }; else if (sm.enableJit()) jit = sm.jit; } catch (e) { console.warn('JIT unavailable:', e); jitWhy = `unavailable: ${e.message ?? e}`; }
       }
       postMessage({
@@ -203,7 +203,7 @@ onmessage = async (e) => {
         bits: sm.bits,
         ramMib: m.ramMib ?? 256,
         jit: !!jit,
-        harts,
+        cores,
         threads: !!shared,
         jitWhy,
       });
@@ -224,7 +224,7 @@ onmessage = async (e) => {
         net = new NetBridge({ ...m.net, deliver: (frames) => { sm.netDeliver(frames); wake?.(); } });
       }
       sm.bootLinux(new Uint8Array(m.kernel), m.initrd ? new Uint8Array(m.initrd) : null, m.cmdline);
-      if (shared) await startHarts(shared, { jit, onerror: (message) => postMessage({ type: 'error', message }) });
+      if (shared) await startCores(shared, { jit, onerror: (message) => postMessage({ type: 'error', message }) });
       loop().catch((err) => postMessage({ type: 'error', message: String(err) }));
     } else if (m.type === 'telemetry') {
       watch(m.on);

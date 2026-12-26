@@ -1,19 +1,20 @@
-//! Subimago CPU core: an RV64IMAFDC_Zicsr hart with M/S/U privilege and Sv39,
-//! no I/O and no dependencies.
+//! Subimago's AArch64 core: EL0 and EL1 of ARMv8.0 with Advanced SIMD, plus LSE atomics and CRC32.
+//! No I/O and no dependencies.
 //!
-//! The core only knows about a [`Bus`]. Everything else (RAM, devices, the
-//! network) lives outside this crate so the core stays small and testable.
+//! The core only knows about a [`Bus`]. RAM, the interrupt controller and the devices live outside.
+//! See docs/DESIGN.md for the design.
 
-pub mod bus;
-mod block;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-mod x64;
+mod bus;
+mod cpu;
+mod exec;
 mod jit;
-pub mod cpu;
-pub mod csr;
-mod fpu;
-mod mmu;
-mod rvc;
+mod jit_simd;
+mod mem;
+mod op;
+mod simd;
+mod softfp;
+mod sys;
 
-pub use bus::{Bus, BusError, Ram};
-pub use cpu::{Access, Cpu, Exception, Hart, Prv, Stats};
+pub use bus::{Bus, BusError, Gic};
+pub use cpu::{Cpu, Core, Stats, PPI_VTIMER};
+pub use sys::everything_changed;

@@ -15,7 +15,6 @@ MAKE="${MAKE:-make}"
 
 if [ ! -s $L/Image ] || [ ! -s $L/initramfs.cpio.gz ]; then
   echo "== no guest image yet: building it (this happens once)"
-  [ -x image/cache/toolchain/xpack-riscv-none-elf-gcc-15.2.0-1/bin/riscv-none-elf-gcc ] || $MAKE fetch-isa
   $MAKE linux
 fi
 if [ ! -s $L/base.digest ] || [ ! -s $L/demo.digest ] || [ ! -s $L/initramfs-9p.cpio.gz ]; then

@@ -3,7 +3,6 @@ name = "subimago-core"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "RV64 CPU core for Subimago: no I/O, no dependencies, builds for wasm32."
+description = "AArch64 CPU core for Subimago: no I/O, no dependencies, builds for wasm32."
 
 [dependencies]
-rustc_apfloat = "0.2.3"

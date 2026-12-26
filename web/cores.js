@@ -1,11 +1,11 @@
-// Harts at once, each on a Worker of its own (docs/SMP.md). Needs subimago-mt.wasm, the build with shared
+// Cores at once, each on a Worker of its own (docs/SMP.md). Needs subimago-mt.wasm, the build with shared
 // memory, and a page that may share memory (cross-origin isolated: see the headers in scripts/serve.py).
 // The machine's own Worker keeps the devices, the console and the network, and calls run() as ever.
 import { Subimago } from './machine.js';
 
 const STACK = 2 << 20;
 
-/** Load the module on memory that hart Workers can share. */
+/** Load the module on memory that core Workers can share. */
 export async function loadShared(wasm) {
   const module = await WebAssembly.compile(wasm);
   const memory = new WebAssembly.Memory({ initial: 256, maximum: 65536, shared: true }); // the maximum is the module's: 4 GiB
@@ -19,15 +19,15 @@ function tlsBlock(sm) {
   return (sm.x.sm_alloc(sm.raw.__tls_size.value + align) + align - 1) & -align; // negative above 2 GiB, as wasm's i32 has it
 }
 
-/** Start a Worker for every hart; resolves when all are up, and run() must wait for that: it blocks this Worker, and a
+/** Start a Worker for every core; resolves when all are up, and run() must wait for that: it blocks this Worker, and a
  *  browser needs it free to start others. Call after bootLinux. `jit`: { installed, bytes, installMs }, kept up to date. */
-export async function startHarts({ sm, module, memory }, { jit, onerror }) {
+export async function startCores({ sm, module, memory }, { jit, onerror }) {
   const n = sm._check(sm.x.sm_mt_prepare());
   const seen = Array(n).fill(null);
   await Promise.all(Array.from({ length: n }, (_, h) => new Promise((ready, failed) => {
-    const w = new Worker('hart-worker.js', { type: 'module' });
+    const w = new Worker('core-worker.js', { type: 'module' });
     w.onerror = (e) => {
-      const message = `hart ${h}: ${e.message || 'its worker failed'}`;
+      const message = `core ${h}: ${e.message || 'its worker failed'}`;
       failed(new Error(message));
       onerror(message);
     };

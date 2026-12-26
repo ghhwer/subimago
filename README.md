@@ -13,7 +13,7 @@ useful, and then evaporates.
 
 ## What it is
 
-A RISC-V (RV64GC) emulator written in Rust, with its own CPU core, that boots an
+An ARM64 (AArch64) emulator written in Rust, with its own CPU core, that boots an
 unpatched Linux 6.12 with an Alpine userland. It runs in a browser tab, under Node,
 or natively in a terminal.
 
@@ -21,13 +21,13 @@ or natively in a terminal.
 
 Working:
 
-- **Linux boots to a busybox shell**, natively and in WebAssembly (about 5 seconds in
+- **Linux boots to a busybox shell**, natively and in WebAssembly (about 2 seconds in
   wasm on the development machine).
 - **Web page** with a terminal, running the machine in a Worker.
 - **Layered filesystem**: an immutable base plus content-addressed diff layers, served
   over virtio-9p. File data streams in as the guest reads it, and a session's changes
   can be committed as a new layer. See [docs/STORAGE.md](docs/STORAGE.md).
-- **Speed**: a block-cached interpreter, a WebAssembly JIT for the page and an x86-64 JIT for the CLI (`--no-jit` turns it off). See
+- **Speed**: a block-cached interpreter and a WebAssembly JIT for the page. The CLI only interprets. See
   [docs/DESIGN.md](docs/DESIGN.md#execution-engine) for measurements and limits.
 - **64-bit build** (memory64) for more than 4 GiB of guest RAM.
 - **Side panels** while a machine runs (toggled from the right edge): what it has changed on disk, and live CPU time, JIT, cache, memory and disk streaming figures.
@@ -51,7 +51,7 @@ rustup component add rust-src   # optional: enables the 64-bit wasm build
 make serve       # http://127.0.0.1:8000, with networking
 ```
 
-`make serve` builds whatever is missing (the first time it downloads about 600 MB and takes
+`make serve` builds whatever is missing (the first time it downloads about 200 MB and takes
 10+ minutes), then runs the page and a network relay together until Ctrl-C. There is one
 address to visit: the web server forwards `/relay/` to the relay. On the **Machine** view,
 select what to boot (the Alpine userland, a busybox-only hello, or a state saved on one of them), then press
@@ -75,8 +75,7 @@ not offer it. It is still used by:
 The guest builds can also be run on their own:
 
 ```sh
-make fetch-isa   # RISC-V GCC (~430 MB) and the official ISA tests
-make linux       # kernel and Alpine userland (~150 MB download, 10+ minutes)
+make linux       # cross compiler, kernel and Alpine userland (~200 MB download, 10+ minutes)
 make layer       # package the userland as a base layer
 ```
 
@@ -84,8 +83,8 @@ Downloads and build output go under `image/cache/`.
 
 To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
-`subimago run` gives the guest one CPU core. `--harts N` gives it up to 16 that take turns on one
-thread (repeatable, no faster); add `--threads` to run each on its own thread. In the page,
+`subimago run` gives the guest one CPU core. `--cores N` gives it up to 16 that take turns
+(repeatable, no faster); add `--processes` (Linux) to run each in a process of its own. In the page,
 choose *cores* under Boot options or in New layer; they run at once where the browser can share memory
 between Workers (localhost or https). See [docs/SMP.md](docs/SMP.md).
 
@@ -175,15 +174,15 @@ make test
 ```
 
 Tests that need something you haven't built are skipped, not failed, so read the skip
-count. For full coverage run `make fetch-isa baremetal linux layer` first, and
+count. For full coverage run `make programs linux layer` first, and
 `npm i --no-save jsdom` for the page tests.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `crates/core` | RV64 hart: decoder, FPU, MMU, block cache, JIT |
-| `crates/machine` | RAM, interrupt controllers, UART, virtio, firmware calls, device tree |
+| `crates/core` | AArch64 processor: decoder, FP and SIMD, MMU, block cache, wasm JIT |
+| `crates/machine` | RAM, interrupt controller, timer, UART, virtio, firmware calls, device tree |
 | `crates/vfs` | layered content-addressed filesystem and 9P server |
 | `crates/web` | the WebAssembly interface |
 | `crates/cli` | native runner and layer builder |

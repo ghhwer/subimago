@@ -1,6 +1,6 @@
 # Subimago storage
 
-Layered, content-addressed guest filesystem (phase 4 of docs/DESIGN.md).
+Layered, content-addressed guest filesystem.
 
 ## Status
 

@@ -1,103 +1,76 @@
-# Several harts at once, in S-mode under the native SBI: hart 0 starts the others with
-# HSM hart_start; every hart then bumps an AMO counter, an LR/SC counter and a counter guarded by a
-# spinlock (plain load, add, store inside it), and reports in. Hart 0 checks the totals: any lost
-# update means the machine's atomics or its memory ordering are broken. Prints "P" or "F".
-#include "start.S"
-.equ HARTS, 4
-.equ N_AMO, 400000
-.equ N_LRSC, 300000
-.equ N_LOCK, 150000
-
-.section .text.init
-.globl _start
+// Four cores add to the same counters: with exclusives, with LSE atomics, and under a lock that guards plain
+// loads and stores. A lost update shows in the totals. Prints P.
+    .include "start.inc"
+    .arch armv8-a+lse
+    .equ N, 20000
+    .section .text.start, "ax"
+    .global _start
 _start:
-    # a0 = hart id, a1 = opaque (the hart's stack top for secondaries; unused on hart 0)
-    bnez a0, secondary
-    # start harts 1..HARTS-1 at `secondary`
-    li s1, 1
-1:  li a7, 0x48534d          # HSM
-    li a6, 0                 # hart_start(hartid, start_addr, opaque)
-    mv a0, s1
-    la a1, secondary
-    li a2, 0
-    ecall
-    bnez a0, bad
-    addi s1, s1, 1
-    li t0, HARTS
-    blt s1, t0, 1b
-    li a0, 0
-secondary:
-    mv s0, a0                # hart id
-    la s2, counters
-    # ---- AMO counter
-    li t0, N_AMO
-    li t1, 1
-1:  amoadd.w x0, t1, 0(s2)
-    addi t0, t0, -1
-    bnez t0, 1b
-    # ---- LR/SC counter
-    li t0, N_LRSC
-    addi s3, s2, 4
-1:  lr.w t1, 0(s3)
-    addi t1, t1, 1
-    sc.w t2, t1, 0(s3)
-    bnez t2, 1b
-    addi t0, t0, -1
-    bnez t0, 1b
-    # ---- lock-protected plain counter (and one 64-bit LR/SC on a doubleword)
-    li t0, N_LOCK
-    addi s4, s2, 8           # lock word
-    addi s5, s2, 12          # the counter
-    li t3, 1
-1:  amoswap.w.aq t1, t3, 0(s4)
-    bnez t1, 1b
-    lw t2, 0(s5)
-    addi t2, t2, 1
-    sw t2, 0(s5)
-    amoswap.w.rl x0, x0, 0(s4)
-    addi t0, t0, -1
-    bnez t0, 1b
-    # ---- report in
-    addi t0, s2, 16
-    amoadd.w x0, t3, 0(t0)
-    bnez s0, park
-    # hart 0: wait for all (a lost update in the counter would leave it waiting for ever: give up)
-    li t4, 1 << 28
-1:  lw t1, 16(s2)
-    li t2, HARTS
-    beq t1, t2, 2f
-    addi t4, t4, -1
-    bnez t4, 1b
-    j bad
-2:
-    fence r, r
-    lw t1, 0(s2)
-    li t2, HARTS * N_AMO
-    bne t1, t2, bad
-    lw t1, 4(s2)
-    li t2, HARTS * N_LRSC
-    bne t1, t2, bad
-    lw t1, 12(s2)
-    li t2, HARTS * N_LOCK
-    bne t1, t2, bad
-    li a7, 1
-    li a0, 'P'
-    ecall
-    j done
-park:
-    wfi
-    j park
+    mov x19, #1
+1:  movz w0, #0xc400, lsl #16   // CPU_ON
+    movk w0, #3
+    mov x1, x19
+    adr x2, work
+    mov x3, #0
+    hvc #0
+    cbnz x0, bad
+    add x19, x19, #1
+    cmp x19, #4
+    b.ne 1b
+    bl work_once
+    adrp x0, counters
+2:  ldar w1, [x0]               // wait for the others
+    cmp w1, #4
+    b.ne 2b
+    ldr x2, =(4 * N)
+    ldr x1, [x0, #64]
+    cmp x1, x2
+    b.ne bad
+    ldr x1, [x0, #128]
+    cmp x1, x2
+    b.ne bad
+    ldp x1, x3, [x0, #256]
+    cmp x1, x2
+    b.ne bad
+    cmp x3, x2
+    b.ne bad
+    PUTC 'P'
+    FINISH 0
 bad:
-    li a7, 1
-    li a0, 'F'
-    ecall
-done:
-    li a7, 0x53525354
-    li a6, 0
-    li a0, 0
-    li a1, 0
-    ecall
-1:  j 1b
-.section .data
-.balign 64
-counters: .space 64
+    FINISH 3
+
+work:
+    bl work_once
+3:  wfi
+    b 3b
+
+work_once:
+    adrp x0, counters
+    add x4, x0, #64
+    add x5, x0, #128
+    add x6, x0, #192
+    add x7, x0, #256
+    mov x8, #1
+    ldr w9, =N
+4:  ldxr x1, [x4]               // exclusives
+    add x1, x1, #1
+    stxr w2, x1, [x4]
+    cbnz w2, 4b
+    ldadd x8, xzr, [x5]         // LSE
+5:  ldaxr w1, [x6]              // take the lock
+    cbnz w1, 5b
+    stxr w2, w8, [x6]
+    cbnz w2, 5b
+    ldp x1, x2, [x7]
+    add x1, x1, #1
+    add x2, x2, #1
+    stp x1, x2, [x7]
+    stlr wzr, [x6]
+    subs w9, w9, #1
+    b.ne 4b
+    ldaddal w8, w1, [x0]        // done
+    ret
+
+    .bss
+    .balign 4096
+counters: .skip 4096

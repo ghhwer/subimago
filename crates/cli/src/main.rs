@@ -1,5 +1,5 @@
 //! `subimago run --kernel Image --initrd initramfs.cpio.gz` : boot Linux on the terminal.
-//! `subimago run --bare prog.bin` : run a bare-metal M-mode program at 0x80000000.
+//! `subimago run --bare prog.bin` : run a bare-metal program at 0x40000000.
 //!
 //! Ctrl-A x quits (like QEMU's -nographic).
 //!
@@ -20,17 +20,15 @@ use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vf
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
 const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--append CMDLINE] | --bare BIN) [--mem MiB]
-                     [--until TEXT] [--fast-forward] [--stats] [--no-jit] [--harts N] [--quantum INSTR] [--threads]
+                     [--until TEXT] [--fast-forward] [--stats] [--cores N] [--quantum INSTR] [--processes]
                      [--store DIR --base DIGEST [--layer DIGEST]... [--param NAME[=@FILE]]... [--disk MiB] [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
                      [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
-       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--disk MiB] [--no-net] [--no-jit] [--timeout SECONDS]   (a layer from FROM/COPY/RUN/TEMPLATE)
+       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--disk MiB] [--no-net] [--timeout SECONDS]   (a layer from FROM/COPY/RUN/TEMPLATE)
        subimago layer build DIR --store DIR [--exclude PATH]... [--template PATH]...   (print the digest of a new layer)
 
+       --processes (Linux) runs the cores at the same time, each in a process of its own
        --disk is how much the guest can write (256 MiB; 1024 for a build)
        --param NAME takes a value a layer needs from the environment variable NAME, --param NAME=@FILE from a file";
-
-/// `--no-jit`: run the block interpreter only (for comparing, or to rule the JIT out).
-pub(crate) static NO_JIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 enum Event {
     Input(Vec<u8>),
@@ -98,9 +96,9 @@ fn main() {
     let (mut store, mut base, mut layers, mut commit) = (None::<String>, None::<String>, Vec::<String>::new(), false);
     let mut params = Params::default();
     let (mut networked, mut policy, mut allow_udp) = (false, Policy::default(), true);
-    let (mut harts, mut quantum, mut threads) = (None::<usize>, MachineConfig::default().quantum, false);
+    let (mut cores, mut quantum, mut processes) = (None::<usize>, MachineConfig::default().quantum, false);
     let mut quota = Quota::default();
-    let mut cmdline = "console=ttyS0 earlycon=sbi panic=-1 rdinit=/init".to_string();
+    let mut cmdline = "console=ttyS0 panic=-1 rdinit=/init".to_string();
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
@@ -110,13 +108,13 @@ fn main() {
             "--bare" => bare = Some(val()),
             "--mem" => mem = val().parse().unwrap_or_else(|_| die("bad --mem")),
             "--disk" => quota = Quota::with_space(val().parse().unwrap_or_else(|_| die("bad --disk"))),
-            "--harts" => harts = Some(val().parse().unwrap_or_else(|_| die("bad --harts"))),
-            "--threads" => threads = true,
+            "--cores" => cores = Some(val().parse().unwrap_or_else(|_| die("bad --cores"))),
+            "--processes" if cfg!(target_os = "linux") => processes = true,
+            "--processes" => die("--processes needs Linux"),
             "--quantum" => quantum = val().parse().unwrap_or_else(|_| die("bad --quantum")),
             "--until" => until = Some(val()),
             "--fast-forward" => fast_forward = true,
             "--stats" => stats = true,
-            "--no-jit" => NO_JIT.store(true, std::sync::atomic::Ordering::Relaxed),
             "--store" => store = Some(val()),
             "--base" => base = Some(val()),
             "--layer" => layers.push(val()),
@@ -134,10 +132,7 @@ fn main() {
     }
     let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
 
-    let mut m = Machine::new(MachineConfig { ram_mib: mem, sbi: bare.is_none(), fast_forward: fast_forward && !threads, harts: harts.unwrap_or(if threads { std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) } else { 1 }), quantum, threads, ..Default::default() });
-    if !NO_JIT.load(std::sync::atomic::Ordering::Relaxed) {
-        m.cpu.jit_enable(0); // only does anything where a native JIT exists (x86-64 Linux)
-    }
+    let mut m = Machine::new(MachineConfig { ram_mib: mem, firmware: bare.is_none(), fast_forward: fast_forward && !processes, cores: cores.unwrap_or(if processes { std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) } else { 1 }), quantum, processes, ..Default::default() });
     if let Some(base) = &base {
         let store = Rc::new(DirStore(store.clone().unwrap_or_else(|| die("--base needs --store")).into()));
         let digest = |s: &str| parse_hex(s).unwrap_or_else(|| die(&format!("bad digest {s:?}")));
@@ -172,6 +167,8 @@ fn main() {
         }
         _ => die(USAGE),
     }
+
+    m.start_cores(); // before there are threads: they are forks
 
     // stdin and sockets on their own threads so the emulator never blocks on them.
     let (tx, rx) = mpsc::channel::<Event>();
@@ -324,7 +321,6 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
             "--disk" => o.disk = val().parse().unwrap_or_else(|_| die("bad --disk")),
             "--param" => add_param(&mut o.params, &val()).unwrap_or_else(|e| die(&e)),
             "--no-net" => o.network = false,
-            "--no-jit" => NO_JIT.store(true, std::sync::atomic::Ordering::Relaxed),
             "--timeout" => o.step_timeout = Duration::from_secs(val().parse().unwrap_or_else(|_| die("bad --timeout"))),
             _ => die(USAGE),
         }

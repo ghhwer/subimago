@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Build image/cache/linux/initramfs.cpio.gz: Alpine's riscv64 minirootfs (musl +
+# Build image/cache/linux/initramfs.cpio.gz: Alpine's aarch64 minirootfs (musl +
 # busybox) plus a tiny /init. ~3 MB download, sha256-pinned.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 L="$ROOT/image/cache/linux"
 VER=3.25.1
-TARBALL="alpine-minirootfs-$VER-riscv64.tar.gz"
-SHA256=a063c755016f21902d3fee36674737e9dffd2008b610eeefe59221512c93cd72
+TARBALL="alpine-minirootfs-$VER-aarch64.tar.gz"
+SHA256=ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964
 mkdir -p "$L"
 
 if [ ! -s "$L/$TARBALL" ]; then
-  curl -fL --retry 3 -o "$L/$TARBALL" "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/riscv64/$TARBALL"
+  curl -fL --retry 3 -o "$L/$TARBALL" "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/$TARBALL"
 fi
 echo "$SHA256  $L/$TARBALL" | sha256sum -c -
 

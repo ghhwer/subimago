@@ -39,7 +39,7 @@ impl Uart {
         std::mem::take(&mut self.tx)
     }
 
-    /// Console output that bypasses the register interface (SBI console).
+    /// Console output that bypasses the register interface (a hypercall console).
     pub fn write_tx(&mut self, b: u8) {
         self.tx.push(b);
     }
