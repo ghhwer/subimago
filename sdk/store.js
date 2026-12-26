@@ -27,10 +27,14 @@ export class Store {
 
   /** What can be booted: { kernels, initramfs, bases }. */
   catalog() { return this.#json('catalog'); }
-  /** The layers it holds, each with the stack it was built on (`chain`). */
+  /** The layers it holds, each with the stack it was built on (`chain`) and what it is called there (`names`). */
   layers() { return this.#json('layers'); }
   /** Delete a layer, and the data nothing else uses. */
   remove(digest) { return this.#json(`layers/${digest}`, { method: 'DELETE' }); }
+  /** Call a layer `name`. If another was called that, it no longer is. */
+  setName(name, digest) { return this.#json(`names/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ digest }) }); }
+  removeName(name) { return this.#json(`names/${encodeURIComponent(name)}`, { method: 'DELETE' }); }
+
   /** Data that belongs to no layer: { blobs, bytes, recent }. */
   unused() { return this.#json('unused'); }
   prune() { return this.#json('unused', { method: 'DELETE' }); }

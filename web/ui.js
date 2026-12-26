@@ -47,6 +47,9 @@ export const nest = (layers, children, card) => layers.map((l) => [card(l), chil
 /** Says which values a layer needs before it can boot. */
 export const needs = (params) => params?.length > 0 && h('span', { class: 'chip warn', title: 'files in this layer are completed with these values when a machine boots' }, `needs ${params.join(', ')}`);
 
+/** What the server calls a layer. */
+export const named = (layer) => layer?.names?.length > 0 && h('b', { class: 'name' }, layer.names.join(', '));
+
 export function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) {

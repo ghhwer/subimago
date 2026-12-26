@@ -47,6 +47,10 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   `demo.digest`) are refused. If any remaining manifest is damaged, or a base is missing, chunks are kept. The page also refuses to delete a layer that is in
   its stack or used by its running guest; the server does not know about other tabs. `make layer`
   adds to the store and never empties it.
+- **Names** (`names` in `/layers`, `PUT`/`DELETE /names/<name>`): a name is a file `NAME.digest` next to the images and points to one
+  layer; giving it to another moves it, and deleting the layer removes it. The digest is still what is verified and booted.
+- **From the command line**, `subimago layer remove` and `layer prune` follow the same rules on a directory
+  (`crates/cli/src/store.rs`). They do not know what the server was asked about, so do not prune during an upload.
 - **Unused data** (`GET`/`DELETE /unused`): blobs no manifest refers to, left by an upload that did not
   finish. The catalog counts them and offers to remove them. Kept: anything written or asked about
   through `/have` in the last ten minutes, since its manifest may still be on its way, and everything

@@ -1,4 +1,5 @@
-//! `subimago run --kernel Image --initrd initramfs.cpio.gz` : boot Linux on the terminal.
+//! `subimago run LAYER` : boot Linux on the terminal, with a layer from the store as its filesystem.
+//! `subimago run --kernel Image --initrd initramfs.cpio.gz` : the same, from files.
 //! `subimago run --bare prog.bin` : run a bare-metal program at 0x40000000.
 //!
 //! Ctrl-A x quits (like QEMU's -nographic).
@@ -7,29 +8,58 @@
 //! skips idle time instead of waiting for it in real time; `--stats` prints instructions and wall time.
 
 mod build;
+mod config;
 mod layer;
 mod net;
+mod store;
 
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use store::Layers;
 use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
-const USAGE: &str = "usage: subimago run (--kernel IMAGE [--initrd FILE] [--append CMDLINE] | --bare BIN) [--mem MiB]
-                     [--until TEXT] [--fast-forward] [--stats] [--cores N] [--quantum INSTR] [--processes]
-                     [--store DIR --base DIGEST [--layer DIGEST]... [--param NAME[=@FILE]]... [--disk MiB] [--commit]]   (guest filesystem over virtio-9p, tag \"root\")
-                     [--net] [--net-allow-private] [--net-allow-ports LIST] [--net-allow-udp true|false]              (a network card; without it the guest has none)
-       subimago build RECIPE [--images DIR] [--store DIR] [--param NAME[=@FILE]]... [--mem MiB] [--disk MiB] [--cores N] [--no-net] [--timeout SECONDS]   (a layer from FROM/BUILD/COPY/RUN/TEMPLATE)
-       subimago layer build DIR --store DIR [--exclude PATH]... [--template PATH]...   (print the digest of a new layer)
+const USAGE: &str = "usage:
+  subimago run LAYER [options]              boot a layer by its name or digest (Ctrl-A x quits)
+  subimago build RECIPE [options]           make a layer from a recipe, and print its digest
+  subimago layer list                       the layers in the store
+  subimago layer show LAYER [--verify]      one of them; --verify reads all its data
+  subimago layer name LAYER NAME            give it a name to call it by, which the page shows too
+  subimago layer unname NAME                forget a name; the layer stays
+  subimago layer remove LAYER...            delete layers, with the data nothing else uses
+  subimago layer prune [--dry-run]          delete what unfinished builds and uploads left (not while one is under way)
+  subimago layer build DIR [--exclude PATH]... [--template PATH]...
+                                            make a layer from a directory
+  subimago config show                      the settings, and where each is set
+  subimago config set KEY VALUE [--user]    in the project's subimago.toml, or for all projects
 
-       --processes (Linux) runs the cores at the same time, each in a process of its own
-       --disk is how much the guest can write (256 MiB; 1024 for a build)
-       a build's --mem, --disk, --cores and --timeout win over the recipe's BUILD line; its cores run at the same time (Linux)
-       --param NAME takes a value a layer needs from the environment variable NAME, --param NAME=@FILE from a file";
+A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
+
+everywhere but config:
+  --images DIR, --store DIR                 where the guest images and the layers are, if not where the settings say
+
+run:
+  --mem MiB, --disk MiB                     memory, and how much the guest can write (256 each)
+  --cores N [--processes] [--quantum INSTR] cores that take turns, or run at the same time as processes (Linux)
+  --net                                     a network card; without it the guest has none
+  --net-allow-private, --net-allow-ports LIST, --net-allow-udp true|false
+  --param NAME[=@FILE]                      a value the layer needs, from the environment variable NAME or a file
+  --commit                                  save what changed as a new layer
+  --until TEXT, --fast-forward, --stats     for scripts
+  --kernel IMAGE [--initrd FILE] [--append CMDLINE] [--base DIGEST [--layer DIGEST]...]
+                                            choose every part, instead of LAYER
+  --bare BIN                                run a program without an operating system
+
+build:
+  --name NAME                               name the new layer
+  --mem MiB, --disk MiB, --cores N, --timeout SECONDS
+                                            the machine that builds; they win over the recipe's BUILD line
+  --param NAME[=@FILE], --no-net";
 
 enum Event {
     Input(Vec<u8>),
@@ -89,12 +119,15 @@ fn main() {
     match args.next().as_deref() {
         Some("run") => {}
         Some("build") => return recipe_build(args),
-        Some("layer") if args.next().as_deref() == Some("build") => return layer_build(args),
+        Some("layer") => return layer_command(args),
+        Some("config") => return config_command(args),
+        Some("help" | "--help" | "-h") => return println!("{USAGE}"),
         _ => die(USAGE),
     }
     let (mut kernel, mut initrd, mut bare, mut mem) = (None, None, None, 256usize);
     let (mut until, mut fast_forward, mut stats) = (None::<String>, false, false);
-    let (mut store, mut base, mut layers, mut commit) = (None::<String>, None::<String>, Vec::<String>::new(), false);
+    let (mut what, mut places) = (None::<String>, Places::default());
+    let (mut base, mut layers, mut commit) = (None::<String>, Vec::<String>::new(), false);
     let mut params = Params::default();
     let (mut networked, mut policy, mut allow_udp) = (false, Policy::default(), true);
     let (mut cores, mut quantum, mut processes) = (None::<usize>, MachineConfig::default().quantum, false);
@@ -116,7 +149,8 @@ fn main() {
             "--until" => until = Some(val()),
             "--fast-forward" => fast_forward = true,
             "--stats" => stats = true,
-            "--store" => store = Some(val()),
+            "--images" => places.images = Some(val().into()),
+            "--store" => places.store = Some(val().into()),
             "--base" => base = Some(val()),
             "--layer" => layers.push(val()),
             "--param" => add_param(&mut params, &val()).unwrap_or_else(|e| die(&e)),
@@ -128,20 +162,31 @@ fn main() {
                 let ports: Result<Vec<u16>, _> = val().split(',').map(|p| p.trim().parse()).collect();
                 (networked, policy.allowed_ports) = (true, Some(ports.unwrap_or_else(|_| die("bad --net-allow-ports"))));
             }
-            _ => die(USAGE),
+            _ if !a.starts_with('-') && what.is_none() => what = Some(a),
+            _ => unknown(&a),
         }
+    }
+    let digest = |s: &str| parse_hex(s).unwrap_or_else(|| die(&format!("bad digest {s:?}")));
+    let mut stack: Vec<_> = base.iter().chain(&layers).map(|d| digest(d)).collect();
+    if let Some(what) = &what {
+        if base.is_some() || !layers.is_empty() || bare.is_some() {
+            die("give a LAYER, or choose the parts with --base, --layer and --bare");
+        }
+        let l = places.layers();
+        stack = l.find(what).and_then(|layer| l.stack(layer)).unwrap_or_else(|e| die(&e));
+        let image = |name| l.images.join(name).display().to_string();
+        initrd = initrd.or_else(|| kernel.is_none().then(|| image("initramfs-9p.cpio.gz")));
+        kernel = kernel.or_else(|| Some(image("Image")));
+    } else if base.is_none() && (commit || !layers.is_empty() || places.store.is_some() || params.names().next().is_some()) {
+        die("--store, --layer, --param and --commit need a LAYER or --base");
     }
     let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
 
     let mut m = Machine::new(MachineConfig { ram_mib: mem, firmware: bare.is_none(), fast_forward: fast_forward && !processes, cores: cores.unwrap_or(if processes { std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) } else { 1 }), quantum, processes, ..Default::default() });
-    if let Some(base) = &base {
-        let store = Rc::new(DirStore(store.clone().unwrap_or_else(|| die("--base needs --store")).into()));
-        let digest = |s: &str| parse_hex(s).unwrap_or_else(|| die(&format!("bad digest {s:?}")));
-        let layers: Vec<_> = layers.iter().map(|l| digest(l)).collect();
-        let fs = Vfs::mount_with(store, &digest(base), &layers, params, quota, Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
+    if let [base, layers @ ..] = &stack[..] {
+        let store = Rc::new(DirStore(places.dirs().1));
+        let fs = Vfs::mount_with(store, base, layers, params, quota, Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
         m.attach_fs("root", fs);
-    } else if commit || store.is_some() || !layers.is_empty() || params.names().next().is_some() {
-        die("--store/--layer/--param/--commit need --base");
     }
     if networked {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -282,52 +327,198 @@ fn main() {
     std::process::exit(if ok || code != 0 { code } else { 1 });
 }
 
-fn layer_build(mut args: impl Iterator<Item = String>) {
-    let dir = args.next().unwrap_or_else(|| die(USAGE));
-    let (mut store, mut exclude, mut templates) = (None, Vec::new(), Vec::new());
+/// `--images` and `--store`, if given.
+#[derive(Default)]
+struct Places {
+    images: Option<PathBuf>,
+    store: Option<PathBuf>,
+}
+
+impl Places {
+    fn dirs(&self) -> (PathBuf, PathBuf) {
+        let config = load_config();
+        let images = self.images.clone().unwrap_or_else(|| config.images());
+        let store = self.store.clone().unwrap_or_else(|| config.store(&images));
+        (images, store)
+    }
+    fn layers(&self) -> Layers {
+        let (images, store) = self.dirs();
+        Layers::open(images, store).unwrap_or_else(|e| die(&e))
+    }
+}
+
+fn load_config() -> config::Config {
+    config::Config::load().unwrap_or_else(|e| die(&e))
+}
+
+fn unknown(arg: &str) -> ! {
+    die(&format!("unexpected {arg:?}: see `subimago help`"))
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..=999 => format!("{bytes} B"),
+        1_000..=999_999 => format!("{:.0} kB", bytes as f64 / 1e3),
+        1_000_000..=999_999_999 => format!("{:.0} MB", bytes as f64 / 1e6),
+        _ => format!("{:.1} GB", bytes as f64 / 1e9),
+    }
+}
+
+fn ago(t: SystemTime) -> String {
+    let minutes = SystemTime::now().duration_since(t).unwrap_or_default().as_secs() / 60;
+    let (n, unit) = match minutes {
+        0 => return "just now".into(),
+        1..=59 => (minutes, "minute"),
+        60..=1439 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+fn layer_command(mut args: impl Iterator<Item = String>) {
+    let command = args.next().unwrap_or_else(|| die(USAGE));
+    let (mut places, mut given, mut flags) = (Places::default(), Vec::new(), Vec::new());
+    let (mut exclude, mut templates) = (Vec::new(), Vec::new());
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
-        match a.as_str() {
-            "--store" => store = Some(val()),
-            "--exclude" => exclude.push(val()),
-            "--template" => templates.push(val()),
-            _ => die(USAGE),
+        match (command.as_str(), a.as_str()) {
+            (_, "--images") => places.images = Some(val().into()),
+            (_, "--store") => places.store = Some(val().into()),
+            ("build", "--exclude") => exclude.push(val()),
+            ("build", "--template") => templates.push(val()),
+            ("show", "--verify") | ("prune", "--dry-run") => flags.push(a),
+            _ if a.starts_with('-') => unknown(&a),
+            _ => given.push(a),
         }
     }
-    let store = DirStore(store.unwrap_or_else(|| die("--store needed")).into());
-    match layer::build(&store, std::path::Path::new(&dir), &exclude, &templates) {
-        Ok(d) => println!("{d}"),
-        Err(e) => die(&format!("{dir}: {e}")),
+    match (command.as_str(), &given[..]) {
+        ("build", [dir]) => {
+            let store = DirStore(places.dirs().1);
+            match layer::build(&store, Path::new(dir), &exclude, &templates) {
+                Ok(d) => println!("{d}"),
+                Err(e) => die(&format!("{dir}: {e}")),
+            }
+        }
+        ("list", []) => list(&places.layers()),
+        ("show", [what]) => show(&places.layers(), what, !flags.is_empty()),
+        ("name", [what, name]) => {
+            let mut l = places.layers();
+            let d = l.find(what).unwrap_or_else(|e| die(&e)).digest;
+            l.set_name(name, &d).unwrap_or_else(|e| die(&e));
+        }
+        ("unname", [name]) => places.layers().remove_name(name).unwrap_or_else(|e| die(&e)),
+        ("remove", [_, ..]) => {
+            let mut l = places.layers();
+            // All are looked up first: a mistake in one leaves everything as it is.
+            let found: Vec<_> = given.iter().map(|what| (what, l.find(what).unwrap_or_else(|e| die(&e)).digest)).collect();
+            for (what, d) in found {
+                match l.remove(&d) {
+                    Ok(Some(f)) => println!("removed {what}: {} freed", size(f.bytes)),
+                    Ok(None) => println!("removed {what}; its data was kept, because the store has a damaged layer or lacks a base"),
+                    Err(e) => die(&e),
+                }
+            }
+        }
+        ("prune", []) => {
+            let dry = !flags.is_empty();
+            let f = places.layers().prune(!dry).unwrap_or_else(|e| die(&e));
+            let kept = if f.recent > 0 { format!("; {} kept, being less than ten minutes old", f.recent) } else { String::new() };
+            println!("{}{} unused files, {}{kept}", if dry { "" } else { "removed " }, f.blobs, size(f.bytes));
+        }
+        _ => die(USAGE),
+    }
+}
+
+fn list(l: &Layers) {
+    let mut all: Vec<_> = l.all.values().collect();
+    all.sort_by_key(|x| (!l.is_base(&x.digest), std::cmp::Reverse(x.saved)));
+    let mut rows = vec![["DIGEST", "NAME", "SIZE", "SAVED", "MADE ON", "NEEDS"].map(String::from)];
+    for x in all {
+        let on = match (&x.manifest, &x.chain) {
+            (None, _) => "damaged".into(),
+            (_, Some(chain)) => l.call(chain.last().expect("has a base")),
+            (Some(m), None) if m.built_on.is_some() => "missing layers".into(),
+            _ => "-".into(),
+        };
+        let needs = x.manifest.as_ref().map_or(String::new(), |m| m.params.join(", "));
+        rows.push([vfs::hex(&x.digest)[..12].into(), l.names_of(&x.digest).join(", "), size(x.bytes()), ago(x.saved), on, needs]);
+    }
+    let widths: Vec<usize> = (0..6).map(|i| rows.iter().map(|r| r[i].len()).max().unwrap_or(0)).collect();
+    for r in &rows {
+        let line: String = r.iter().zip(&widths).map(|(cell, w)| format!("{cell:<w$}  ")).collect();
+        println!("{}", line.trim_end());
+    }
+}
+
+fn show(l: &Layers, what: &str, verify: bool) {
+    let x = l.find(what).unwrap_or_else(|e| die(&e));
+    println!("digest    {}", vfs::hex(&x.digest));
+    if !l.names_of(&x.digest).is_empty() {
+        println!("name      {}", l.names_of(&x.digest).join(", "));
+    }
+    println!("saved     {}", ago(x.saved));
+    let Some(m) = &x.manifest else { die("the layer is damaged") };
+    match &x.chain {
+        Some(chain) => println!("made on   {}", chain.iter().map(|d| l.call(d)).collect::<Vec<_>>().join(", ")),
+        None if m.built_on.is_some() => println!("made on   layers that are not in the store"),
+        None => {}
+    }
+    println!("size      {}, {} of it in no other layer", size(x.bytes()), size(l.own_bytes(x)));
+    println!("entries   {}", m.entries.len());
+    if !m.params.is_empty() {
+        println!("needs     {}", m.params.join(", "));
+    }
+    let (missing, damaged) = l.check(x, verify);
+    if missing + damaged > 0 {
+        die(&format!("of its data, {missing} pieces are missing and {damaged} damaged"));
+    }
+    println!("data      {}", if verify { "complete and verified" } else { "complete" });
+}
+
+fn config_command(args: impl Iterator<Item = String>) {
+    let mut args: Vec<_> = args.collect();
+    let user = args.iter().position(|a| a == "--user").map(|i| args.remove(i)).is_some();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["show"] if !user => print!("{}", load_config().show()),
+        ["set", key, value] => match config::set(key, value, user) {
+            Ok(file) => println!("{key} set in {}", file.display()),
+            Err(e) => die(&e),
+        },
+        _ => die(USAGE),
     }
 }
 
 fn recipe_build(mut args: impl Iterator<Item = String>) {
-    let mut o = build::Options {
-        recipe: args.next().unwrap_or_else(|| die(USAGE)).into(),
-        images: "image/cache/linux".into(),
-        store: Default::default(),
-        params: Params::default(),
-        settings: Default::default(),
-        network: true,
-    };
-    let mut store = None;
+    let (mut recipe, mut places, mut name) = (None, Places::default(), None);
+    let (mut params, mut settings, mut network) = (Params::default(), build::Settings::default(), true);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
-            "--images" => o.images = val().into(),
-            "--store" => store = Some(val().into()),
+            "--images" => places.images = Some(val().into()),
+            "--store" => places.store = Some(val().into()),
+            "--name" => name = Some(val()),
             "--mem" | "--disk" | "--cores" | "--timeout" => {
                 let name = if a == "--mem" { "memory" } else { &a[2..] };
-                o.settings.set(name, &val()).unwrap_or_else(|e| die(&format!("{a}: {e}")));
+                settings.set(name, &val()).unwrap_or_else(|e| die(&format!("{a}: {e}")));
             }
-            "--param" => add_param(&mut o.params, &val()).unwrap_or_else(|e| die(&e)),
-            "--no-net" => o.network = false,
-            _ => die(USAGE),
+            "--param" => add_param(&mut params, &val()).unwrap_or_else(|e| die(&e)),
+            "--no-net" => network = false,
+            _ if !a.starts_with('-') && recipe.is_none() => recipe = Some(a.into()),
+            _ => unknown(&a),
         }
     }
-    o.store = store.unwrap_or_else(|| o.images.join("store"));
+    if let Some(name) = &name {
+        store::check_name(name).unwrap_or_else(|e| die(&e));
+    }
+    let (images, store) = places.dirs();
+    let o = build::Options { recipe: recipe.unwrap_or_else(|| die(USAGE)), images, store, params, settings, fallback: load_config().build(), network };
     match build::build(&o) {
-        Ok(Some(d)) => println!("{d}"),
+        Ok(Some(d)) => {
+            println!("{d}");
+            if let Some(name) = name {
+                places.layers().set_name(&name, &parse_hex(&d).expect("a digest")).unwrap_or_else(|e| die(&e));
+            }
+        }
         Ok(None) => eprintln!("subimago: the recipe changed nothing"),
         Err(e) => die(&e),
     }

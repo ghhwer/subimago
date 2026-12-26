@@ -36,7 +36,7 @@ pub enum Step {
     Template(String, String),
 }
 
-/// The machine a layer is built in. What is not set is up to the next in line: options, recipe, defaults.
+/// The machine a layer is built in. What is not set is up to the next in line: options, recipe, configuration, defaults.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Settings {
     /// MiB.
@@ -346,6 +346,8 @@ pub struct Options {
     pub params: vfs::Params,
     /// These win over the recipe's.
     pub settings: Settings,
+    /// For what neither sets.
+    pub fallback: Settings,
     pub network: bool,
 }
 
@@ -357,7 +359,7 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     let context = o.recipe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
 
     let defaults = Settings { memory: Some(512), disk: Some(1024), cores: Some(1), timeout: Some(1800) };
-    let settings = o.settings.or(recipe.settings).or(defaults);
+    let settings = o.settings.or(recipe.settings).or(o.fallback).or(defaults);
     let [memory, disk, cores, timeout] = [settings.memory, settings.disk, settings.cores, settings.timeout].map(|v| v.expect("has a default"));
     let step_timeout = Duration::from_secs(timeout);
 

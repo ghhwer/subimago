@@ -3,7 +3,7 @@
 // Set from outside:  store (the store listing), bases, suggested (digest to build on), busy, notice,
 //                    progress ({done, total} bytes uploaded)
 // Call: log(line) for what the commands print, done(digest) when it is saved
-// Events (bubbling): layer-create {on, items, commands, cores, ramMib, spaceMib} (see buildLayer in layers.js, parseCommands in recipe.js),
+// Events (bubbling): layer-create {on, name, items, commands, cores, ramMib, spaceMib} (see buildLayer in layers.js, parseCommands in recipe.js),
 //                    layer-cancel
 
 import { fmtBytes, placeholders } from '../sdk/index.js';
@@ -32,6 +32,7 @@ class BuilderPanel extends Panel {
   #dest = '/root';
   #busy = false;
   #commands = '';
+  #name = '';
   #machine = { cores: '1', ramMib: '512', spaceMib: '1024' };
   // Kept from one render to the next, so output does not re-render the panel and the scroll position stays.
   #log = h('pre', { id: 'log', role: 'log', hidden: true, style: 'max-height:20rem' });
@@ -59,7 +60,7 @@ class BuilderPanel extends Panel {
   }
 
   /** The layer was saved: start over, on top of it. */
-  done(digest) { this.#items = []; this.#commands = ''; this.#open = null; this.#on = digest; this.update(); }
+  done(digest) { this.#items = []; this.#commands = ''; this.#name = ''; this.#open = null; this.#on = digest; this.update(); }
 
   /** What can be built on: bases, and layers whose own stack is known. */
   #states() {
@@ -93,9 +94,9 @@ class BuilderPanel extends Panel {
   body() {
     const states = this.#states();
     if (!states.some((k) => k.digest === this.#on)) this.#on = states.find((k) => k.base)?.digest ?? states[0]?.digest ?? null;
-    const name = (k) => this.#bases.find((b) => b.digest === k.digest)?.name ?? `layer ${short(k.digest)}, saved ${new Date(k.mtime * 1000).toLocaleString()}`;
+    const name = (k) => this.#bases.find((b) => b.digest === k.digest)?.name ?? `${k.names?.length ? k.names.join(', ') : 'layer'} ${short(k.digest)}, saved ${new Date(k.mtime * 1000).toLocaleString()}`;
     const upload = (label, dir) => h('label', { class: 'dim' }, `${label} `, h('input', { type: 'file', multiple: true, webkitdirectory: dir, onchange: (e) => this.#upload([...e.target.files]) }));
-    const create = h('button', { class: 'b', id: 'create', onclick: () => this.emit('layer-create', { on: this.#on, items: this.#items.map((it) => ({ ...it })), commands: this.#commands, ...Object.fromEntries(Object.entries(this.#machine).map(([k, v]) => [k, +v])) }) }, this.#busy ? 'Building…' : 'Create layer');
+    const create = h('button', { class: 'b', id: 'create', onclick: () => this.emit('layer-create', { on: this.#on, name: this.#name.trim(), items: this.#items.map((it) => ({ ...it })), commands: this.#commands, ...Object.fromEntries(Object.entries(this.#machine).map(([k, v]) => [k, +v])) }) }, this.#busy ? 'Building…' : 'Create layer');
     const ready = () => { create.disabled = this.#busy || !this.#on || !(this.#items.length || this.#commands.trim()); };
     ready();
     const commands = h('textarea', { id: 'commands', class: 'mono', rows: 4, spellcheck: 'false', placeholder: 'RUN apk add --no-cache python3', style: 'width:100%;margin-top:.4rem;resize:vertical', oninput: (e) => { this.#commands = e.target.value; ready(); } });
@@ -118,6 +119,7 @@ class BuilderPanel extends Panel {
       h('div', { class: 'dim' }, 'Run in a machine of their own after the files are in place, one per line, each in a new shell; the first that fails stops it. Installing packages needs a relay (Machine, Boot options). A file that asks for a key is added afterwards, so commands do not see it.'),
       commands,
       h('div', { class: 'row', style: 'margin-top:.6rem' }, 
+        h('label', { class: 'dim', title: 'what to call the layer, here and on the command line; it can be given one later' }, 'Name ', h('input', { id: 'name', class: 'mono', value: this.#name, placeholder: 'optional', autocomplete: 'off', spellcheck: 'false', oninput: (e) => { this.#name = e.target.value; } })),
         pick('Cores', 'cores', 'for commands that do several things at once, such as make -j; one program with one thread is no faster', ['1', '2', '4', '8'].map((n) => [n, n])),
         pick('Memory', 'ramMib', 'what the commands can use', size(512, 1024)),
         pick('Disk', 'spaceMib', 'how much the commands can write, whether or not it stays', size(256, 512, 1024)), create,

@@ -8,7 +8,7 @@
 //                    refresh-known, retry-upload
 
 import { fmtBytes, dependencyTree } from '../sdk/index.js';
-import { Panel, h, nest, needs, colorOf, short } from './ui.js';
+import { Panel, h, nest, needs, named, colorOf, short } from './ui.js';
 
 class StackPanel extends Panel {
   #stack = [];
@@ -42,7 +42,7 @@ class StackPanel extends Panel {
     return h('div', { class: `card ${isBase ? 'base' : ''} ${at >= 0 ? 'in-stack' : ''} ${bad || k?.corrupt ? 'bad' : ''}`, 'data-digest': digest, style: `--c:${at >= 0 ? colorOf(at) : '#30363d'}` },
       h('div', { class: 'row' },
         isBase && h('span', { class: 'chip lock' }, '🔒 base · protected'),
-        base && h('b', {}, base.name),
+        base ? h('b', {}, base.name) : named(k),
         needs(k?.params),
         !isBase && l?.role === 'session' && h('span', { class: 'chip' }, 'committed'),
         at >= 0 && h('span', { class: 'chip ok' }, `in stack: ${at}`),
