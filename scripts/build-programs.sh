@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the test programs that run without an operating system:
 #   tests/baremetal/*.S    -> image/cache/baremetal: interrupts, timer, firmware calls, atomics
-#   GCC's C torture and NEON intrinsics tests -> image/cache/tests (`baremetal` as the argument leaves these out):
+#   GCC's C torture and NEON intrinsics tests, and tests/programs/crypto.c -> image/cache/tests (`baremetal` as the
+#                             argument leaves these out):
 #                             self-checking programs that exercise the instruction set
 # The compiler is fetched on first use (scripts/toolchain-env.sh).
 set -euo pipefail
@@ -46,6 +47,7 @@ one() {
 }
 export -f one
 {
+  printf '%s\0' own O2 "-O2 -march=armv8-a+crypto" "$LIB/crypto.c"
   for f in "$SRC"/gcc.c-torture/execute/*.c "$SRC"/gcc.c-torture/execute/ieee/*.c; do
     printf '%s\0' torture O0 "-O0" "$f" torture O2 "-O2 -march=armv8-a+lse+crc" "$f" torture O3 "-O3 -funroll-loops" "$f"
   done

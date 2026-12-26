@@ -248,7 +248,7 @@ impl<B: Bus> Cpu<B> {
                 (3, 0, 0, 0, 5) => s.mpidr,
                 (3, 0, 0, 4, 0) => 0x1100_0000_0100_0011, // PFR0: AArch64 only, FP, SIMD, GICv3, CSV2, CSV3
                 (3, 0, 0, 5, 0) => 6,                     // DFR0
-                (3, 0, 0, 6, 0) => 2 << 20 | 1 << 16,     // ISAR0: LSE, CRC32
+                (3, 0, 0, 6, 0) => 0x0021_1120,           // ISAR0: LSE, CRC32, SHA-256, SHA-1, AES with PMULL
                 (3, 0, 0, 6, 1) => 1 << 20 | 1 << 12,     // ISAR1: LDAPR, FJCVTZS
                 (3, 0, 0, 7, 0) => 0x0f00_0022,           // MMFR0: 40-bit physical, 16-bit ASIDs, 4 KiB pages only
                 (3, 0, 0, 7, 1) => 2,                     // MMFR1: hardware access flag and dirty state

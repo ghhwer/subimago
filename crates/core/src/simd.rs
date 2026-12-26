@@ -3,6 +3,7 @@
 
 use crate::bus::Bus;
 use crate::cpu::{cond_packed, f, Cpu, Exc, R};
+use crate::crypto;
 use crate::op::{Op, K, ZR, ZW};
 use crate::softfp::{self as fp, Cmp, Rm, F2};
 
@@ -470,11 +471,15 @@ impl<B: Bus> Cpu<B> {
                 0 => self.misc(i >> 12 & 31, scalar, q, u, sz, rn, rd),
                 8 if scalar => self.scalar_pair(i >> 12 & 31, u, sz, rn, rd),
                 8 => self.across(i >> 12 & 31, q, u, sz, rn, rd),
+                4 if q && !u && sz == 0 => self.crypto_two(i >> 12 & 31, scalar, rn, rd),
                 _ => None,
             };
         }
         if i >> 21 & 7 == 0 && i >> 15 & 1 == 0 && i >> 10 & 1 != 0 {
             return self.copy(i, scalar, q, u);
+        }
+        if scalar && q && !u && sz == 0 && i >> 15 & 1 == 0 && i >> 10 & 3 == 0 {
+            return self.sha_three(i >> 12 & 7, rn, rm, rd);
         }
         if scalar || i >> 21 & 1 != 0 || i >> 15 & 1 != 0 || i >> 10 & 1 != 0 {
             return None;
@@ -744,11 +749,56 @@ impl<B: Bus> Cpu<B> {
         }
     }
 
+    /// AES, and the SHA instructions with two operands.
+    fn crypto_two(&mut self, op: u32, scalar: bool, rn: usize, rd: usize) -> Option<()> {
+        let (n, d) = (self.h.v[rn], self.h.v[rd]);
+        self.h.v[rd] = match (scalar, op) {
+            (false, 4) => crypto::aese(d, n),
+            (false, 5) => crypto::aesd(d, n),
+            (false, 6) => crypto::aesmc(n),
+            (false, 7) => crypto::aesimc(n),
+            (true, 0) => crypto::sha1h(n),
+            (true, 1) => crypto::sha1su1(d, n),
+            (true, 2) => crypto::sha256su0(d, n),
+            _ => return None,
+        };
+        Some(())
+    }
+
+    /// The SHA instructions with three operands and PMULL of 64 bits, for compiled code: `i` is known to be one.
+    pub(crate) fn sha_or_pmull(&mut self, i: u32) {
+        let (rn, rm, rd) = ((i >> 5 & 31) as usize, (i >> 16 & 31) as usize, (i & 31) as usize);
+        if i >> 28 == 5 {
+            self.sha_three(i >> 12 & 7, rn, rm, rd);
+        } else {
+            let h = (i >> 30 & 1) as usize;
+            self.h.v[rd] = crypto::pmull(self.h.v[rn][h], self.h.v[rm][h]);
+        }
+    }
+
+    fn sha_three(&mut self, op: u32, rn: usize, rm: usize, rd: usize) -> Option<()> {
+        let (n, m, d) = (self.h.v[rn], self.h.v[rm], self.h.v[rd]);
+        self.h.v[rd] = match op {
+            0..=2 => crypto::sha1_rounds(op, d, n, m),
+            3 => crypto::sha1su0(d, n, m),
+            4 => crypto::sha256_rounds(d, n, m).0,
+            5 => crypto::sha256_rounds(n, d, m).1,
+            6 => crypto::sha256su1(d, n, m),
+            _ => return None,
+        };
+        Some(())
+    }
+
     /// Lengthening, widening and narrowing operations.
     #[allow(clippy::too_many_arguments)]
     fn three_diff(&mut self, op: u32, scalar: bool, q: bool, u: bool, s: u32, rn: usize, rm: usize, rd: usize) -> Option<()> {
         if scalar && (u || !matches!(op, 9 | 11 | 13) || s == 0 || s == 3) {
             return None;
+        }
+        if op == 14 && s == 3 && !u {
+            let h = q as usize;
+            self.h.v[rd] = crypto::pmull(self.h.v[rn][h], self.h.v[rm][h]);
+            return Some(());
         }
         if op == 15 || (op == 14 && (u || s != 0)) || (op != 14 && s == 3) || (matches!(op, 9 | 11 | 13) && (u || s == 0)) {
             return None;

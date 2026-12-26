@@ -108,8 +108,8 @@ networking works through the relay; Python and Node run. What is missing is unde
 
 ## Execution engine
 
-The guest's processor is AArch64: EL0 and EL1 of ARMv8.0 with Advanced SIMD, plus LSE atomics and CRC32. `Cpu::run`
-interprets decoded blocks and enters compiled code where there is some.
+The guest's processor is AArch64: EL0 and EL1 of ARMv8.0 with Advanced SIMD and its AES, SHA-1, SHA-256 and `PMULL`
+instructions, plus LSE atomics and CRC32. `Cpu::run` interprets decoded blocks and enters compiled code where there is some.
 
 - **Blocks** are runs of decoded instructions on one physical page, keyed by physical address, so aliases share them. They are
   dropped when the guest invalidates its instruction cache.
@@ -124,6 +124,8 @@ interprets decoded blocks and enters compiled code where there is some.
   - Loads and stores probe the software TLB inline. Misses, devices and faults call helpers that are the interpreter's own
     code, as do system instructions, atomics and the rarer SIMD.
   - NEON maps to wasm SIMD where the two agree. Every NaN result goes to the interpreter's code.
+  - AES and the SHA message schedules are wasm SIMD too; AES's byte substitution is computed with shuffles, without a table
+    in memory. The SHA rounds and `PMULL` are calls.
   - Regions tail-call each other through a jump cache, when the host supports tail calls.
   - Compiled code may run past the end of a slice by a straight stretch of a region.
 - **No native JIT**: the CLI interprets, at about 165 MIPS.
@@ -144,10 +146,19 @@ Guest workloads are measured with `make bench` (`scripts/bench.mjs`). Node 25, w
 | Node: start / integer loop / JSON | 2.1 / 1.6 / 1.5 |
 | `npm --version` | 7.1 |
 
+`openssl speed` in 16 KiB blocks, MB/s, against the same build without the crypto instructions:
+
+| | wasm32 before | wasm32 | CLI before | CLI |
+|---|---|---|---|---|
+| AES-256-GCM | 8 | 32 | 2 | 30 |
+| SHA-256 | 10 | 60 | 4 | 52 |
+
+BusyBox's own `sha256sum` does not use them.
+
 Not implemented:
 
 - FP exception flags other than QC, rounding modes other than nearest for arithmetic, flush-to-zero.
-- Everything after ARMv8.0 except LSE atomics and CRC32: no crypto, FP16 arithmetic, DotProd, PAN or SVE. The guest is told
+- Everything after ARMv8.0 except LSE atomics and CRC32: no SHA-512 or SHA-3, FP16 arithmetic, DotProd, PAN or SVE. The guest is told
   so, and programs that check run without; binaries built for a later baseline will not.
 - 32-bit ARM programs.
 
@@ -160,6 +171,8 @@ RAM at 0x4000_0000, a GICv3 at 0x0800_0000, a 16550 UART at 0x0900_0000, virtio-
 
 - 5376 self-checking programs from GCC's test suite (C torture and NEON intrinsics; `make programs`), in the interpreter and with
   nearly everything compiled. 4 are skipped: DotProd and flush-to-zero.
+- One of our own for the crypto instructions, against plain C written from the standards and published examples
+  (`tests/programs/crypto.c`), run the same two ways.
 - Linux in lock step with and without the JIT, on 1 and 4 cores: all registers, flags, vectors and system registers after every
   turn, RAM every 2000 turns.
 - Small bare-metal programs for interrupts, the timer, firmware calls and atomics between cores (`make baremetal`).
