@@ -4,7 +4,7 @@ use crate::soc::{Soc, MAX_CORES, RAM_BASE};
 use subimago_core::{Bus, Cpu, Core, Stats, PPI_VTIMER};
 use crate::net::{Gateway, NetConfig, NetStats};
 use crate::vfs::{self, P9Server, Vfs};
-use crate::{virtio::Virtio9p, virtio_net::VirtioNet};
+use crate::{virtio::Virtio9p, virtio_net::VirtioNet, virtio_vsock::VirtioVsock};
 
 /// The generic timer ticks at this rate.
 pub const TIMEBASE_HZ: u32 = 10_000_000;
@@ -124,6 +124,21 @@ impl Machine {
         self.cpu.bus.net.as_ref().is_some_and(|n| n.gateway.waiting_on_host())
     }
 
+    /// Let the host open streams to the guest's agent (crates/agent). Call before `boot_linux`.
+    pub fn attach_vsock(&mut self) {
+        self.cpu.bus.vsock = Some(VirtioVsock::new());
+    }
+
+    /// What the streams have for the host, as frames (see `virtio_vsock.rs`; drains them).
+    pub fn vsock_frames(&mut self) -> Vec<u8> {
+        self.with_devices(|m| m.cpu.bus.vsock.as_mut().map(|v| v.take_frames()).unwrap_or_default())
+    }
+
+    /// Frames for the streams.
+    pub fn vsock_deliver(&mut self, frames: &[u8]) -> Result<(), &'static str> {
+        self.with_devices(|m| m.cpu.bus.vsock.as_mut().ok_or("no vsock device")?.deliver(frames))
+    }
+
     pub fn net_stats(&self) -> Option<NetStats> {
         self.cpu.bus.net.as_ref().map(|n| n.gateway.stats)
     }
@@ -190,6 +205,7 @@ impl Machine {
             initrd: initrd_range,
             virtio_9p: self.cpu.bus.virtio.is_some(),
             virtio_net: self.cpu.bus.net.is_some(),
+            virtio_vsock: self.cpu.bus.vsock.is_some(),
             rng_seed: &self.rng_seed,
             cores: self.cfg.cores,
         });

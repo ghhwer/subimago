@@ -17,14 +17,16 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
+use subimago_agent as agent;
+use subimago_machine::net::proto::{self, Frame};
 use subimago_machine::net::NetConfig;
 use subimago_machine::vfs::{self, parse_hex, template::MAX_TEMPLATE, DirStore, Limits, Quota, TemplateFile, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop};
 
-/// Printed by the guest after each step, followed by the exit status.
-const DONE: &str = "@@subimago ";
-/// The tty's line buffer: longer input lines are silently cut.
-const MAX_LINE: usize = 4000;
+/// Linux's limit for one argument, less what is put around a command.
+const MAX_COMMAND: usize = 128 * 1024 - 100;
+/// An image with an agent has it running before its shell shows a prompt.
+const AGENT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq)]
 pub enum Step {
@@ -75,7 +77,7 @@ pub fn parse(text: &str) -> Result<Recipe, String> {
         }
         match op {
             "RUN" if rest.is_empty() => return Err(format!("line {n}: RUN needs a command")),
-            "RUN" if rest.len() > MAX_LINE => return Err(format!("line {n}: command is too long (COPY a script instead)")),
+            "RUN" if rest.len() > MAX_COMMAND => return Err(format!("line {n}: command is too long (COPY a script instead)")),
             "RUN" => r.steps.push(Step::Run(rest.to_string())),
             // The guest caches the filesystem and would not notice files added under it.
             "COPY" if r.steps.iter().any(|s| matches!(s, Step::Run(_))) => return Err(format!("line {n}: COPY must come before the first RUN")),
@@ -191,13 +193,16 @@ fn copy(fs: &mut Vfs, context: &Path, src: &str, dest: &str) -> Result<(), Strin
     copy_into(fs, &src, dir, name)
 }
 
-/// A booted machine whose console we drive.
+/// A machine that runs our commands.
 struct Guest<F: Fn(Vec<u8>) + Clone + Send + 'static> {
     m: Machine,
     sockets: net::Host<F>,
     net: Receiver<Vec<u8>>,
-    /// Console output not yet consumed.
+    /// Its end of the console output: only to see its shell come up.
     console: Vec<u8>,
+    streams: u32,
+    /// Its agent has answered.
+    met: bool,
 }
 
 impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
@@ -205,6 +210,7 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
     fn step(&mut self) -> Result<(), String> {
         let stop = self.m.run(2_000_000);
         self.console.extend(self.m.take_output());
+        self.console.drain(..self.console.len().saturating_sub(4096));
         self.sockets.run(&self.m.net_commands());
         match stop {
             Stop::Exit(c) => return Err(format!("the guest powered off (status {c})")),
@@ -231,37 +237,55 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
         Ok(())
     }
 
-    /// Run until the shell shows a prompt: busybox asks the terminal where the cursor is.
-    fn wait_for_prompt(&mut self, deadline: Instant) -> Result<(), String> {
-        while !self.console.windows(4).any(|w| w == b"\x1b[6n") {
-            if Instant::now() > deadline {
-                return Err("timed out waiting for a shell".into());
-            }
-            self.step()?;
-        }
-        self.console.clear();
-        Ok(())
+    fn send(&mut self, kind: u8, payload: &[u8]) {
+        let mut b = Vec::new();
+        Frame::new(kind, self.streams, payload).encode(&mut b);
+        self.m.vsock_deliver(&b).expect("frames of our own");
     }
 
-    /// Type `input` and run until it reports its exit status, echoing its output.
-    fn command(&mut self, input: &str, deadline: Instant, echo: bool) -> Result<i32, String> {
-        let input = format!("{input}\necho \"{DONE}$?\"\n");
-        self.m.push_input(input.as_bytes());
-        let mut out = std::io::stderr();
+    /// Run a shell command to its end and return its status, showing what it prints.
+    fn command(&mut self, command: &str, deadline: Instant) -> Result<i32, String> {
+        self.streams += 1;
+        self.send(proto::OPEN, b"");
+        let start = agent::Start { args: ["/bin/sh", "-c", command].map(|a| a.as_bytes().to_vec()).into(), cwd: Some(b"/".to_vec()), ..Default::default() };
+        let mut request = Vec::new();
+        agent::record(&mut request, agent::START, &start.encode());
+        agent::record(&mut request, agent::END, b"");
+        request.chunks(proto::MAX_PAYLOAD).for_each(|part| self.send(proto::DATA, part));
+
+        let mut records = agent::Records::default();
+        let mut shell_up = None;
         loop {
-            while let Some(end) = self.console.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.console.drain(..=end).collect();
-                let text = String::from_utf8_lossy(&line);
-                match text.find(DONE) {
-                    Some(at) => {
-                        if echo {
-                            out.write_all(&line[..at]).ok();
-                        }
-                        return text[at + DONE.len()..].trim().parse().map_err(|_| format!("bad status line {text:?}"));
-                    }
-                    None if echo => drop(out.write_all(&line)),
-                    None => {}
+            for f in proto::decode_all(&self.m.vsock_frames())? {
+                if f.stream != self.streams {
+                    continue;
                 }
+                self.met = true;
+                match f.kind {
+                    proto::DATA => {
+                        records.feed(&f.payload);
+                        self.send(proto::WINDOW, &(f.payload.len() as u32).to_be_bytes());
+                    }
+                    proto::ERROR => return Err(String::from_utf8_lossy(&f.payload).into()),
+                    proto::CLOSE => return Err("the connection to the guest ended early".into()),
+                    _ => {}
+                }
+                while let Some((kind, data)) = records.next()? {
+                    match kind {
+                        agent::HELLO if data != [agent::VERSION] => return Err("the guest image does not go with this program: run `make linux layer`".into()),
+                        agent::STDOUT | agent::STDERR => drop(std::io::stderr().write_all(&data)),
+                        agent::EXIT if data.len() == 5 => {
+                            self.send(proto::RESET, b"");
+                            return Ok(i32::from_be_bytes(data[..4].try_into().unwrap()));
+                        }
+                        agent::FAIL => return Err(String::from_utf8_lossy(&data).replace('\0', ": ")),
+                        _ => {}
+                    }
+                }
+            }
+            // The shell asks the terminal where the cursor is.
+            if !self.met && self.console.windows(4).any(|w| w == b"\x1b[6n") && shell_up.get_or_insert_with(Instant::now).elapsed() > AGENT_WAIT {
+                return Err("this guest image cannot run commands for the host: run `make linux layer`".into());
             }
             if Instant::now() > deadline {
                 return Err("timed out".into());
@@ -320,6 +344,7 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
 
     let mut m = Machine::new(MachineConfig { ram_mib: o.mem, firmware: true, fast_forward: false, ..Default::default() });
     m.attach_fs("root", fs);
+    m.attach_vsock();
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let mut cmdline = "console=ttyS0 panic=-1 quiet rdinit=/init".to_string();
     if o.network {
@@ -336,25 +361,22 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     let sockets = net::Host::new(true, move |frames| {
         let _ = tx.send(frames);
     });
-    let mut g = Guest { m, sockets, net: rx, console: Vec::new() };
+    let mut g = Guest { m, sockets, net: rx, console: Vec::new(), streams: 0, met: false };
     eprintln!("subimago: booting");
-    g.wait_for_prompt(Instant::now() + Duration::from_secs(300))?;
-    let soon = || Instant::now() + Duration::from_secs(60);
-    // No echo or prompts, so that the console carries only what the steps print.
-    g.command("stty -echo; PS1=; PS2=", soon(), false)?;
+    g.command("true", Instant::now() + Duration::from_secs(300))?;
 
     for step in &recipe.steps {
         let Step::Run(cmd) = step else { continue };
         eprintln!("subimago: RUN {cmd}");
         let began = Instant::now();
-        let status = g.command(&format!("(set -e\n{cmd}\n) </dev/null"), began + o.step_timeout, true)?;
+        let status = g.command(&format!("set -e; exec 2>&1\n{cmd}\n"), began + o.step_timeout)?;
         if status != 0 {
             return Err(format!("RUN {cmd}: exit status {status}; nothing committed"));
         }
         eprintln!("subimago: done in {:.1}s", began.elapsed().as_secs_f64());
     }
     // The guest caches writes (9p cache=loose): flush before reading its changes.
-    if g.command("sync", Instant::now() + o.step_timeout, false)? != 0 {
+    if g.command("sync", Instant::now() + o.step_timeout)? != 0 {
         return Err("sync failed".into());
     }
     let fs = g.m.fs_mut().expect("attached above");

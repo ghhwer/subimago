@@ -808,7 +808,7 @@ impl Machine {
         loop {
             #[cfg(target_os = "linux")]
             sh.answer_calls();
-            let (output, net, parked_for_fetch) = {
+            let (output, requests, parked_for_fetch) = {
                 let _g = sh.lock.lock();
                 let now = sh.now();
                 let soc = &mut self.cpu.bus;
@@ -817,7 +817,8 @@ impl Machine {
                 if let Some(code) = soc.exit {
                     return Stop::Exit(code);
                 }
-                (soc.uart.has_output(), soc.net.as_ref().is_some_and(|n| n.gateway.has_commands()), soc.virtio.as_ref().is_some_and(|v| v.parked()))
+                let requests = soc.net.as_ref().is_some_and(|n| n.gateway.has_commands()) || soc.vsock.as_ref().is_some_and(|v| v.has_frames());
+                (soc.uart.has_output(), requests, soc.virtio.as_ref().is_some_and(|v| v.parked()))
             };
             if let Some(s) = sh.stopped() {
                 self.stop = Some(s);
@@ -827,7 +828,7 @@ impl Machine {
             if parked_for_fetch {
                 return Stop::Fetch;
             }
-            if output || net || sh.retired() - start >= budget || sh.now() - began >= 5_000 * TICKS_PER_US {
+            if output || requests || sh.retired() - start >= budget || sh.now() - began >= 5_000 * TICKS_PER_US {
                 return Stop::Budget;
             }
             // While every core sleeps there is nothing to run, but a core that was just woken has not

@@ -3,7 +3,7 @@
 use crate::gic::Gic;
 use crate::share::{map_common, unmap, Seg};
 use subimago_core::{Bus, BusError, Gic as GicReg};
-use crate::{uart::Uart, virtio::Virtio9p, virtio_net::VirtioNet};
+use crate::{uart::Uart, virtio::Virtio9p, virtio_net::VirtioNet, virtio_vsock::VirtioVsock};
 
 pub const RAM_BASE: u64 = 0x4000_0000;
 pub const GICD_BASE: u64 = 0x0800_0000;
@@ -15,11 +15,13 @@ pub const UART_SIZE: u64 = 0x100;
 pub const VIRTIO_BASE: u64 = 0x0a00_0000;
 pub const VIRTIO_SIZE: u64 = 0x1000;
 pub const NET_BASE: u64 = 0x0a00_1000;
+pub const VSOCK_BASE: u64 = 0x0a00_2000;
 pub const FINISHER_BASE: u64 = 0x0b00_0000;
 /// Interrupt numbers of the devices (shared interrupts start at 32).
 pub const UART_IRQ: usize = 33;
 pub const VIRTIO_IRQ: usize = 48;
 pub const NET_IRQ: usize = 49;
+pub const VSOCK_IRQ: usize = 50;
 /// Most cores a machine can have: one affinity level's worth for software interrupts.
 pub const MAX_CORES: usize = 16;
 
@@ -76,6 +78,8 @@ pub struct Soc {
     pub virtio: Option<Virtio9p>,
     /// The network card, if the guest has one.
     pub net: Option<VirtioNet>,
+    /// Streams between the host and programs in the guest, if there are any.
+    pub vsock: Option<VirtioVsock>,
     /// Set when the guest writes the test finisher (bare-metal tests).
     pub exit: Option<i32>,
     /// Invalidations one core broadcast, for the machine to pass on to the others (cores on one thread).
@@ -85,7 +89,7 @@ pub struct Soc {
 impl Soc {
     /// `common`: RAM and the interrupt controller stay shared with processes forked later.
     pub fn new(ram_bytes: usize, cores: usize, common: bool) -> Self {
-        Self { ram: Ram::new(ram_bytes, common), gic: Seg::new(Gic::new(cores), common), uart: Uart::default(), virtio: None, net: None, exit: None, remote: Vec::new() }
+        Self { ram: Ram::new(ram_bytes, common), gic: Seg::new(Gic::new(cores), common), uart: Uart::default(), virtio: None, net: None, vsock: None, exit: None, remote: Vec::new() }
     }
 
     pub fn ram_end(&self) -> u64 {
@@ -100,6 +104,9 @@ impl Soc {
         if let Some(n) = self.net.as_mut() {
             n.service(&mut self.ram, RAM_BASE, now / 10);
         }
+        if let Some(v) = self.vsock.as_mut() {
+            v.service(&mut self.ram, RAM_BASE);
+        }
         self.update_lines();
     }
 
@@ -107,6 +114,7 @@ impl Soc {
         self.gic.set_spi(UART_IRQ, self.uart.irq());
         self.gic.set_spi(VIRTIO_IRQ, self.virtio.as_ref().is_some_and(|v| v.irq()));
         self.gic.set_spi(NET_IRQ, self.net.as_ref().is_some_and(|n| n.irq()));
+        self.gic.set_spi(VSOCK_IRQ, self.vsock.as_ref().is_some_and(|v| v.irq()));
     }
 
     pub fn write_ram(&mut self, addr: u64, bytes: &[u8]) {
@@ -160,6 +168,8 @@ impl Bus for Soc {
             self.virtio.as_mut().map_or(0, |v| v.read(o, size))
         } else if let Some(o) = within(addr, NET_BASE, VIRTIO_SIZE) {
             self.net.as_mut().map_or(0, |v| v.read(o, size))
+        } else if let Some(o) = within(addr, VSOCK_BASE, VIRTIO_SIZE) {
+            self.vsock.as_mut().map_or(0, |v| v.read(o, size))
         } else if let Some(v) = self.gic_access(addr, size, None) {
             v
         } else if within(addr, FINISHER_BASE, 0x1000).is_some() {
@@ -185,6 +195,10 @@ impl Bus for Soc {
             }
         } else if let Some(o) = within(addr, NET_BASE, VIRTIO_SIZE) {
             if let Some(dev) = self.net.as_mut() {
+                dev.write(o, size, v);
+            }
+        } else if let Some(o) = within(addr, VSOCK_BASE, VIRTIO_SIZE) {
+            if let Some(dev) = self.vsock.as_mut() {
                 dev.write(o, size, v);
             }
         } else if self.gic_access(addr, size, Some(v)).is_some() {

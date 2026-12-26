@@ -8,13 +8,10 @@ import './builder-panel.js';
 import './secrets-panel.js';
 import './changes-panel.js';
 import './telemetry-panel.js';
+import { Terminals } from './terminals.js';
 
 const $ = (id) => document.getElementById(id);
-const term = new Terminal({ convertEol: false, cursorBlink: true, fontFamily: 'ui-monospace, Menlo, Consolas, monospace', fontSize: 14, theme: { background: '#0e1116' } });
-const fit = new FitAddon.FitAddon();
-term.loadAddon(fit);
-term.open($('term'));
-fit.fit();
+const terminals = new Terminals($('terms'), $('panes'));
 // The views: the machine (set up before boot, a console after), the catalog, making a layer, and secrets.
 function showView(name) {
   for (const v of ['machine', 'catalog', 'builder', 'secrets']) {
@@ -24,15 +21,15 @@ function showView(name) {
 }
 function showScreen(name) {
   for (const s of ['setup', 'console']) $(s).classList.toggle('active', s === name);
-  if (name === 'console') { fit.fit(); term.focus(); }
+  if (name === 'console') { terminals.fit(); terminals.focus(); }
 }
 $('tab-machine').onclick = () => showView('machine');
 $('tab-catalog').onclick = () => { refreshKept(); showView('catalog'); };
 $('tab-secrets').onclick = () => { loadSecrets(); showView('secrets'); };
 $('tab-builder').onclick = () => { maker.suggested = [baseDigest, ...extra].at(-1); refreshKnown(); showView('builder'); };
-addEventListener('resize', () => fit.fit());
-// Its room also changes without the window: the strip below wraps as chips are added. (Hidden, it has no size to fit.)
-if (globalThis.ResizeObserver) new ResizeObserver(() => { if ($('termwrap').clientHeight) fit.fit(); }).observe($('termwrap'));
+addEventListener('resize', () => terminals.fit());
+// Its room also changes without the window: the strip below wraps as chips are added.
+if (globalThis.ResizeObserver) new ResizeObserver(() => terminals.fit()).observe($('panes'));
 
 const app = document.querySelector('main'); // every panel's events end up here
 const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes'), maker = $('maker'), secretsView = $('secrets');
@@ -54,7 +51,7 @@ function setRunning(on) {
   running = on;
   $('boot').disabled = on;
   $('stop').disabled = !on;
-  if (!on) { $('commit').disabled = true; booted = []; }
+  if (!on) { $('commit').disabled = true; booted = []; terminals.detach(); }
   $('again').hidden = on;
   if (!on) showStack(true);
   else showStack(localStorage.getItem(STACK) === 'open');
@@ -75,7 +72,7 @@ function renderSide() {
   const want = running && openPanel === 'machine';
   if (want !== sampling) machine?.watch(want);
   sampling = want && !!machine;
-  fit.fit();
+  terminals.fit();
 }
 function toggleSide(id) {
   if (!running) return; // locked until a machine is up
@@ -87,7 +84,7 @@ function toggleSide(id) {
 function showStack(open) {
   $('left').hidden = !open;
   $('stacktoggle').setAttribute('aria-pressed', String(open));
-  fit.fit();
+  terminals.fit();
 }
 $('stacktoggle').onclick = () => {
   const open = $('left').hidden;
@@ -563,7 +560,7 @@ async function finishCommit(digest, blobs) {
   const ok = info?.report.ok;
   renderPanel(ok ? { kind: 'info', text: `Saved layer ${digest.slice(0, 12)}…, now part of your stack. It is verified and active at the next boot.` } : { kind: 'error', text: 'The saved layer did not verify when read back. Check the stack.' });
   setStatus(ok ? `committed and saved layer ${digest.slice(0, 12)}…` : 'saved layer failed verification', !ok);
-  term.writeln(`\r\n\x1b[36msubimago: committed layer ${digest}\x1b[0m`);
+  terminals.say(`subimago: committed layer ${digest}`, 36);
 }
 
 app.addEventListener('retry-upload', () => pending && finishCommit(pending.digest, pending.blobs));
@@ -649,7 +646,6 @@ app.addEventListener('layer-made-use', () => {
 /** Show what a machine that was just started says. */
 function watchMachine() {
   lastStatus = null;
-  machine.on('output', (m) => term.write(m.data));
   machine.on('telemetry', (m) => $('machine').push(m));
   machine.on('features', (m) => { feat.runtime = m; renderFeatures(); });
   machine.on('status', (m) => {
@@ -677,15 +673,14 @@ function watchMachine() {
   });
   machine.on('error', (m) => {
     setStatus(m.message, true);
-    term.writeln(`\r\n\x1b[31m${m.message}\x1b[0m`);
+    terminals.say(m.message, 31);
     setRunning(false);
   });
 }
 
-/** Give the console to a machine that was just started. */
+/** Give the screen to a machine that was just started. */
 function show(started) {
   stop();
-  term.reset();
   machine = started;
   watchMachine();
   build = { file: machine.build.file, why: WHY[machine.build.why] };
@@ -697,6 +692,7 @@ function show(started) {
   setRunning(true);
   showView('machine');
   showScreen('console');
+  terminals.attach(machine); // once it can be seen, so that the terminals open at the right size
 }
 
 function stop() {
@@ -753,9 +749,6 @@ $('commit').onclick = () => machine?.commit({ known }).catch(() => {}); // watch
 $('stop').onclick = () => { stop(); setStatus('stopped'); showScreen('setup'); };
 $('again').onclick = () => showScreen('setup');
 
-// Keyboard -> UART. xterm gives us the exact byte sequences a terminal would send.
-term.onData((s) => machine?.write(s));
-
 // ---- start: ask the backend what there is, and validate the stack so it can be explored before booting ----
 (async () => {
   try {
@@ -768,5 +761,5 @@ term.onData((s) => machine?.write(s));
   refreshKnown();
   refreshKept();
   checkServices();
-  fit.fit();
+  terminals.fit();
 })();
