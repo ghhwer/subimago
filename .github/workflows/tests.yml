@@ -1,0 +1,104 @@
+# Builds everything and runs all tests: for each pull request to main, and for main itself. Nothing may be skipped:
+# a test that finds something missing skips itself, which would pass for tested.
+name: Tests
+
+on:
+  pull_request:
+    branches: [main]
+  push: # what main caches, every pull request can use
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # A fixed version: the wasm64 and threaded builds use unstable parts of it.
+  RUST: 1.98.1
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04 # scripts/toolchain-env.sh names this release's packages
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash # stops at the first failure in a pipe too
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 25
+          package-manager-cache: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --component rust-src \
+            --target wasm32-unknown-unknown --target aarch64-unknown-linux-musl
+          rustup default "$RUST"
+
+      - name: No compiler warnings
+        env:
+          RUSTFLAGS: -D warnings
+        run: |
+          cargo check --locked --workspace --all-targets --target-dir target/check
+          cargo check --locked -p subimago-web --target wasm32-unknown-unknown --target-dir target/check
+
+      # The kernel and the test programs take long to build and seldom change.
+      - name: Look for a built kernel
+        id: kernel
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: image/cache/linux/Image
+          key: kernel-${{ hashFiles('scripts/build-linux.sh', 'scripts/kernel.config', 'scripts/toolchain-env.sh') }}
+      - name: Look for built test programs
+        id: programs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            image/cache/baremetal
+            image/cache/tests/bin
+          key: programs-${{ hashFiles('scripts/build-programs.sh', 'scripts/toolchain-env.sh', 'tests/programs/**', 'tests/baremetal/**') }}
+      - name: Update the package lists
+        if: steps.kernel.outputs.cache-hit != 'true' || steps.programs.outputs.cache-hit != 'true'
+        run: sudo apt-get update
+      - name: Build the kernel
+        if: steps.kernel.outputs.cache-hit != 'true'
+        run: scripts/build-linux.sh
+      - name: Keep the kernel
+        if: steps.kernel.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: image/cache/linux/Image
+          key: ${{ steps.kernel.outputs.cache-primary-key }}
+      - name: Build the test programs
+        if: steps.programs.outputs.cache-hit != 'true'
+        run: make programs
+      - name: Keep the test programs
+        if: steps.programs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            image/cache/baremetal
+            image/cache/tests/bin
+          key: ${{ steps.programs.outputs.cache-primary-key }}
+
+      - name: Build the initramfs, the base layers and the page's modules
+        run: |
+          scripts/build-rootfs.sh
+          make layer web
+          npm install --no-save --no-package-lock --ignore-scripts jsdom@29.1.1 fake-indexeddb@6.2.9
+      - name: Test
+        run: |
+          # The Rust tests that need these pass without them.
+          ls image/cache/baremetal/*.bin image/cache/linux/{Image,initramfs.cpio.gz} sdk/subimago{,64,-mt}.wasm
+          test "$(find image/cache/tests/bin -name "*.bin" | wc -l)" -gt 5000
+          make test 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Nothing was skipped
+        run: |
+          grep -E '^(ℹ|#) skipped ' "$RUNNER_TEMP/test.log" # so that a change of format shows
+          ! grep -E '^(ℹ|#) skipped [1-9]|^﹣|# SKIP|^note: skipped' "$RUNNER_TEMP/test.log"
