@@ -337,8 +337,11 @@ impl<B: Bus> Cpu<B> {
         }
     }
 
-    /// One FP or SIMD instruction; `mem`: a structure load or store.
+    /// One FP or SIMD instruction; `mem` 1: a structure load or store, 2: one of `sha_or_pmull`'s.
     pub fn jit_fp(&mut self, inst: u32, mem: u32) {
+        if mem == 2 {
+            return self.sha_or_pmull(inst);
+        }
         if let Err(e) = if mem != 0 { self.exec_simd_mem(inst) } else { self.exec_simd(inst) } {
             self.jit_fault(e);
         }
@@ -602,9 +605,11 @@ const L_C: u32 = 17;
 pub(crate) const L_I: u32 = 18;
 pub(crate) const L_V: u32 = 19;
 pub(crate) const L_W: u32 = 20;
-pub(crate) const L_F64: u32 = 21;
-pub(crate) const L_F32: u32 = 22;
-const L_REGS: u32 = 23;
+pub(crate) const L_Y: u32 = 21;
+pub(crate) const L_Z: u32 = 22;
+pub(crate) const L_F64: u32 = 23;
+pub(crate) const L_F32: u32 = 24;
+const L_REGS: u32 = 25;
 
 struct Target {
     mem64: bool,
@@ -1976,7 +1981,11 @@ impl Gen<'_> {
             }
             K::Sys => self.system(o),
             K::Simd => self.simd_op(o.inst),
-            K::SimdMem => self.fallback(o.inst, true),
+            K::SimdMem => {
+                if !self.v_multiple(o.inst) {
+                    self.fallback(o.inst, true)
+                }
+            }
             K::LdrV | K::StrV | K::LdrVLit | K::LdpV | K::StpV => self.v_mem(o),
             _ => self.step(o, false),
         }
@@ -2263,6 +2272,18 @@ impl Gen<'_> {
         }
     }
 
+    /// Call `Cpu::sha_or_pmull`: no decoding, and it cannot fault.
+    pub fn sha_or_pmull(&mut self, i: u32) {
+        let rd = i & 31;
+        self.store_regs((vbit(i >> 5 & 31) | vbit(i >> 16 & 31) | vbit(rd)) & self.dirty);
+        self.get(L_CPU);
+        self.i32c(i as i32);
+        self.i32c(2);
+        self.call(F_FP);
+        self.reload_v(rd);
+        self.dirty &= !vbit(rd);
+    }
+
     /// Have the interpreter run a SIMD or FP instruction, passing only the registers it names.
     pub fn fallback(&mut self, i: u32, mem: bool) {
         let (rn, rm, rd, ra) = (i >> 5 & 31, i >> 16 & 31, i & 31, i >> 10 & 31);
@@ -2363,6 +2384,90 @@ impl Gen<'_> {
             return;
         }
         self.step(o, false);
+    }
+
+    /// LD1 and ST1 of one to four whole registers; false for the other structure loads and stores.
+    fn v_multiple(&mut self, i: u32) -> bool {
+        let regs = match i >> 12 & 15 {
+            7 => 1,
+            10 => 2,
+            6 => 3,
+            2 => 4,
+            _ => return false,
+        };
+        let (post, load, rm, rn, rt) = (i >> 23 & 1 != 0, i >> 22 & 1 != 0, (i >> 16 & 31) as u8, (i >> 5 & 31) as u8, i & 31);
+        if i >> 24 & 1 != 0 || i >> 21 & 1 != 0 || !post && rm != 0 {
+            return false;
+        }
+        let q = i >> 30 & 1 != 0;
+        let (n, words) = if q { (16, 2) } else { (8, 1) };
+        let temps = [L_V, L_W, L_Y, L_Z];
+        self.xr(rn);
+        self.set(L_VA);
+        self.access(
+            regs * n,
+            !load,
+            false,
+            VOID,
+            |g| {
+                for k in 0..regs {
+                    g.get(L_HP);
+                    if load {
+                        g.simd_mem(if q { 0x00 } else { 0x5d }, (k * n) as usize);
+                        g.set(temps[k as usize]);
+                    } else {
+                        g.vr(rt + k & 31);
+                        g.simd_mem(if q { 0x0b } else { 0x5b }, (k * n) as usize);
+                        if !q {
+                            g.op(0);
+                        }
+                    }
+                }
+            },
+            |g| {
+                for k in 0..regs {
+                    if load {
+                        g.vzero();
+                        g.set(temps[k as usize]);
+                    }
+                    for h in 0..words {
+                        let at = (k * n + 8 * h) as u64;
+                        if load {
+                            g.slow_load(8, at);
+                            g.set(L_A);
+                            g.get(temps[k as usize]);
+                            g.get(L_A);
+                            g.simd(0x1e);
+                            g.op(h as u8);
+                            g.set(temps[k as usize]);
+                        } else {
+                            g.slow_store(8, at, |g| {
+                                g.vr(rt + k & 31);
+                                g.simd(0x1d);
+                                g.op(h as u8);
+                            });
+                        }
+                    }
+                }
+            },
+        );
+        if post {
+            self.get(L_VA);
+            if rm == 31 {
+                self.i64c((regs * n) as u64);
+            } else {
+                self.xr(rm);
+            }
+            self.op(w::I64_ADD);
+            self.put(rn);
+        }
+        if load {
+            for k in 0..regs {
+                self.get(temps[k as usize]);
+                self.vput(rt + k & 31);
+            }
+        }
+        true
     }
 
     /// Loads and stores of SIMD registers.
@@ -2767,7 +2872,7 @@ fn function(g: &Gen) -> Vec<u8> {
     let ptr = if t.mem64 { I64 } else { I32 };
     let mut body = Vec::new();
     // Locals from L_BASE on.
-    let fixed = [I64, ptr, ptr, ptr, ptr, I64, I32, I64, I64, I32, I32, I64, I64, I64, I64, I32, V128, V128, F64, F32];
+    let fixed = [I64, ptr, ptr, ptr, ptr, I64, I32, I64, I64, I32, I32, I64, I64, I64, I64, I32, V128, V128, V128, V128, F64, F32];
     let types: Vec<u8> = fixed.iter().chain(&g.types).copied().collect();
     let mut groups: Vec<(u64, u8)> = Vec::new();
     for ty in types {

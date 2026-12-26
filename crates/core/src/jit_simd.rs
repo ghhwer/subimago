@@ -2,7 +2,7 @@
 //! Everything else, and whatever produces a NaN (the two architectures differ in which one), is
 //! `Cpu::exec_simd`'s, through `Gen::fallback`.
 
-use crate::jit::{w, Gen, L_A, L_F32, L_F64, L_I, L_V, V128, VOID};
+use crate::jit::{w, Gen, L_A, L_F32, L_F64, L_I, L_V, L_W, L_Y, L_Z, V128, VOID};
 use crate::op::{ZR, ZW};
 use crate::simd::expand_imm;
 use crate::softfp;
@@ -18,6 +18,20 @@ pub(crate) fn writes_x(i: u32) -> bool {
 }
 
 const ONES: u64 = u64::MAX;
+
+/// For `aes_substitute`: into the field's other form by low and high nibble, and out of it with the substitution's last step.
+const ENCRYPT: [[u64; 2]; 4] = [
+    [0xc2b2e8985a2a7000, 0xcabae09052227808],
+    [0x4c01307d317c4d00, 0xcd80b1fcb0fdcc81],
+    [0xd0d26d176fbdc700, 0x15aabf7ac502a878],
+    [0xcfe474a55fbb6a00, 0x8e1e90d1412b35fa],
+];
+const DECRYPT: [[u64; 2]; 4] = [
+    [0x0f505b040b545f00, 0x154a411e114e451a],
+    [0x86e383e660056500, 0x12771772f491f194],
+    [0x1387ea537ef94000, 0xc7aa6db9d4943e2d],
+    [0x12d7560f93441d00, 0xca4b8159d8c58e9c],
+];
 
 impl Gen<'_> {
     /// Push the low lane as a scalar.
@@ -79,11 +93,237 @@ impl Gen<'_> {
         let done = if i >> 28 & 1 != 0 && i >> 30 & 1 == 0 {
             i >> 24 & 1 == 0 && i >> 21 & 1 != 0 && i >> 29 & 3 == 0 && self.scalar(i)
         } else {
-            i >> 31 == 0 && self.vector(i)
+            i >> 31 == 0 && (self.crypto(i) || self.vector(i))
         };
         if !done {
             self.fallback(i, false);
         }
+    }
+
+    /// AES, SHA-1, SHA-256 and PMULL of 64 bits; false for anything else.
+    fn crypto(&mut self, i: u32) -> bool {
+        let (n, m, d) = (i >> 5 & 31, i >> 16 & 31, i & 31);
+        if matches!(i >> 21, 0x077 | 0x277) && i >> 10 & 63 == 0x38 || i >> 21 == 0x2f0 && i >> 10 & 0x23 == 0 && matches!(i >> 12 & 7, 0 | 1 | 2 | 4 | 5) {
+            self.sha_or_pmull(i);
+            return true;
+        }
+        match i & !0x3ff {
+            0x4e28_4800 | 0x4e28_5800 => {
+                let inverse = i >> 12 & 1 != 0;
+                self.vr(d);
+                self.vr(n);
+                self.simd(0x51);
+                self.set(L_V);
+                self.get(L_V);
+                self.get(L_V);
+                self.shuffle(|b| b * if inverse { 13 } else { 5 } & 15);
+                self.aes_substitute(if inverse { &DECRYPT } else { &ENCRYPT }, inverse);
+            }
+            0x4e28_6800 => {
+                self.vr(n);
+                self.set(L_V);
+                self.aes_mix();
+            }
+            0x4e28_7800 => {
+                // The inverse is the forward mix of x ^ 4 (x ^ x rotated by 16).
+                self.vr(n);
+                self.vr(n);
+                self.vr(n);
+                self.vr(n);
+                self.shuffle(|b| b ^ 2);
+                self.simd(0x51);
+                self.aes_double();
+                self.aes_double();
+                self.simd(0x51);
+                self.set(L_V);
+                self.aes_mix();
+            }
+            0x5e28_0800 => {
+                // sha1h
+                self.vzero();
+                self.vr(n);
+                self.simd(0x1b);
+                self.op(0);
+                self.i32c(30);
+                self.op(0x77); // i32.rotl
+                self.simd(0x1c);
+                self.op(0);
+            }
+            0x5e28_1800 => {
+                // sha1su1
+                self.vr(d);
+                self.vr(n);
+                self.vzero();
+                self.shuffle(|b| b + 4);
+                self.simd(0x51);
+                self.set(L_V);
+                self.rotated_right(31);
+                self.set(L_V);
+                self.get(L_V);
+                self.vzero();
+                self.rotated_right(31);
+                self.shuffle(|b| if b < 12 { b } else { b + 4 });
+                self.simd(0x51);
+            }
+            0x5e28_2800 => {
+                // sha256su0
+                self.vr(d);
+                self.vr(n);
+                self.shuffle(|b| b + 4);
+                self.set(L_V);
+                self.sha256_sigma(7, 18, 3);
+                self.vr(d);
+                self.simd(0xae);
+            }
+            _ => match i & 0xffe0_fc00 {
+                0x5e00_3000 => {
+                    // sha1su0
+                    self.vr(d);
+                    self.vr(n);
+                    self.shuffle(|b| b + 8);
+                    self.vr(d);
+                    self.simd(0x51);
+                    self.vr(m);
+                    self.simd(0x51);
+                }
+                0x5e00_6000 => {
+                    // sha256su1: the upper two words need the lower two.
+                    self.vr(n);
+                    self.vr(m);
+                    self.shuffle(|b| b + 4);
+                    self.vr(d);
+                    self.simd(0xae);
+                    self.vr(m);
+                    self.vzero();
+                    self.shuffle(|b| b + 8);
+                    self.set(L_V);
+                    self.sha256_sigma(17, 19, 10);
+                    self.simd(0xae);
+                    self.set(L_W);
+                    self.vzero();
+                    self.get(L_W);
+                    self.shuffle(|b| b + 8);
+                    self.set(L_V);
+                    self.sha256_sigma(17, 19, 10);
+                    self.get(L_W);
+                    self.simd(0xae);
+                }
+                _ => return false,
+            },
+        }
+        self.vput(d);
+        true
+    }
+
+    /// Substitute the bytes of the vector on the stack without a table in memory: inversion in AES's field, in nibbles
+    /// (Hamburg, "Accelerating AES with Vector Permute Instructions").
+    fn aes_substitute(&mut self, t: &[[u64; 2]; 4], inverse: bool) {
+        const INV: [u64; 2] = [0x0e05060f0d080180, 0x040703090a0b0c02];
+        const INV_A: [u64; 2] = [0x01040a060f0b0780, 0x030d0e0c02050809];
+        let split = |g: &mut Self, high: bool| {
+            g.get(L_V);
+            if high {
+                g.i32c(4);
+                g.simd(0x6d);
+            } else {
+                g.vconst(0x0f0f_0f0f_0f0f_0f0f, 0x0f0f_0f0f_0f0f_0f0f);
+                g.simd(0x4e);
+            }
+        };
+        let affine = |g: &mut Self| {
+            g.vconst(0x6363_6363_6363_6363, 0x6363_6363_6363_6363);
+            g.simd(0x51);
+        };
+        if inverse {
+            affine(self);
+        }
+        self.set(L_V);
+        self.vconst(t[0][0], t[0][1]);
+        split(self, false);
+        self.simd(0x0e);
+        self.vconst(t[1][0], t[1][1]);
+        split(self, true);
+        self.simd(0x0e);
+        self.simd(0x51);
+        self.set(L_V);
+        split(self, false);
+        self.set(L_W);
+        split(self, true);
+        self.set(L_Y);
+        self.vconst(INV_A[0], INV_A[1]);
+        self.get(L_W);
+        self.simd(0x0e);
+        self.set(L_Z);
+        self.get(L_W);
+        self.get(L_Y);
+        self.simd(0x51);
+        self.set(L_W);
+        for (out, a, b) in [(t[2], L_Y, L_W), (t[3], L_W, L_Y)] {
+            self.vconst(out[0], out[1]);
+            self.vconst(INV[0], INV[1]);
+            self.vconst(INV[0], INV[1]);
+            self.get(a);
+            self.simd(0x0e);
+            self.get(L_Z);
+            self.simd(0x51);
+            self.simd(0x0e);
+            self.get(b);
+            self.simd(0x51);
+            self.simd(0x0e);
+        }
+        self.simd(0x51);
+        if !inverse {
+            affine(self);
+        }
+    }
+
+    /// Every byte of the vector on the stack times 2 in AES's field.
+    fn aes_double(&mut self) {
+        self.set(L_Y);
+        self.get(L_Y);
+        self.i32c(1);
+        self.simd(0x6b);
+        self.get(L_Y);
+        self.i32c(7);
+        self.simd(0x6c);
+        self.vconst(0x1b1b_1b1b_1b1b_1b1b, 0x1b1b_1b1b_1b1b_1b1b);
+        self.simd(0x4e);
+        self.simd(0x51);
+    }
+
+    /// Mix the columns of `L_V`.
+    fn aes_mix(&mut self) {
+        self.get(L_V);
+        self.aes_double();
+        self.set(L_W);
+        self.get(L_W);
+        for (l, by) in [(L_W, 1), (L_V, 1), (L_V, 2), (L_V, 3)] {
+            self.get(l);
+            self.get(l);
+            self.shuffle(|b| b & !3 | b + by & 3);
+            self.simd(0x51);
+        }
+    }
+
+    /// Push the words of `L_V` rotated right by `n` bits.
+    fn rotated_right(&mut self, n: i32) {
+        self.get(L_V);
+        self.i32c(n);
+        self.simd(0xad);
+        self.get(L_V);
+        self.i32c(32 - n);
+        self.simd(0xab);
+        self.simd(0x50);
+    }
+
+    fn sha256_sigma(&mut self, a: i32, b: i32, shift: i32) {
+        self.rotated_right(a);
+        self.rotated_right(b);
+        self.simd(0x51);
+        self.get(L_V);
+        self.i32c(shift);
+        self.simd(0xad);
+        self.simd(0x51);
     }
 
     fn scalar(&mut self, i: u32) -> bool {

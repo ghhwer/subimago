@@ -1,4 +1,4 @@
-//! Subimago's AArch64 core: EL0 and EL1 of ARMv8.0 with Advanced SIMD, plus LSE atomics and CRC32.
+//! Subimago's AArch64 core: EL0 and EL1 of ARMv8.0 with Advanced SIMD, plus LSE atomics, CRC32, AES, SHA-1 and SHA-256.
 //! No I/O and no dependencies.
 //!
 //! The core only knows about a [`Bus`]. RAM, the interrupt controller and the devices live outside.
@@ -6,6 +6,7 @@
 
 mod bus;
 mod cpu;
+mod crypto;
 mod exec;
 mod jit;
 mod jit_simd;
