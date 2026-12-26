@@ -4,7 +4,7 @@ NODE  ?= node
 RELAY_ARGS ?=
 
 
-.PHONY: help build wasm web web-threads serve test-web test-threads bench test test-rust test-relay baremetal programs linux layer boot relay check fmt clean distclean
+.PHONY: help build wasm web web-threads serve test-web test-threads bench test test-rust test-relay baremetal programs linux layer boot relay check fmt clean distclean FORCE
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z_-]+:.*## /{printf "  \033[1m%-12s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -66,6 +66,11 @@ linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initra
 
 layer: ## Package the guest userland as a content-addressed base layer + the 9p-root initramfs (needs `make linux`)
 	scripts/build-layer.sh
+
+# Deleting a layer from the store leaves its .digest behind, which would pass for built: build it again then.
+layer-gone = $(shell d=$$(cat $(1)) && [ -f image/cache/linux/store/$$d ] || echo yes)
+$(foreach f,$(wildcard image/cache/linux/python.digest image/cache/linux/node.digest),$(if $(call layer-gone,$(f)),$(eval $(f): FORCE)))
+FORCE:
 
 image/cache/linux/%.digest: recipes/example_%.recipe
 	$(CARGO) run --release -p subimago-cli -- build $< > $@.tmp && mv $@.tmp $@

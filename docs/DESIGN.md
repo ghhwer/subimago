@@ -28,7 +28,7 @@ network" needs a relay somewhere. Decisions:
 
 1. **virtio-net in the guest, userspace gateway in the WASM.** The guest gets
    a NIC, DHCP lease and a DNS server, all answered by our Rust netstack
-   (`smoltcp` is the candidate). The gateway terminates the guest's TCP
+   (built on `smoltcp`). The gateway terminates the guest's TCP
    connections and UDP flows itself, so no raw frames ever leave the sandbox.
 2. **The gateway talks to the outside through a `Transport` trait**, not a
    concrete socket API. One method set: open stream (host, port), send,

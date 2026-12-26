@@ -29,6 +29,8 @@ Working:
   can be committed as a new layer. See [docs/STORAGE.md](docs/STORAGE.md).
 - **Speed**: a block-cached interpreter and a WebAssembly JIT for the page. The CLI only interprets. See
   [docs/DESIGN.md](docs/DESIGN.md#execution-engine) for measurements and limits.
+- **Python and Node** run unmodified from Alpine's packages, `npm` included: see the two example
+  [recipes](#building-layers-from-a-recipe).
 - **64-bit build** (memory64) for more than 4 GiB of guest RAM.
 - **Side panels** while a machine runs (toggled from the right edge): what it has changed on disk, and live CPU time, JIT, cache, memory and disk streaming figures.
 - **Networking** (opt-in): DHCP, DNS, outbound TCP and UDP, and ping through a relay, so `apk`, `wget`
@@ -56,7 +58,8 @@ make serve       # http://127.0.0.1:8000, with networking
 address to visit: the web server forwards `/relay/` to the relay. On the **Machine** view,
 select what to boot (the Alpine userland, a busybox-only hello, or a state saved on one of them), then press
 **Boot Linux**. The page finds the relay by itself and shows **services ok**. Clear the **relay**
-field under **Boot options** to boot a guest with no network.
+field under **Boot options** to boot a guest with no network. The environment variable `PORT` changes the
+page's port, and `RELAY_ARGS` passes options to the relay (see [networking](#networking)).
 
 Everything the page offers to boot comes from the server (`GET /catalog`): kernels (`Image*` in
 `image/cache/linux/`) and base layers. The page always boots them through
@@ -70,7 +73,7 @@ not offer it. It is still used by:
 
 - `make boot`, to boot in your terminal;
 - `tests/web-wasm.test.mjs` and the JIT lock-step test (`tests/jit.test.mjs`), which boot Linux
-  without the filesystem involved, so a failure points at the CPU or the JIT. `PORT` and `RELAY_ARGS` adjust it.
+  without the filesystem involved, so a failure points at the CPU or the JIT.
 
 The guest builds can also be run on their own:
 

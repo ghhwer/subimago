@@ -1,7 +1,7 @@
 # Working on Subimago
 
 Read [README.md](README.md) for what this is and how to build it,
-[docs/DESIGN.md](docs/DESIGN.md) for architecture and phases,
+[docs/DESIGN.md](docs/DESIGN.md) for the architecture,
 [docs/STORAGE.md](docs/STORAGE.md) and [docs/RELAY.md](docs/RELAY.md) for the
 filesystem and the relay.
 
