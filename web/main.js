@@ -1,8 +1,8 @@
 import {
-  Machine, Store, paramsOf, hasMemory64, fmtBytes, compatibleStack, keptLayers, dropLayers, savedSecrets, saveSecret, deleteSecret, secretFromFile,
+  Machine, LayerServer, paramsOf, hasMemory64, fmtBytes, compatibleStack, keptLayers, dropLayers, savedSecrets, saveSecret, deleteSecret, secretFromFile,
 } from '../sdk/index.js';
 import './stack-panel.js';
-import './catalog-panel.js';
+import './layers-panel.js';
 import './secrets-panel.js';
 import './changes-panel.js';
 import './telemetry-panel.js';
@@ -10,9 +10,9 @@ import { Terminals } from './terminals.js';
 
 const $ = (id) => document.getElementById(id);
 const terminals = new Terminals($('terms'), $('panes'));
-// The views: the machine (set up before boot, a console after), the catalog, and secrets.
+// The views: the machine (set up before boot, a console after), the layers, and secrets.
 function showView(name) {
-  for (const v of ['machine', 'catalog', 'secrets']) {
+  for (const v of ['machine', 'layers', 'secrets']) {
     $(`view-${v}`).classList.toggle('active', v === name);
     $(`tab-${v}`).setAttribute('aria-selected', String(v === name));
   }
@@ -22,17 +22,17 @@ function showScreen(name) {
   if (name === 'console') { terminals.fit(); terminals.focus(); }
 }
 $('tab-machine').onclick = () => showView('machine');
-$('tab-catalog').onclick = () => { refreshKept(); showView('catalog'); };
+$('tab-layers').onclick = () => { refreshKept(); showView('layers'); };
 $('tab-secrets').onclick = () => { loadSecrets(); showView('secrets'); };
 addEventListener('resize', () => terminals.fit());
 // Its room also changes without the window: the strip below wraps as chips are added.
 if (globalThis.ResizeObserver) new ResizeObserver(() => terminals.fit()).observe($('panes'));
 
 const app = document.querySelector('main'); // every panel's events end up here
-const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes'), secretsView = $('secrets');
+const builder = $('picker'), runningView = $('running'), layersView = $('layers'), changesView = $('changes'), secretsView = $('secrets');
 const HEX = /^[0-9a-f]{64}$/;
 const options = new URLSearchParams(location.search); // ?wasm64, ?nojit, ?nothreads, ?netprivate
-const store = new Store(); // the server this page came from (scripts/serve.py), see docs/STORAGE.md
+const server = new LayerServer(); // the server this page came from (scripts/serve.py), see docs/STORAGE.md
 
 let machine = null;
 let known = [];        // blobs the page already sent to the store this session (a commit only returns new ones)
@@ -181,30 +181,30 @@ async function checkRelay() {
 $('relay').onchange = $('relaytoken').onchange = checkRelay;
 
 // ---- health: the machine depends on several services; one indicator says whether they are all there ----
-const SERVICES = [['catalogstate', 'catalog'], ['storestate', 'layer store'], ['relaystate', 'relay']];
+const SERVICES = [['bootablestate', 'kernels and bases'], ['storestate', 'layer store'], ['relaystate', 'relay']];
 function setService(id, text, state, title = '') {
   const el = $(id);
   el.className = `chip ${state}`;
   el.textContent = text;
   el.title = title;
-  // Without the catalog or the store nothing boots; without the relay a machine only loses its network.
+  // Without a kernel, a base or the store nothing boots; without the relay a machine only loses its network.
   const failed = (ids) => SERVICES.filter(([s]) => ids.includes(s) && $(s).classList.contains('bad')).map(([, name]) => name);
-  const down = failed(['catalogstate', 'storestate']), degraded = failed(['relaystate']);
-  const waiting = ['catalogstate', 'storestate'].some((s) => $(s).textContent === 'checking');
+  const down = failed(['bootablestate', 'storestate']), degraded = failed(['relaystate']);
+  const waiting = ['bootablestate', 'storestate'].some((s) => $(s).textContent === 'checking');
   const sum = $('healthsummary');
   sum.className = `chip ${down.length ? 'bad' : degraded.length ? 'off' : waiting ? '' : 'on'}`;
   sum.textContent = down.length ? `services down: ${down.join(', ')}` : degraded.length ? `degraded: ${degraded.join(', ')}` : waiting ? 'checking services' : 'services ok';
 }
 async function checkServices() {
   try {
-    const r = await fetch('catalog');
-    setService('catalogstate', r.ok ? 'up' : `error ${r.status}`, r.ok ? 'on' : 'bad');
+    const r = await fetch('bootable');
+    setService('bootablestate', r.ok ? 'up' : `error ${r.status}`, r.ok ? 'on' : 'bad');
   } catch {
-    setService('catalogstate', 'unreachable', 'bad');
+    setService('bootablestate', 'unreachable', 'bad');
   }
   // Ask for a blob a boot needs, so this checks that the store serves data, not just that it answers.
   try {
-    const r = await fetch(baseDigest ? store.blobUrl(baseDigest) : 'layers', { method: baseDigest ? 'HEAD' : 'GET' });
+    const r = await fetch(baseDigest ? server.blobUrl(baseDigest) : 'layers', { method: baseDigest ? 'HEAD' : 'GET' });
     setService('storestate', r.ok ? 'up' : r.status === 404 ? 'base layer missing' : `error ${r.status}`, r.ok ? 'on' : 'bad');
   } catch {
     setService('storestate', 'unreachable', 'bad');
@@ -222,14 +222,14 @@ async function relayConfig() {
   return url ? { url, token: $('relaytoken').value || undefined, allowPrivate: options.has('netprivate') } : null;
 }
 
-// ---- the catalog: what the backend offers to boot. The page adds nothing of its own. ----
-let catalog = { kernels: [], initramfs: null, bases: [] };
+// ---- what the server offers to boot. The page adds nothing of its own. ----
+let bootable = { kernels: [], initramfs: null, bases: [] };
 const KERNEL = 'subimago.kernel';
 const size = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MiB` : `${Math.round(n / 1024)} KiB`);
 
-/** List the kernels, keeping the user's choice while the backend still offers it. */
+/** List the kernels, keeping the user's choice while the server still offers it. */
 function fillKernels() {
-  const list = catalog.kernels;
+  const list = bootable.kernels;
   $('kernel').replaceChildren(...list.map((k) => {
     const o = document.createElement('option');
     o.value = k.id;
@@ -241,11 +241,11 @@ function fillKernels() {
 }
 $('kernel').onchange = () => localStorage.setItem(KERNEL, $('kernel').value);
 
-async function loadCatalog() {
-  catalog = await store.catalog();
-  bases = catalog.bases.filter((b) => HEX.test(b.digest)).map((b) => ({ ...b, key: b.id === 'alpine' ? 'subimago.layers' : `subimago.layers.${b.id}` }));
+async function loadBootable() {
+  bootable = await server.bootable();
+  bases = bootable.bases.filter((b) => HEX.test(b.digest)).map((b) => ({ ...b, key: b.id === 'alpine' ? 'subimago.layers' : `subimago.layers.${b.id}` }));
   fillKernels();
-  catalogView.kernels = catalog.kernels;
+  layersView.kernels = bootable.kernels;
   // The same base keeps the stack on screen (which may hold a layer that is not uploaded yet).
   const same = bases.find((b) => b.id === chosen?.id);
   if (!same) return selectBase(localStorage.getItem(BASE));
@@ -254,16 +254,16 @@ async function loadCatalog() {
   renderBases();
 }
 function renderBases() {
-  builder.bases = runningView.bases = catalogView.bases = bases;
+  builder.bases = runningView.bases = layersView.bases = bases;
 }
 
 // ---- the layer stack: what is in it, and whether it can be trusted ----
 //
-// Rule: a layer is usable only if its own manifest is intact AND everything below it is usable (Store.inspect).
+// Rule: a layer is usable only if its own manifest is intact AND everything below it is usable (LayerServer.inspect).
 
 // The base is the bottom layer of a stack. The backend says which exist; each keeps its own stack on top.
 const BASE = 'subimago.base';
-let bases = [];        // from the catalog
+let bases = [];        // from the server
 let chosen = null;     // the one selected
 let baseDigest = null;
 let extra = [];
@@ -272,9 +272,9 @@ let committedHere = new Set(); // layers committed in this page (shown as such)
 let lastStatus = null; // previous status report from the machine, for the current speed
 let booted = [];       // [base, ...layers] the running guest has active
 let ran = [];          // the same, kept after it stops so the console still says what it was
-let info = null;       // the stack on screen, from Store.inspect
+let info = null;       // the stack on screen, from LayerServer.inspect
 let listing = [];      // what the store holds, with each layer's dependencies
-let dataBad = new Map(); // chunk digest -> 'missing' | 'corrupt' (kept up to date by Store.inspect, and "Verify all data")
+let dataBad = new Map(); // chunk digest -> 'missing' | 'corrupt' (kept up to date by LayerServer.inspect, and "Verify all data")
 let pending = null;    // a committed layer that has not reached the store yet
 let refreshing = Promise.resolve();
 
@@ -296,7 +296,7 @@ function refreshStack() {
 async function doRefresh() {
   if (!baseDigest) { info = null; return renderPanel(); }
   const digests = [baseDigest, ...extra];
-  const now = await store.inspect(digests, { bad: dataBad });
+  const now = await server.inspect(digests, { bad: dataBad });
   // Another stack may have been picked while this waited.
   if (digests.join() !== [baseDigest, ...extra].join()) return doRefresh();
   info = now;
@@ -384,25 +384,25 @@ let caching = null; // AbortController while layers are being copied
 
 async function refreshKept() {
   const layers = await keptLayers();
-  catalogView.kept = layers;
+  layersView.kept = layers;
   builder.kept = runningView.kept = new Set(layers.filter((l) => l.complete).map((l) => l.digest));
 }
 
 app.addEventListener('cache-add', async ({ detail: { digest } }) => {
   if (caching) return;
   caching = new AbortController();
-  catalogView.caching = { done: 0, total: 0 };
+  layersView.caching = { done: 0, total: 0 };
   try {
     navigator.storage?.persist?.().catch(() => {}); // or the browser may drop it when space is short
     const chain = listing.find((l) => l.digest === digest)?.chain ?? [];
-    await store.keep([...chain, digest], { signal: caching.signal, progress: (done, total) => { catalogView.caching = { done, total }; } });
+    await server.keep([...chain, digest], { signal: caching.signal, progress: (done, total) => { layersView.caching = { done, total }; } });
     setStatus(`cached layer ${digest.slice(0, 12)}… in this browser`);
   } catch (e) {
     setStatus(caching.signal.aborted ? 'caching cancelled: what arrived is kept' : `not cached: ${e.message}`, !caching.signal.aborted);
   }
   caching = null;
   await refreshKept();
-  catalogView.caching = null;
+  layersView.caching = null;
 });
 app.addEventListener('cache-cancel', () => caching?.abort());
 
@@ -417,7 +417,7 @@ app.addEventListener('cache-clear', () => { if (confirm('Remove every layer cach
 function renderPanel(notice) {
   renderParams();
   if (notice !== undefined) builder.notice = runningView.notice = notice;
-  catalogView.booted = running ? [...booted] : [];
+  layersView.booted = running ? [...booted] : [];
   const layers = (info?.report.layers ?? []).map((l, i) => ({
     ...l,
     role: i === 0 ? 'base' : committedHere.has(l.digest) ? 'session' : 'layer',
@@ -430,13 +430,13 @@ function renderPanel(notice) {
 }
 
 async function refreshKnown() {
-  store.unused().catch(() => null).then((v) => { catalogView.unused = v; }); // looks at every blob: nothing waits for it
-  const list = await store.layers().catch(() => []); // shown as empty
-  builder.known = runningView.known = catalogView.store = listing = list;
+  server.unused().catch(() => null).then((v) => { layersView.unused = v; }); // looks at every blob: nothing waits for it
+  const list = await server.layers().catch(() => []); // shown as empty
+  builder.known = runningView.known = layersView.layers = listing = list;
 }
 
-catalogView.fetchBlob = async (d) => {
-  const r = await store.get(d);
+layersView.fetchBlob = async (d) => {
+  const r = await server.get(d);
   if (r.status !== 'ok') throw new Error(r.status === 'corrupt' ? 'data failed verification' : 'data is not in the store');
   return r.bytes;
 };
@@ -487,7 +487,7 @@ app.addEventListener('layer-delete', async ({ detail: { digest } }) => {
   const called = listing.find((l) => l.digest === digest)?.names?.join(', ');
   if (!confirm(`Delete layer ${called ? `${called} (${digest.slice(0, 12)}…)` : `${digest.slice(0, 12)}…`} from the store?\n\nThis cannot be undone. Layers committed on top of it keep their own files but may depend on what it added.`)) return;
   try {
-    const reply = await store.remove(digest);
+    const reply = await server.remove(digest);
     dataBad.clear();
     await dropLayers([digest]).catch(() => {}); // the copy here goes too
     await refreshKept();
@@ -507,8 +507,8 @@ app.addEventListener('layer-name', async ({ detail: { digest } }) => {
   try {
     const other = name && listing.find((l) => l.digest !== digest && l.names?.includes(name));
     if (other && !confirm(`${name} is layer ${other.digest.slice(0, 12)}… now. Move the name to ${digest.slice(0, 12)}…?`)) return;
-    if (name) await store.setName(name, digest);
-    if (old) await store.removeName(old);
+    if (name) await server.setName(name, digest);
+    if (old) await server.removeName(old);
     setStatus(name ? `layer ${digest.slice(0, 12)}… is now ${name}` : `layer ${digest.slice(0, 12)}… has no name now`);
   } catch (e) {
     setStatus(`could not name the layer: ${e.message}`, true);
@@ -520,7 +520,7 @@ app.addEventListener('refresh-known', refreshKnown);
 
 app.addEventListener('prune', async () => {
   try {
-    const reply = await store.prune();
+    const reply = await server.prune();
     setStatus(`removed ${reply.blobs} unused blobs (${fmtBytes(reply.bytes)})`);
   } catch (e) {
     setStatus(`could not clean up: ${e.message}`, true);
@@ -538,7 +538,7 @@ app.addEventListener('verify-data', async () => {
   if (!info?.readable[0]) return setStatus('there is no valid base layer to verify', true);
   // Judge by the manifests, not by earlier data results, so a damaged chunk that was repaired can be re-checked.
   const chunks = [...new Set(info.readable.flatMap((p) => (p ? p.entries.flatMap((e) => e.chunks.map((c) => c.digest)) : [])))];
-  const found = await store.verify(chunks, {
+  const found = await server.verify(chunks, {
     progress: (done, total) => { if (done % 10 === 0 || done === total) builder.notice = { kind: 'info', text: `verifying data: ${done} / ${total} chunks…` }; },
   });
   for (const d of chunks) if (found.has(d)) dataBad.set(d, found.get(d)); else dataBad.delete(d);
@@ -552,7 +552,7 @@ app.addEventListener('verify-data', async () => {
 async function finishCommit(digest, blobs) {
   setStatus('uploading the layer…');
   try {
-    await store.upload({ digest, blobs }, { progress: (done, total) => setStatus(`uploading the layer: ${fmtBytes(done)} of ${fmtBytes(total)}`) });
+    await server.upload({ digest, blobs }, { progress: (done, total) => setStatus(`uploading the layer: ${fmtBytes(done)} of ${fmtBytes(total)}`) });
   } catch (e) {
     pending = { digest, blobs };
     if (!extra.includes(digest)) extra.push(digest); // so it shows up, flagged as not uploaded
@@ -650,11 +650,11 @@ function stop() {
 }
 
 function machineOptions() {
-  const kernel = catalog.kernels.find((k) => k.id === $('kernel').value);
+  const kernel = bootable.kernels.find((k) => k.id === $('kernel').value);
   if (!kernel) throw new Error('the server offers no kernel. Run `make linux` there.');
-  if (!catalog.initramfs) throw new Error('the server offers no initramfs. Run `make layer` there.');
+  if (!bootable.initramfs) throw new Error('the server offers no initramfs. Run `make layer` there.');
   return {
-    store, kernel: kernel.url, initramfs: catalog.initramfs.url, cores: +$('cores').value, memoryMib: +$('ram').value, cmdline: $('cmdline').value, loadAhead: $('load').value === 'ahead',
+    server, kernel: kernel.url, initramfs: bootable.initramfs.url, cores: +$('cores').value, memoryMib: +$('ram').value, cmdline: $('cmdline').value, loadAhead: $('load').value === 'ahead',
     jit: !options.has('nojit'), wide: options.has('wasm64'), threads: !options.has('nothreads'),
   };
 }
@@ -662,7 +662,7 @@ function machineOptions() {
 $('boot').onclick = async () => {
   try {
     setStatus('loading…');
-    await loadCatalog();
+    await loadBootable();
     await refreshStack();
     if (!baseDigest) return setStatus('the server offers no base layer. Run `make layer` there.', true);
     // Never boot a stack that is not entirely valid: a bad layer would otherwise surface as odd guest errors.
@@ -671,7 +671,7 @@ $('boot').onclick = async () => {
       return setStatus(`the layer stack is not valid${bad ? `: layer ${bad.index} is ${bad.status}` : ''}. Fix or remove it in the stack.`, true);
     }
     const misfit = info.report.layers.find((l) => l.builtOn === false);
-    if (misfit) return setStatus(`layer ${misfit.index} was built on a different stack: pick a saved state, or remove it`, true);
+    if (misfit) return setStatus(`layer ${misfit.index} was built on a different stack: pick another layer, or remove it`, true);
     await loadSecrets(); // another tab may have changed them
     const needed = neededParams();
     const missing = needed.filter((n) => !hasSecret(n));
@@ -696,9 +696,9 @@ $('again').onclick = () => showScreen('setup');
 // ---- start: ask the backend what there is, and validate the stack so it can be explored before booting ----
 (async () => {
   try {
-    await loadCatalog();
+    await loadBootable();
   } catch (e) {
-    setStatus(`the server has no catalog (${e.message})`, true);
+    setStatus(`the server does not say what can be booted (${e.message})`, true);
   }
   await loadSecrets();
   await refreshStack();

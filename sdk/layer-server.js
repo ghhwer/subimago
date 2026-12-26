@@ -1,4 +1,4 @@
-// A layer store over HTTP (docs/STORAGE.md; the dev one is scripts/serve.py). It is not trusted: what it sends is
+// A server that has layers (docs/STORAGE.md; the dev one is scripts/serve.py). It is not trusted: what it sends is
 // checked against its digest, and copies kept in this browser are used first.
 import { applyDataChecks, parseManifest, sha256hex } from './layers.js';
 import { keepLayers, keptBlobs, keptDigests } from './local.js';
@@ -10,7 +10,7 @@ const dec = new TextDecoder();
 /** The names of the secrets these parsed manifests ask for, sorted. */
 export const paramsOf = (parsed) => [...new Set(parsed.flatMap((p) => p?.params ?? []))].sort();
 
-export class Store {
+export class LayerServer {
   /** `url`: what blob/, layers, have and the others are under. A relative one is relative to the page. */
   constructor(url = '') {
     this.url = url && !url.endsWith('/') ? `${url}/` : url;
@@ -26,7 +26,7 @@ export class Store {
   }
 
   /** What can be booted: { kernels, initramfs, bases }. */
-  catalog() { return this.#json('catalog'); }
+  bootable() { return this.#json('bootable'); }
   /** The layers it holds, each with the stack it was built on (`chain`) and what it is called there (`names`). */
   layers() { return this.#json('layers'); }
   /** Delete a layer, and the data nothing else uses. */
@@ -45,7 +45,7 @@ export class Store {
   }
 
   /** A blob: { status: 'ok' | 'missing' | 'corrupt', bytes? }. A damaged or swapped one is reported, never returned.
-   *  A good copy in this browser saves the download; `fresh` asks the store all the same. */
+   *  A good copy in this browser saves the download; `fresh` asks the server all the same. */
   async get(digest, { fresh = false } = {}) {
     const copy = fresh ? null : (await keptBlobs([digest])).get(digest);
     if (copy && (await sha256hex(copy)) === digest) return { status: 'ok', bytes: copy };
@@ -56,7 +56,7 @@ export class Store {
     return (await sha256hex(bytes)) === digest ? { status: 'ok', bytes } : { status: 'corrupt' };
   }
 
-  /** Download these blobs from the store and check them. Returns Map(digest -> 'missing' | 'corrupt') of the bad ones. */
+  /** Download these blobs from the server and check them. Returns Map(digest -> 'missing' | 'corrupt') of the bad ones. */
   async verify(digests, { progress = () => {} } = {}) {
     const bad = new Map();
     let done = 0;
@@ -68,7 +68,7 @@ export class Store {
     return bad;
   }
 
-  /** Save a layer: { digest, blobs: [{ digest, bytes }] }, the manifest among the blobs. Sends only what the store lacks. */
+  /** Save a layer: { digest, blobs: [{ digest, bytes }] }, the manifest among the blobs. Sends only what the server lacks. */
   upload({ digest, blobs }, { progress, signal } = {}) {
     return uploadLayer({ url: this.url, digest, blobs, missing: (d) => this.missing(d), progress, signal });
   }

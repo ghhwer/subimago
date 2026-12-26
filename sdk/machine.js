@@ -1,7 +1,7 @@
 // A running machine, in a Worker of its own (worker.js, which has the protocol).
 import { fetchBytes, pickBuild } from './builds.js';
 import { Guest } from './guest.js';
-import { paramsOf } from './store.js';
+import { paramsOf } from './layer-server.js';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder('latin1');
@@ -21,8 +21,8 @@ export class Machine {
    * then miss nothing.
    *
    * @param {object} o
-   * @param {import('./store.js').Store} o.store where the layers' data comes from
-   * @param {object} o.stack from store.inspect() or store.readStack()
+   * @param {import('./layer-server.js').LayerServer} o.server where the layers' data comes from
+   * @param {object} o.stack from server.inspect() or server.readStack()
    * @param {string | URL | ArrayBuffer | Uint8Array} o.kernel
    * @param {string | URL | ArrayBuffer | Uint8Array} o.initramfs the one that mounts the layers
    * @param {string} [o.cmdline]
@@ -37,7 +37,7 @@ export class Machine {
    * @param {boolean} [o.wide] see pickBuild()
    * @param {boolean} [o.threads] see pickBuild()
    */
-  static async boot({ store, stack, kernel, initramfs, cmdline = CMDLINE, memoryMib = 256, spaceMib = 0, cores = 1, secrets = {}, relay = null, draft = null, loadAhead = true, jit = true, wide = false, threads = true }) {
+  static async boot({ server, stack, kernel, initramfs, cmdline = CMDLINE, memoryMib = 256, spaceMib = 0, cores = 1, secrets = {}, relay = null, draft = null, loadAhead = true, jit = true, wide = false, threads = true }) {
     // A bad layer would otherwise surface as odd errors in the guest.
     const broken = stack.report?.layers.find((l) => !l.usable);
     if (broken || stack.report?.error) throw new Error(`the layer stack is not valid: ${broken ? `layer ${broken.index} is ${broken.status}` : stack.report.error}`);
@@ -45,15 +45,15 @@ export class Machine {
     const lacking = needed.filter((n) => !secrets[n]?.length);
     if (lacking.length) throw new Error(`the stack needs a value for ${lacking.join(', ')}`);
     // Templates are completed when the disk is attached, so unlike other files their data has to be there by then.
-    const data = await store.templateData(stack.parsed);
+    const data = await server.templateData(stack.parsed);
     const transfer = [];
-    const image = async (from) => {
+    const load = async (from) => {
       if (typeof from !== 'string' && !(from instanceof URL)) return from;
       const bytes = await fetchBytes(from);
       transfer.push(bytes);
       return bytes;
     };
-    const [{ wasm, ...build }, kernelBytes, initrd] = await Promise.all([pickBuild({ memoryMib, cores, wide, threads }), image(kernel), image(initramfs)]);
+    const [{ wasm, ...build }, kernelBytes, initrd] = await Promise.all([pickBuild({ memoryMib, cores, wide, threads }), load(kernel), load(initramfs)]);
     transfer.push(wasm);
     const net = relay ? { relayUrl: absolute(relay.url), token: relay.token, allowPrivate: !!relay.allowPrivate } : null;
     const chunks = new Map(stack.parsed.flatMap((p) => p.entries.flatMap((e) => e.chunks.map((c) => [c.digest, c]))));
@@ -66,7 +66,7 @@ export class Machine {
         blobs: [...stack.manifests, ...data, ...(draft?.blobs ?? []).map((b) => b.bytes)],
         params: Object.fromEntries(needed.map((n) => [n, secrets[n]])),
         ahead: loadAhead ? [...chunks.values()] : undefined,
-        storeUrl: absolute(store.url || './'),
+        serverUrl: absolute(server.url || './'),
       },
     }, transfer);
     /** Which build it runs on: { file, why, threads }, see pickBuild(). */
@@ -171,7 +171,7 @@ export class Machine {
   mkdir(path) { return this.#guest.mkdir(path); }
 
   /** Make a layer of everything the guest changed since boot: { digest, blobs }, with a null digest if nothing did. It is
-   *  saved nowhere: see Store.upload(). `known`: digests of blobs that need not be returned again. The machine runs on, also
+   *  saved nowhere: see LayerServer.upload(). `known`: digests of blobs that need not be returned again. The machine runs on, also
    *  when this is refused because a secret would end up in the layer. */
   async commit({ known = [] } = {}) {
     const { digest, blobs } = await this.#ask('commit', { known });

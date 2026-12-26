@@ -1,10 +1,10 @@
-//! What need not be given on every command line. A flag wins over the environment (`SUBIMAGO_IMAGES`, `SUBIMAGO_STORE`), then
+//! What need not be given on every command line. A flag wins over the environment (`SUBIMAGO_KERNELS`, `SUBIMAGO_STORE`), then
 //! come `subimago.toml` of the project (in this directory or the nearest above), the user's `~/.config/subimago/config.toml`
 //! and the defaults.
 //!
 //! ```toml
-//! images = "image/cache/linux"   # the kernel, the initramfs and the names of layers
-//! store = "/srv/layers"          # the layers; `store` in `images` if left out
+//! kernels = "image/cache/linux"  # the folder with the kernel and its initramfs
+//! store = "/srv/layers"          # the layers and their names; `store` in `kernels` if left out
 //!
 //! [build]                        # as in a recipe's BUILD line, which wins over this
 //! memory = 1024
@@ -21,7 +21,7 @@ use super::store::check_name;
 use std::path::{Path, PathBuf};
 
 const PROJECT_FILE: &str = "subimago.toml";
-const PATHS: [&str; 2] = ["images", "store"];
+const PATHS: [&str; 2] = ["kernels", "store"];
 const BUILD: [&str; 4] = ["build.memory", "build.disk", "build.cores", "build.timeout"];
 
 /// A setting and where it was set.
@@ -177,7 +177,7 @@ fn user_file() -> Option<PathBuf> {
 impl Config {
     pub fn load() -> Result<Self, String> {
         let mut found = Vec::new();
-        for (key, name) in PATHS.iter().zip(["SUBIMAGO_IMAGES", "SUBIMAGO_STORE"]) {
+        for (key, name) in PATHS.iter().zip(["SUBIMAGO_KERNELS", "SUBIMAGO_STORE"]) {
             if let Some(value) = std::env::var_os(name).filter(|v| !v.is_empty()) {
                 let value = value.into_string().map_err(|_| format!("{name} is not UTF-8"))?;
                 check(key, &value).map_err(|e| format!("{name}: {e}"))?;
@@ -198,13 +198,13 @@ impl Config {
         self.found.iter().find(|f| f.key == key)
     }
 
-    pub fn images(&self) -> PathBuf {
-        self.get("images").map_or("image/cache/linux", |f| &f.value).into()
+    pub fn kernels(&self) -> PathBuf {
+        self.get("kernels").map_or("image/cache/linux", |f| &f.value).into()
     }
 
-    /// The store, given where the images are.
-    pub fn store(&self, images: &Path) -> PathBuf {
-        self.get("store").map_or_else(|| images.join("store"), |f| f.value.clone().into())
+    /// The store, given where the kernel is.
+    pub fn store(&self, kernels: &Path) -> PathBuf {
+        self.get("store").map_or_else(|| kernels.join("store"), |f| f.value.clone().into())
     }
 
     pub fn build(&self) -> Settings {
@@ -227,8 +227,8 @@ impl Config {
     }
 
     pub fn show(&self) -> String {
-        let images = self.images();
-        let defaults = [images.display().to_string(), self.store(&images).display().to_string()];
+        let kernels = self.kernels();
+        let defaults = [kernels.display().to_string(), self.store(&kernels).display().to_string()];
         let mut out = String::new();
         for (i, key) in PATHS.iter().chain(&BUILD).enumerate() {
             let (value, from) = match self.get(key) {
@@ -274,15 +274,15 @@ mod tests {
 
     #[test]
     fn files_are_read_and_mistakes_named() {
-        let got = values("# mine\nimages = \"a # b\" # why\nstore='/abs\\x'\n\n[build]\nmemory = 1024#x\n");
-        assert_eq!(got, [("images", "/p/a # b"), ("store", "/abs\\x"), ("build.memory", "1024")].map(|(a, b)| (a.to_string(), b.to_string())));
+        let got = values("# mine\nkernels = \"a # b\" # why\nstore='/abs\\x'\n\n[build]\nmemory = 1024#x\n");
+        assert_eq!(got, [("kernels", "/p/a # b"), ("store", "/abs\\x"), ("build.memory", "1024")].map(|(a, b)| (a.to_string(), b.to_string())));
         for (bad, why) in [
             ("stor = \"x\"", "unknown setting"),
             ("a", "key = value"),
-            ("images = x", "a value is"),
-            ("images = \"x", "closing quote"),
-            ("images = \"a\\n\"", "backslash"),
-            ("images = \"\"", "a directory"),
+            ("kernels = x", "a value is"),
+            ("kernels = \"x", "closing quote"),
+            ("kernels = \"a\\n\"", "backslash"),
+            ("kernels = \"\"", "a directory"),
             ("store = \"https://example.com\"", "on this computer"),
             ("[build]\ncores = 99", "1 to 16"),
             ("[build]\ncores = 1.5", "after the value"),
@@ -309,10 +309,10 @@ mod tests {
     #[test]
     fn setting_a_value_leaves_the_rest_alone() {
         let mut text = String::new();
-        for (key, value) in [("build.cores", "2"), ("store", "a \"b\" \\c"), ("build.memory", "512"), ("build.cores", "4"), ("images", "i")] {
+        for (key, value) in [("build.cores", "2"), ("store", "a \"b\" \\c"), ("build.memory", "512"), ("build.cores", "4"), ("kernels", "i")] {
             text = edit(&text, key, value).unwrap();
         }
-        assert_eq!(text, "store = \"a \\\"b\\\" \\\\c\"\nimages = \"i\"\n\n[build]\ncores = 4\nmemory = 512\n".replacen("\n\n", "\n", 1));
+        assert_eq!(text, "store = \"a \\\"b\\\" \\\\c\"\nkernels = \"i\"\n\n[build]\ncores = 4\nmemory = 512\n".replacen("\n\n", "\n", 1));
         assert_eq!(values(&text)[0].1, "/p/a \"b\" \\c");
         let kept = edit("# top\nstore = \"x\" # note\n\n[build] # how\ncores = 1\n", "build.disk", "7").unwrap();
         assert_eq!(kept, "# top\nstore = \"x\" # note\n\n[build] # how\ncores = 1\ndisk = 7\n");

@@ -1,4 +1,4 @@
-// The SDK as a developer meets it: what may be imported, and the promises of Machine and Store. The Worker and the
+// The SDK as a developer meets it: what may be imported, and the promises of Machine and LayerServer. The Worker and the
 // server are stubs; the page tests and tests/layers.test.mjs use the real ones.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,7 +7,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import * as sdk from '../sdk/index.js';
 import { fakeAgent } from './fake-agent.mjs';
 
-const { Machine, Store, runCommands } = sdk;
+const { Machine, LayerServer, runCommands } = sdk;
 const root = new URL('..', import.meta.url).pathname;
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const bytes = (s) => new TextEncoder().encode(s);
@@ -47,26 +47,26 @@ const serve = (url, ...lines) => {
   return sha(m);
 };
 const boot = async (more = {}, ...lines) => {
-  const store = new Store('../images'), base = serve('../images/', ...lines);
-  return Machine.boot({ store, stack: await store.readStack([base]), kernel: bytes('k'), initramfs: bytes('i'), ...more });
+  const server = new LayerServer('../layers'), base = serve('../layers/', ...lines);
+  return Machine.boot({ server, stack: await server.readStack([base]), kernel: bytes('k'), initramfs: bytes('i'), ...more });
 };
 
-test('a store is where its URL says, and what it sends is checked', async () => {
-  const store = new Store('https://images.example/v1');
-  const good = serve('https://images.example/v1/', 'D a 755 0 0 0'), swapped = sha('x');
-  files.set(store.blobUrl(swapped), bytes('y'));
-  assert.equal((await store.get(good)).status, 'ok');
-  assert.deepEqual(await store.get(swapped), { status: 'corrupt' });
-  assert.deepEqual(await store.get(sha('nowhere')), { status: 'missing' });
-  assert.deepEqual([...await store.verify([good, swapped])], [[swapped, 'corrupt']]);
-  await assert.rejects(store.readStack([good, swapped]), { layer: 1, status: 'corrupt' });
-  await assert.rejects(store.layers(), { status: 404 });
-  assert.ok(asked.every((u) => u.startsWith('https://images.example/v1/')));
+test('a layer server is where its URL says, and what it sends is checked', async () => {
+  const server = new LayerServer('https://layers.example/v1');
+  const good = serve('https://layers.example/v1/', 'D a 755 0 0 0'), swapped = sha('x');
+  files.set(server.blobUrl(swapped), bytes('y'));
+  assert.equal((await server.get(good)).status, 'ok');
+  assert.deepEqual(await server.get(swapped), { status: 'corrupt' });
+  assert.deepEqual(await server.get(sha('nowhere')), { status: 'missing' });
+  assert.deepEqual([...await server.verify([good, swapped])], [[swapped, 'corrupt']]);
+  await assert.rejects(server.readStack([good, swapped]), { layer: 1, status: 'corrupt' });
+  await assert.rejects(server.layers(), { status: 404 });
+  assert.ok(asked.every((u) => u.startsWith('https://layers.example/v1/')));
 });
 
 test('a machine is told where things are in absolute URLs, and gets only the secrets its stack asks for', async () => {
   const text = 'k={{subimago:KEY}}', d = sha(text);
-  files.set(`../images/blob/${d}`, bytes(text));
+  files.set(`../layers/blob/${d}`, bytes(text));
   const lines = ['P KEY', `T conf 600 0 0 0 ${text.length} ${d}:${text.length}`];
   await assert.rejects(boot({}, ...lines), /needs a value for KEY/);
   assert.equal(workers.length, 0);
@@ -74,7 +74,7 @@ test('a machine is told where things are in absolute URLs, and gets only the sec
   const [w] = workers, [start] = w.sent;
   assert.match(w.url, /\/sdk\/worker\.js$/);
   assert.deepEqual(start.fs.params, { KEY: 'v' });
-  assert.equal(start.fs.storeUrl, 'https://app.example/images/');
+  assert.equal(start.fs.serverUrl, 'https://app.example/layers/');
   assert.equal(start.fs.blobs.length, 2, 'the manifest and the template');
   assert.equal(start.net.relayUrl, 'https://app.example/relay');
   assert.match(start.cmdline, / subimago\.epoch=\d+$/);
@@ -84,7 +84,7 @@ test('a machine is told where things are in absolute URLs, and gets only the sec
 
 test('a stack that does not check out is not booted', async () => {
   const report = { error: null, layers: [{ index: 0, usable: false, status: 'corrupt' }] };
-  await assert.rejects(Machine.boot({ store: new Store(), stack: { digests: ['x'], manifests: [], parsed: [null], report } }), /layer 0 is corrupt/);
+  await assert.rejects(Machine.boot({ server: new LayerServer(), stack: { digests: ['x'], manifests: [], parsed: [null], report } }), /layer 0 is corrupt/);
   assert.equal(workers.length, 0);
 });
 
@@ -131,7 +131,7 @@ test('commands and terminals of a machine that ends or has no agent are told so'
   const old = m.exec('ls');
   w.onmessage({ data: { type: 'output', data: bytes('/ # \x1b[6n') } }); // its shell is up, and nothing has answered
   t.mock.timers.tick(5000);
-  await assert.rejects(old, /build it again/);
+  await assert.rejects(old, /build (it|them) again/);
   const running = m.exec('ls'), term = m.terminal();
   assert.deepEqual(m.terminals, [term]);
   w.onmessage({ data: { type: 'exit', code: 0 } });
@@ -148,7 +148,7 @@ test('what the guest sends cannot do more than fail a call', async () => {
   const a = m.exec('a'), b = m.exec('b'), c = m.exec('c'), d = m.exec('d');
   frame(2, 99, 1, 2, 3); // no such stream
   frame(2, 1, 32, 0, 0, 0, 1, 9); // another version
-  await assert.rejects(a, /build it again/);
+  await assert.rejects(a, /build (it|them) again/);
   frame(2, 2, 32, 0xff, 0xff, 0xff, 0xff); // a record of 4 GiB
   await assert.rejects(b, /broke the protocol/);
   frame(5, 3); frame(7, 3, 1); frame(3, 3);

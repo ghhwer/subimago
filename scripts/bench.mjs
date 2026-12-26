@@ -1,10 +1,10 @@
 // Time guest workloads in the wasm build, the way the page runs them.
 //
-//   node scripts/bench.mjs [--build NAME=FILE.wasm[@IMAGES]]... [--only SUBSTRING[,SUBSTRING]] [--runs N] [--threshold HITS] [--region BLOCKS] [--nojit] [--stats]
+//   node scripts/bench.mjs [--build NAME=FILE.wasm[@GUEST]]... [--only SUBSTRING[,SUBSTRING]] [--runs N] [--threshold HITS] [--region BLOCKS] [--nojit] [--stats]
 //
 // Give several --build options to compare them: runs alternate between the builds, and the table
 // shows each case's median seconds. Without one it measures sdk/subimago.wasm (`make web`).
-// IMAGES is the directory with that build's kernel and layers; image/cache/linux if left out.
+// GUEST is the directory with that build's kernel and layers; image/cache/linux if left out.
 // Needs `make linux layer`, plus the layers from recipes/ (`make bench` builds those).
 import { existsSync, readFileSync } from 'node:fs';
 import { Subimago } from '../sdk/emulator.js';
@@ -45,8 +45,8 @@ while (args.length) {
   const a = args.shift();
   if (a === '--build') {
     const [name, where] = args.shift().split('=');
-    const [file, images] = where.split('@');
-    builds.push({ name, file, images: images ? `${images}/` : `${root}image/cache/linux/` });
+    const [file, guest] = where.split('@');
+    builds.push({ name, file, guest: guest ? `${guest}/` : `${root}image/cache/linux/` });
   } else if (a === '--only') only = args.shift();
   else if (a === '--runs') runs = +args.shift();
   else if (a === '--threshold') threshold = +args.shift();
@@ -56,22 +56,22 @@ while (args.length) {
   else if (a === '--stats') showStats = true;
   else throw new Error(`unknown option ${a}`);
 }
-if (!builds.length) builds.push({ name: 'web', file: `${root}sdk/subimago.wasm`, images: `${root}image/cache/linux/` });
+if (!builds.length) builds.push({ name: 'web', file: `${root}sdk/subimago.wasm`, guest: `${root}image/cache/linux/` });
 
 const read = (p) => readFileSync(p);
-const digestFile = (images, name) => `${images}${name === 'alpine' ? 'base' : name === 'pykernels' ? 'python' : name}.digest`;
+const digestFile = (guest, name) => `${guest}store/names/${name === 'pykernels' ? 'python' : name}.digest`;
 
 /** Boot Alpine with `layers` on top, and return a function that runs one command in its shell. */
-async function boot({ file: wasm, images }, layers) {
+async function boot({ file: wasm, guest }, layers) {
   const sm = (await Subimago.load(read(wasm))).create({ ramMib: 512, firmware: true, fastForward: true });
-  const base = read(digestFile(images, 'alpine')).toString().trim();
+  const base = read(digestFile(guest, 'alpine')).toString().trim();
   const need = [base, ...layers];
   const seen = new Set();
   while (need.length) {
     const d = need.pop();
     if (seen.has(d)) continue;
     seen.add(d);
-    const blob = read(`${images}store/${d}`);
+    const blob = read(`${guest}store/${d}`);
     sm.putBlob(blob);
     if (blob.subarray(0, 14).toString() === 'subimago-layer') for (const m of blob.toString().matchAll(/([0-9a-f]{64}):\d+/g)) need.push(m[1]);
   }
@@ -82,7 +82,7 @@ async function boot({ file: wasm, images }, layers) {
   }
   sm.attachFs(base, layers);
   sm.seedRng(); // without entropy Node never starts
-  sm.bootLinux(read(`${images}Image`), read(`${images}initramfs-9p.cpio.gz`), 'console=ttyS0 quiet');
+  sm.bootLinux(read(`${guest}Image`), read(`${guest}initramfs-9p.cpio.gz`), 'console=ttyS0 quiet');
 
   const text = new TextDecoder();
   let out = '';
@@ -120,11 +120,11 @@ for (let run = 0; run < runs; run++) {
     const wanted = cases.filter(([name]) => only.split(',').some((o) => name.includes(o)));
     if (!wanted.length) continue;
     for (const build of builds) {
-      if (!existsSync(digestFile(build.images, suite))) {
-        console.error(`skipping ${suite}: no ${digestFile(build.images, suite)} (run \`make bench\`)`);
+      if (!existsSync(digestFile(build.guest, suite))) {
+        console.error(`skipping ${suite}: no ${digestFile(build.guest, suite)} (run \`make bench\`)`);
         continue;
       }
-      const layers = suite === 'alpine' ? [] : [read(digestFile(build.images, suite)).toString().trim()];
+      const layers = suite === 'alpine' ? [] : [read(digestFile(build.guest, suite)).toString().trim()];
       const sh = await boot(build, layers);
       for (const [name, command] of wanted) {
         const r = sh(command);

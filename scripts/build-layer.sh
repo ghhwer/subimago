@@ -5,8 +5,8 @@
 # Needs `make linux` first (it provides image/cache/linux/rootfs). Outputs, all
 # under image/cache/linux:
 #   store/            dev layer store: blobs named by sha256. Kept across rebuilds: it holds committed layers
-#   base.digest       manifest digest of the Alpine base layer
-#   demo.digest       manifest digest of the "hello" base: busybox only, greets and opens a shell
+#   store/names/alpine.digest   manifest digest of the Alpine base layer
+#   store/names/hello.digest    manifest digest of the "hello" base: busybox only, greets and opens a shell
 #   initramfs-9p.cpio.gz   busybox + the agent + /init: mount 9p "root", tmpfs scratch, start the agent, switch_root
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,12 +35,13 @@ chmod 755 "$L/rootfs/sbin/subimago-init"
 
 cargo build --release -p subimago-cli --manifest-path "$ROOT/Cargo.toml"
 CLI="$ROOT/target/release/subimago"
-mkdir -p "$L/store"
-"$CLI" layer build "$L/rootfs" --store "$L/store" --exclude init > "$L/base.digest"
-echo "base layer $(cat "$L/base.digest")"
+N="$L/store/names"
+mkdir -p "$N"
+"$CLI" layer build "$L/rootfs" --store "$L/store" --exclude init > "$N/alpine.digest"
+echo "base layer $(cat "$N/alpine.digest")"
 
 # --- the "hello" base: the smallest userland that boots to a shell ---
-D="$L/demofs"
+D="$L/hellofs"
 rm -rf "$D" && mkdir -p "$D"/{lib,sbin,etc,dev,proc,sys,tmp,run,root}
 cp -a "$L/rootfs/bin" "$D/bin"
 cp "$L/rootfs/lib/ld-musl-aarch64.so.1" "$D/lib/"
@@ -54,8 +55,8 @@ echo "hello from subimago"
 exec /bin/busybox poweroff -f
 INIT
 chmod 755 "$D/sbin/subimago-init"
-"$CLI" layer build "$D" --store "$L/store" > "$L/demo.digest"
-echo "hello base layer $(cat "$L/demo.digest")"
+"$CLI" layer build "$D" --store "$L/store" > "$N/hello.digest"
+echo "hello base layer $(cat "$N/hello.digest")"
 
 # --- the boot initramfs: just enough to mount the layered root ---
 I="$L/initrd9p"

@@ -72,7 +72,7 @@ export class Terminals {
     shell.exited.then(({ exitCode, signal }) => (signal ? `ended by ${signal}` : `ended with status ${exitCode}`), (e) => e.message).then((how) => {
       if (t.closed) return;
       if (this.#machine === machine && !this.#tabs.includes(t) && first) {
-        // An image that cannot do this still has its console.
+        // An initramfs that cannot do this still has its console.
         this.#drop(t);
         return this.say(`no terminals: ${how}`, 33);
       }

@@ -73,17 +73,18 @@ layer: ## Package the guest userland as a content-addressed base layer + the 9p-
 
 # Deleting a layer from the store leaves its .digest behind, which would pass for built: build it again then.
 layer-gone = $(shell d=$$(cat $(1)) && [ -f image/cache/linux/store/$$d ] || echo yes)
-$(foreach f,$(wildcard image/cache/linux/python.digest image/cache/linux/node.digest),$(if $(call layer-gone,$(f)),$(eval $(f): FORCE)))
+$(foreach f,$(wildcard image/cache/linux/store/names/python.digest image/cache/linux/store/names/node.digest),$(if $(call layer-gone,$(f)),$(eval $(f): FORCE)))
 FORCE:
 
-image/cache/linux/%.digest: recipes/example_%.recipe
-	$(CARGO) run --release -p subimago-cli -- build $< --images image/cache/linux --store image/cache/linux/store > $@.tmp && mv $@.tmp $@
+image/cache/linux/store/names/%.digest: recipes/example_%.recipe
+	@mkdir -p $(@D)
+	$(CARGO) run --release -p subimago-cli -- build $< --kernels image/cache/linux --store image/cache/linux/store > $@.tmp && mv $@.tmp $@
 
-bench: web image/cache/linux/python.digest image/cache/linux/node.digest ## Time guest workloads in the wasm build (BENCH_ARGS, see scripts/bench.mjs)
+bench: web image/cache/linux/store/names/python.digest image/cache/linux/store/names/node.digest ## Time guest workloads in the wasm build (BENCH_ARGS, see scripts/bench.mjs)
 	$(NODE) scripts/bench.mjs $(BENCH_ARGS)
 
 boot: ## Boot the guest in this terminal (Ctrl-A x quits); run `make linux` first
-	@test -s image/cache/linux/Image -a -s image/cache/linux/initramfs.cpio.gz || { echo "no guest image yet: run 'make linux' first" >&2; exit 1; }
+	@test -s image/cache/linux/Image -a -s image/cache/linux/initramfs.cpio.gz || { echo "no kernel yet: run 'make linux' first" >&2; exit 1; }
 	$(CARGO) run --release -p subimago-cli -- run --kernel image/cache/linux/Image --initrd image/cache/linux/initramfs.cpio.gz
 
 relay: ## Run the dev relay on 127.0.0.1:8787 (RELAY_ARGS="--allow-private" for local targets)

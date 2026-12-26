@@ -10,14 +10,14 @@ import { Guest } from '../sdk/guest.js';
 const root = new URL('../', import.meta.url).pathname;
 const linux = process.env.GUEST_IMAGES ?? `${root}image/cache/linux/`;
 const wasm = `${root}target/${process.env.WASM_TARGET ?? 'wasm32-unknown-unknown'}/release/subimago_web.wasm`;
-const missing = [wasm, `${linux}Image`, `${linux}initramfs-9p.cpio.gz`, `${linux}base.digest`].find((f) => !existsSync(f));
+const missing = [wasm, `${linux}Image`, `${linux}initramfs-9p.cpio.gz`, `${linux}store/names/alpine.digest`].find((f) => !existsSync(f));
 const dec = new TextDecoder();
 
 /** A machine that runs by itself, as in sdk/worker.js. */
 async function boot({ cores = Number(process.env.CORES ?? 1), kernel = 'Image' } = {}) {
   const sm = (await Subimago.load(readFileSync(wasm))).create({ ramMib: 256, fastForward: false, cores });
   sm.enableJit();
-  const digest = readFileSync(`${linux}base.digest`, 'utf8').trim();
+  const digest = readFileSync(`${linux}store/names/alpine.digest`, 'utf8').trim();
   sm.putBlob(readFileSync(`${linux}store/${digest}`));
   sm.attachFs(digest, []);
   sm.setLazy(true);

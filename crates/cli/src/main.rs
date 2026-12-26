@@ -39,7 +39,7 @@ usage:
 A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
 
 everywhere but config:
-  --images DIR, --store DIR                 where the guest images and the layers are, if not where the settings say
+  --kernels DIR, --store DIR                where the kernel and the layers are, if not where the settings say
 
 run:
   --mem MiB, --disk MiB                     memory, and how much the guest can write (256 each)
@@ -49,7 +49,7 @@ run:
   --param NAME[=@FILE]                      a value the layer needs, from the environment variable NAME or a file
   --commit                                  save what changed as a new layer
   --until TEXT, --fast-forward, --stats     for scripts
-  --kernel IMAGE [--initrd FILE] [--append CMDLINE] [--base DIGEST [--layer DIGEST]...]
+  --kernel FILE [--initrd FILE] [--append CMDLINE] [--base DIGEST [--layer DIGEST]...]
                                             choose every part, instead of LAYER
   --bare BIN                                run a program without an operating system
 
@@ -80,7 +80,7 @@ usage:
                                             make a layer from a directory
 
 A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
-The folder is `store` in the settings (`subimago config show`), or --store DIR; names are kept in `images`, or --images DIR.";
+The folder is `store` in the settings (`subimago config show`), or --store DIR. Names are kept in it too.";
 
 enum Event {
     Input(Vec<u8>),
@@ -170,7 +170,7 @@ fn main() {
             "--until" => until = Some(val()),
             "--fast-forward" => fast_forward = true,
             "--stats" => stats = true,
-            "--images" => places.images = Some(val().into()),
+            "--kernels" => places.kernels = Some(val().into()),
             "--store" => places.store = Some(val().into()),
             "--base" => base = Some(val()),
             "--layer" => layers.push(val()),
@@ -195,9 +195,9 @@ fn main() {
         }
         let l = places.layers();
         stack = l.find(what).and_then(|layer| l.stack(layer)).unwrap_or_else(|e| die(&e));
-        let image = |name| l.images.join(name).display().to_string();
-        initrd = initrd.or_else(|| kernel.is_none().then(|| image("initramfs-9p.cpio.gz")));
-        kernel = kernel.or_else(|| Some(image("Image")));
+        let file = |name| places.dirs().0.join(name).display().to_string();
+        initrd = initrd.or_else(|| kernel.is_none().then(|| file("initramfs-9p.cpio.gz")));
+        kernel = kernel.or_else(|| Some(file("Image")));
     } else if base.is_none() && (commit || !layers.is_empty() || places.store.is_some() || params.names().next().is_some()) {
         die("--store, --layer, --param and --commit need a LAYER or --base");
     }
@@ -348,26 +348,25 @@ fn main() {
     std::process::exit(if ok || code != 0 { code } else { 1 });
 }
 
-/// `--images` and `--store`, if given.
+/// `--kernels` and `--store`, if given.
 #[derive(Default)]
 struct Places {
-    images: Option<PathBuf>,
+    kernels: Option<PathBuf>,
     store: Option<PathBuf>,
 }
 
 impl Places {
     fn dirs(&self) -> (PathBuf, PathBuf) {
         let config = load_config();
-        let images = self.images.clone().unwrap_or_else(|| config.images());
-        let store = self.store.clone().unwrap_or_else(|| config.store(&images));
-        if let Some(p) = [&images, &store].into_iter().find(|p| p.to_string_lossy().contains("://")) {
-            die(&format!("{}: the images and the store are folders on this computer, not an address", p.display()));
+        let kernels = self.kernels.clone().unwrap_or_else(|| config.kernels());
+        let store = self.store.clone().unwrap_or_else(|| config.store(&kernels));
+        if let Some(p) = [&kernels, &store].into_iter().find(|p| p.to_string_lossy().contains("://")) {
+            die(&format!("{}: the kernel and the store are in folders on this computer, not an address", p.display()));
         }
-        (images, store)
+        (kernels, store)
     }
     fn layers(&self) -> Layers {
-        let (images, store) = self.dirs();
-        Layers::open(images, store).unwrap_or_else(|e| die(&e))
+        Layers::open(self.dirs().1).unwrap_or_else(|e| die(&e))
     }
 }
 
@@ -411,7 +410,7 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match (command.as_str(), a.as_str()) {
-            (_, "--images") => places.images = Some(val().into()),
+            (_, "--kernels") => places.kernels = Some(val().into()),
             (_, "--store") => places.store = Some(val().into()),
             ("build", "--exclude") => exclude.push(val()),
             ("build", "--template") => templates.push(val()),
@@ -534,7 +533,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
-            "--images" => places.images = Some(val().into()),
+            "--kernels" => places.kernels = Some(val().into()),
             "--store" => places.store = Some(val().into()),
             "--name" => name = Some(val()),
             "--mem" | "--disk" | "--cores" | "--timeout" => {
@@ -552,8 +551,8 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         store::check_name(name).unwrap_or_else(|e| die(&e));
     }
     let config = load_config();
-    let (images, store) = places.dirs();
-    let mut o = build::Options { recipe: PathBuf::new(), images, store, params, settings, fallback: config.build(), network, force };
+    let (kernels, store) = places.dirs();
+    let mut o = build::Options { recipe: PathBuf::new(), kernels, store, params, settings, fallback: config.build(), network, force };
     let project = config.layers();
     let named = wanted.iter().filter(|w| project.iter().any(|(n, _)| n == *w)).count();
 

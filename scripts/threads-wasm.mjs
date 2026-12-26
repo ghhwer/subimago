@@ -9,7 +9,7 @@ import { Subimago } from '../sdk/emulator.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const WASM = process.env.THREADS_WASM ?? `${root}target/wasm-mt/wasm32-unknown-unknown/release/subimago_web.wasm`;
-const IMAGES = process.env.IMAGES ?? `${root}image/cache/linux`;
+const GUEST = process.env.GUEST ?? `${root}image/cache/linux`;
 const STACK = 2 << 20;
 const big = (n) => BigInt(n);
 
@@ -76,7 +76,7 @@ if (!isMainThread) {
   const alloc = (n) => sm.x.sm_alloc(n);
   setupThread(sm.raw, alloc, 0);
   sm.create({ ramMib: 256, firmware: true, fastForward: true, cores });
-  const kernel = readFileSync(`${IMAGES}/Image`), initrd = readFileSync(`${IMAGES}/initramfs.cpio.gz`);
+  const kernel = readFileSync(`${GUEST}/Image`), initrd = readFileSync(`${GUEST}/initramfs.cpio.gz`);
   sm.bootLinux(kernel, initrd, 'console=ttyS0 quiet');
   const n = Number(sm.x.sm_mt_prepare());
   if (n !== cores) throw new Error(`prepared ${n} cores`);
