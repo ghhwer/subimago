@@ -1,8 +1,7 @@
-// Commands that make a layer: a machine of its own is booted, the commands are typed into its shell, and what
-// they changed is committed. The same protocol as `subimago build` (crates/cli/src/build.rs).
+// Commands that make a layer: a machine of its own is booted, the commands run in it one after the other, and what
+// they changed is committed. The same as `subimago build` does (crates/cli/src/build.rs).
 
-const DONE = '@@subimago '; // printed by the guest after each step, followed by the exit status
-const MAX_LINE = 4000;      // the tty's line buffer: longer input lines are silently cut
+const MAX_COMMAND = 128 * 1024 - 100; // Linux's limit for one argument, less what runCommands adds
 const enc = new TextEncoder();
 
 /** One command per line, with or without `RUN`; `\` continues a line, `#` starts a comment. */
@@ -22,7 +21,7 @@ export function parseCommands(text) {
     if (op) throw new Error(`${op} is not supported, only RUN`);
     const cmd = whole.replace(/^RUN(\s+|$)/, '').trim();
     if (!cmd) throw new Error('RUN needs a command');
-    if (enc.encode(cmd).length > MAX_LINE) throw new Error('a command is too long: add it as a script file and run that');
+    if (enc.encode(cmd).length > MAX_COMMAND) throw new Error('a command is too long: add it as a script file and run that');
     out.push(cmd);
   }
   if (pending) throw new Error('the last command ends in “\\”');
@@ -38,57 +37,37 @@ export const plain = (line) => line.replace(/\x1b8/g, '\r') // apk goes back to 
  * `log(line)` gets what happens. Returns the committed layer, { digest, blobs }; digest is null if nothing changed.
  */
 export async function runCommands(machine, commands, { log = () => {}, signal } = {}) {
-  const dec = new TextDecoder();
-  let text = '', wake = null, failure = null, committed = null;
-  const poke = () => { wake?.(); wake = null; };
-  const fail = (message) => { failure ??= new Error(message); poke(); };
-  machine.on('output', (m) => { text += dec.decode(m.data, { stream: true }); poke(); });
-  machine.on('commit', (m) => { committed = m; poke(); });
-  machine.on('commit-failed', (m) => fail(m.message));
-  machine.on('error', (m) => fail(m.message));
-  machine.on('exit', (m) => fail(m.reboot ? 'the machine rebooted' : `the machine powered off (status ${m.code})`));
-  const cancel = () => fail('cancelled');
+  let process = null, cancelled = false;
+  const cancel = () => { cancelled = true; process?.close(); machine.stop(); };
   signal?.addEventListener('abort', cancel);
-  if (signal?.aborted) cancel();
-  /** Wait until `ready()` returns something, looking again whenever the machine says anything. */
-  const until = async (ready) => {
-    for (;;) {
-      if (failure) throw failure;
-      const v = ready();
-      if (v !== undefined) return v;
-      await new Promise((r) => { wake = r; });
+  const run = async (command, echo) => {
+    process = machine.spawn(['/bin/sh', '-c', command], { cwd: '/' });
+    process.endInput();
+    const dec = new TextDecoder();
+    let text = '';
+    for await (const bytes of process.stdout) {
+      const lines = (text + dec.decode(bytes, { stream: true })).split('\n');
+      text = lines.pop();
+      if (echo) lines.forEach((l) => log(plain(l)));
     }
-  };
-  const command = async (input, echo) => {
-    machine.write(`${input}\necho "${DONE}$?"\n`);
-    return until(() => {
-      for (let end; (end = text.indexOf('\n')) >= 0; ) {
-        const line = text.slice(0, end);
-        text = text.slice(end + 1);
-        const at = line.indexOf(DONE);
-        const shown = plain(at < 0 ? line : line.slice(0, at));
-        if (echo && (at < 0 || shown)) log(shown);
-        if (at >= 0) return parseInt(line.slice(at + DONE.length), 10);
-      }
-      return undefined;
-    });
+    if (echo && plain(text)) log(plain(text));
+    return (await process.exited).exitCode;
   };
   try {
+    signal?.throwIfAborted();
     log('booting a machine to build in…');
-    await until(() => (text.includes('\x1b[6n') ? true : undefined)); // the shell asks where the cursor is: a prompt
-    text = '';
-    await command('stty -echo; PS1=; PS2=', false); // so that the console carries only what the commands print
+    await run('true', false);
     for (const cmd of commands) {
       log(`RUN ${cmd}`);
-      const status = await command(`(set -e\n${cmd}\n) </dev/null`, true);
+      const status = await run(`set -e; exec 2>&1\n${cmd}\n`, true);
       if (status !== 0) throw new Error(`“${cmd}” failed with status ${status}`);
     }
     // The guest caches writes: flush before reading its changes.
-    if (await command('sync', false) !== 0) throw new Error('sync failed');
+    if (await run('sync', false) !== 0) throw new Error('sync failed');
     log('saving what changed…');
-    machine.commit().catch(() => {}); // the listeners above hear how it went
-    const { digest, blobs } = await until(() => committed ?? undefined);
-    return { digest, blobs };
+    return await machine.commit();
+  } catch (e) {
+    throw cancelled || signal?.aborted ? new Error('cancelled') : e;
   } finally {
     signal?.removeEventListener('abort', cancel);
     machine.stop();

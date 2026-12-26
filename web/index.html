@@ -30,8 +30,21 @@
   #stage { flex: 1; min-width: 0; position: relative; }
   #setup { flex-direction: column; }
   #setup > subimago-stack { flex: 1; --content: 56rem; }
-  #termwrap { flex: 1; min-width: 0; min-height: 0; padding: .6rem; }
-  #term { height: 100%; }
+  #termwrap { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  #terms { display: flex; align-items: stretch; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 13px; }
+  #terms .tab { display: flex; align-items: center; gap: .3rem; min-width: 0; padding: .3rem .3rem .3rem .8rem; color: var(--dim); border-right: 1px solid var(--line); border-bottom: 2px solid transparent; cursor: pointer; }
+  #terms .tab span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #terms .tab[aria-selected=true] { color: var(--fg); background: var(--bg); border-bottom-color: var(--accent); }
+  #terms .tab.ended span { text-decoration: line-through; }
+  #terms button { background: none; color: var(--dim); font-weight: 400; border-radius: 0; padding: .3rem .8rem; }
+  #terms button:hover:not(:disabled) { color: var(--fg); }
+  #terms .tab .close { padding: 0 .4rem; font-size: 11px; }
+  #terms .console { margin-left: auto; border-bottom: 2px solid transparent; }
+  #terms .console[aria-selected=true] { color: var(--fg); border-bottom-color: var(--accent); }
+  #panes { flex: 1; min-height: 0; position: relative; }
+  /* As above: what is hidden keeps its size. */
+  .pane { position: absolute; inset: .6rem; visibility: hidden; }
+  .view.active .screen.active .pane.active { visibility: visible; }
   #left { width: 19rem; max-width: 30vw; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--panel); }
   #left subimago-stack { flex: 1; }
   #again { margin: .6rem; }
@@ -129,7 +142,10 @@
             <subimago-stack id="running" readonly></subimago-stack>
             <button id="again" class="secondary" hidden>Set up a new machine</button>
           </aside>
-          <div id="termwrap"><div id="term"></div></div>
+          <div id="termwrap">
+            <div id="terms" role="tablist" aria-label="terminals"></div>
+            <div id="panes"></div>
+          </div>
         </div>
       </div>
       <subimago-telemetry id="machine" class="side" hidden></subimago-telemetry>

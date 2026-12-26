@@ -23,7 +23,9 @@ Working:
 
 - **Linux boots to a busybox shell**, natively and in WebAssembly (about 2 seconds in
   wasm on the development machine).
-- **Web page** with a terminal, running the machine in a Worker.
+- **Web page** with as many terminals as you open, running the machine in a Worker.
+- **Commands, terminals and files from outside**: the page and the [SDK](#the-sdk) run programs in a machine and read and
+  write its files, without going through its console.
 - **Layered filesystem**: an immutable base plus content-addressed diff layers, served
   over virtio-9p. File data streams in as the guest reads it, and a session's changes
   can be committed as a new layer. See [docs/STORAGE.md](docs/STORAGE.md).
@@ -47,7 +49,7 @@ You need Linux (the guest build scripts assume a Debian or Ubuntu host), Rust vi
 `rustup`, a host C compiler, Python 3 and Node (tested with 25).
 
 ```sh
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32-unknown-unknown aarch64-unknown-linux-musl
 rustup component add rust-src   # optional: enables the 64-bit wasm build
 
 make serve       # http://127.0.0.1:8000, with networking
@@ -58,7 +60,11 @@ make serve       # http://127.0.0.1:8000, with networking
 address to visit: the web server forwards `/relay/` to the relay. On the **Machine** view,
 select what to boot (the Alpine userland, a busybox-only hello, or a state saved on one of them), then press
 **Boot Linux**. The page finds the relay by itself and shows **services ok**. Clear the **relay**
-field under **Boot options** to boot a guest with no network. The environment variable `PORT` changes the
+field under **Boot options** to boot a guest with no network.
+
+The page shows the boot on the machine's console and then opens a terminal. **+** opens more, and closing one ends
+what runs in it. **Console**, on the right, goes back to the serial console, which has a shell of its own: leaving that one
+powers the machine off. A terminal starts the shell that `/etc/passwd` has for root, so a layer can choose another. The environment variable `PORT` changes the
 page's port, and `RELAY_ARGS` passes options to the relay (see [networking](#networking)).
 
 Everything the page offers to boot comes from the server (`GET /catalog`): kernels (`Image*` in
@@ -113,6 +119,29 @@ UDP and `ping` are on by default. The person running the relay can turn them off
 `make serve RELAY_ARGS="--allow-udp false"`. The performance panel shows what goes through the relay.
 
 A guest image built before networking existed needs `make linux layer` again.
+
+### The SDK
+
+`sdk/index.js` is what the page is built on. It needs a server for the layers and guest images, such as `make serve`:
+
+```js
+import { Machine, Store } from '/sdk/index.js';
+
+const store = new Store('/'), catalog = await store.catalog();
+const machine = await Machine.boot({
+  store, stack: await store.inspect([catalog.bases[0].digest]), kernel: catalog.kernels[0].url, initramfs: catalog.initramfs.url,
+});
+await machine.writeFile('/root/data.txt', 'b\na\n');
+const { stdout, stderr, exitCode } = await machine.exec('sort data.txt', { timeoutMs: 10_000 });
+
+const server = machine.spawn(['sh', '-c', 'while sleep 1; do date; done']); // stdout and stderr as they come
+const terminal = machine.terminal({ cols: 80, rows: 24 });                 // for xterm.js; there can be several
+machine.stop();
+```
+
+Commands run as root in root's home folder unless told otherwise, and may be asked for right after `boot()`. The comments in
+`sdk/machine.js` describe every call. A guest image built before this existed needs `make linux layer` again; until then
+its console still works. See [docs/DESIGN.md](docs/DESIGN.md#commands-terminals-and-files).
 
 ### Building layers from a recipe
 
@@ -189,6 +218,7 @@ count. For full coverage run `make programs linux layer` first, and
 | `crates/vfs` | layered content-addressed filesystem and 9P server |
 | `crates/web` | the WebAssembly interface |
 | `crates/cli` | native runner and layer builder |
+| `crates/agent` | runs in the guest: starts commands and terminals and handles files for the host |
 | `crates/net` | the guest's gateway (DHCP, DNS, TCP) and the relay wire format |
 | `crates/relay` | network relay service |
 | `sdk/` | the JavaScript SDK: machines in a Worker, the layer store client, the emulator's wrapper and wasm modules |

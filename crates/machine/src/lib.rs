@@ -1,7 +1,7 @@
 //! An ARM64 `virt`-style machine around the Subimago core.
 //!
 //! RAM, a GICv3, the generic timer, a 16550 UART, virtio-9p over a layered VFS, virtio-net behind a
-//! gateway, a test finisher, a generated device tree and native PSCI (so no firmware blob is needed).
+//! gateway, virtio-vsock, a test finisher, a generated device tree and native PSCI (so no firmware blob is needed).
 //! Time derives from retired instructions unless cores run at once, which keeps runs deterministic and lets
 //! idle time be skipped.
 
@@ -18,6 +18,7 @@ pub mod soc;
 mod uart;
 mod virtio;
 mod virtio_net;
+mod virtio_vsock;
 
 pub use machine::{Machine, MachineConfig, Stop};
 pub use mt::{CoreBus, CoreRunner, SharedSeg as Shared};

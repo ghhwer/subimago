@@ -1,0 +1,16 @@
+[package]
+name = "subimago-agent"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Runs in the guest: starts commands and terminals and reads and writes files for the host, over vsock."
+
+[lib]
+path = "src/proto.rs"
+
+[[bin]]
+name = "subimago-agent"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
