@@ -25,19 +25,14 @@ use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
-const USAGE: &str = "usage:
+const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a folder here. No server has to run, and nothing
+is sent to one. Only a guest with a network reaches out: during a build (unless --no-net), or with run --net.
+
+usage:
   subimago run LAYER [options]              boot a layer by its name or digest (Ctrl-A x quits)
   subimago build RECIPE [options]           make a layer from a recipe, and print its digest
   subimago build [NAME...] [options]        make the project's layers, or some and what they start from
-  subimago layer list                       the layers in the store
-  subimago layer show LAYER [--verify]      one of them; --verify reads all its data
-  subimago layer name LAYER NAME            give it a name to call it by, which the page shows too
-  subimago layer unname NAME                forget a name; the layer stays
-  subimago layer remove LAYER...            delete layers, with the data nothing else uses
-  subimago layer prune [--dry-run]          delete what unfinished uploads left (not while one is under way)
-  subimago layer prune --builds             delete the steps that builds saved to go on from
-  subimago layer build DIR [--exclude PATH]... [--template PATH]...
-                                            make a layer from a directory
+  subimago layer COMMAND                    list, show, name and remove the layers on this computer: `subimago layer help`
   subimago config show                      the settings, and where each is set
   subimago config set KEY VALUE [--user]    in the project's subimago.toml, or for all projects
 
@@ -69,6 +64,23 @@ The project's layers are listed in subimago.toml:
   [layers]
   python = \"recipes/python.recipe\"
   tools = \"recipes/tools.recipe\"            which may say FROM python";
+
+const LAYER_USAGE: &str = "The layers on this computer. These commands read and change a folder here and nothing else: no server is asked or told.
+A page served from the same folder shows the same layers and names.
+
+usage:
+  subimago layer list                       what is here
+  subimago layer show LAYER [--verify]      one layer; --verify reads all its data
+  subimago layer name LAYER NAME            give it a name to call it by
+  subimago layer unname NAME                forget a name; the layer stays
+  subimago layer remove LAYER...            delete layers from this computer, with the data nothing else uses
+  subimago layer prune [--dry-run]          delete what unfinished uploads from a page left (not while one is under way)
+  subimago layer prune --builds             delete the steps that builds saved to go on from
+  subimago layer build DIR [--exclude PATH]... [--template PATH]...
+                                            make a layer from a directory
+
+A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
+The folder is `store` in the settings (`subimago config show`), or --store DIR; names are kept in `images`, or --images DIR.";
 
 enum Event {
     Input(Vec<u8>),
@@ -348,6 +360,9 @@ impl Places {
         let config = load_config();
         let images = self.images.clone().unwrap_or_else(|| config.images());
         let store = self.store.clone().unwrap_or_else(|| config.store(&images));
+        if let Some(p) = [&images, &store].into_iter().find(|p| p.to_string_lossy().contains("://")) {
+            die(&format!("{}: the images and the store are folders on this computer, not an address", p.display()));
+        }
         (images, store)
     }
     fn layers(&self) -> Layers {
@@ -385,7 +400,12 @@ fn ago(t: SystemTime) -> String {
 }
 
 fn layer_command(mut args: impl Iterator<Item = String>) {
-    let command = args.next().unwrap_or_else(|| die(USAGE));
+    let command = args.next().unwrap_or("help".into());
+    match command.as_str() {
+        "help" | "-h" | "--help" => return println!("{LAYER_USAGE}"),
+        "push" | "pull" | "publish" => die("layer commands work on this computer only; there is no command that exchanges layers with a server"),
+        _ => {}
+    }
     let (mut places, mut given, mut flags) = (Places::default(), Vec::new(), Vec::new());
     let (mut exclude, mut templates) = (Vec::new(), Vec::new());
     while let Some(a) = args.next() {
@@ -408,7 +428,12 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
                 Err(e) => die(&format!("{dir}: {e}")),
             }
         }
-        ("list", []) => list(&places.layers()),
+        ("list", []) => {
+            let l = places.layers();
+            let dir = places.dirs().1;
+            eprintln!("On this computer, in {}:", dir.canonicalize().unwrap_or(dir).display()); // not part of the table
+            list(&l);
+        }
         ("show", [what]) => show(&places.layers(), what, !flags.is_empty()),
         ("name", [what, name]) => {
             let mut l = places.layers();
@@ -422,8 +447,8 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
             let found: Vec<_> = given.iter().map(|what| (what, l.find(what).unwrap_or_else(|e| die(&e)).digest)).collect();
             for (what, d) in found {
                 match l.remove(&d) {
-                    Ok(Some(f)) => println!("removed {what}: {} freed", size(f.bytes)),
-                    Ok(None) => println!("removed {what}; its data was kept, because the store has a damaged layer or lacks a base"),
+                    Ok(Some(f)) => println!("removed {what} from this computer: {} freed", size(f.bytes)),
+                    Ok(None) => println!("removed {what} from this computer; its data was kept, because the store has a damaged layer or lacks a base"),
                     Err(e) => die(&e),
                 }
             }
@@ -440,7 +465,7 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
             let kept = if f.recent > 0 { format!("; {} kept, being less than ten minutes old", f.recent) } else { String::new() };
             println!("{}{} unused files, {}{kept}", if dry { "" } else { "removed " }, f.blobs, size(f.bytes));
         }
-        _ => die(USAGE),
+        _ => die(LAYER_USAGE),
     }
 }
 

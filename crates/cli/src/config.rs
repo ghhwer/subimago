@@ -101,7 +101,7 @@ fn check(key: &str, value: &str) -> Result<(), String> {
         return Err(format!("{key} is the path of a {}", if PATHS.contains(&key) { "directory" } else { "recipe" }));
     }
     if value.contains("://") {
-        return Err(format!("{key}: servers are not supported yet, only paths"));
+        return Err(format!("{key} is a path on this computer, not an address"));
     }
     Ok(())
 }
@@ -283,7 +283,7 @@ mod tests {
             ("images = \"x", "closing quote"),
             ("images = \"a\\n\"", "backslash"),
             ("images = \"\"", "a directory"),
-            ("store = \"https://example.com\"", "servers"),
+            ("store = \"https://example.com\"", "on this computer"),
             ("[build]\ncores = 99", "1 to 16"),
             ("[build]\ncores = 1.5", "after the value"),
             ("[build]\ncores = 1\ncores = 2", "twice"),

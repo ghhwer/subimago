@@ -94,16 +94,19 @@ To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
 ### The command line
 
+The command line works on this computer. It builds, keeps and runs layers in a folder here, with no server running, and sends them
+nowhere. `subimago layer help` lists what it can do with them.
+
 ```sh
-cargo build --release -p subimago-cli      # then, as target/release/subimago:
+eval "$(make alias)"                       # builds it, and calls it `subimago` in this shell only
 subimago run alpine --net                  # boot in the terminal; Ctrl-A x quits
 subimago build recipes/example_python.recipe --name python
 subimago run python --mem 1024 --net
-subimago layer list                        # also show, name, unname, remove, prune and build
+subimago layer list                        # the layers on this computer
 ```
 
 A layer goes by its name, its digest or the first characters of that. The page shows the
-same names, and can give them in the **Catalog** and under **New layer**: they are `NAME.digest` files next to the guest images,
+same names, and can give them in the **Catalog**: they are `NAME.digest` files next to the guest images,
 which the server and the command line share. `subimago help` lists every option.
 
 Settings you would repeat go in `subimago.toml`, in the project's directory or any above it, or in
@@ -111,7 +114,7 @@ Settings you would repeat go in `subimago.toml`, in the project's directory or a
 
 ```toml
 images = "image/cache/linux"   # guest images; relative to this file
-store = "/srv/layers"          # layers; `store` in `images` if left out
+store = "/srv/layers"          # the folder with the layers; `store` in `images` if left out
 
 [build]                        # what a recipe's BUILD line does not say
 memory = 1024
@@ -138,10 +141,10 @@ in `/tmp` is not kept for the next build, so clean up and use such files in the 
 
 `subimago run` gives the guest one CPU core. `--cores N` gives it up to 16 that take turns
 (repeatable, no faster); add `--processes` (Linux) to run each in a process of its own. In the page,
-choose *cores* under Boot options or in New layer; they run at once where the browser can share memory
+choose *cores* under Boot options; they run at once where the browser can share memory
 between Workers (localhost or https). See [docs/SMP.md](docs/SMP.md).
 
-Memory and writable disk are `--mem MiB` and `--disk MiB`, and selectors in the same two places in the page.
+Memory and writable disk are `--mem MiB` and `--disk MiB`, and selectors in the same place in the page.
 2 GiB of memory and more uses the 64-bit module, which is slower and runs one core at a time.
 
 `make help` lists every target.
@@ -193,12 +196,12 @@ its console still works. See [docs/DESIGN.md](docs/DESIGN.md#commands-terminals-
 changed as one new layer:
 
 ```sh
-cargo build --release -p subimago-cli                # needs `make linux layer` first
-target/release/subimago build recipes/example_python.recipe --name python  # prints the new layer's digest
+eval "$(make alias)"                                      # needs `make linux layer` first
+subimago build recipes/example_python.recipe --name python  # prints the new layer's digest
 ```
 
 ```
-FROM alpine                     # alpine, hello or a digest, then any layers to stack on it
+FROM alpine                     # alpine, hello, or a layer by name or digest
 BUILD memory=1024 cores=4       # the machine that builds (see below); optional
 COPY hello.sh /usr/local/bin/   # from the recipe's directory; only before the first RUN
 RUN apk add --no-cache python3  # stops at the first failure; `\` continues a line
@@ -213,12 +216,11 @@ More cores help commands that do several things at once, such as `make -j`; a pa
 `--mem`, `--disk`, `--cores` and `--timeout` win over it.
 
 The layer goes into the page's store unless you choose another, so it appears on the **Machine**
-view under its base. A recipe has networking unless you pass `--no-net`. There is no build cache:
-every run does all the steps again. Two layers built separately on `alpine` cannot be stacked on
-each other; to get both, put the first one's digest on the second recipe's `FROM` line.
+view under its base. A recipe has networking unless you pass `--no-net`. Two layers built separately
+on `alpine` cannot be stacked on each other; to get both, begin the second recipe with `FROM` and the first one's name.
 
-The page does the same under **New layer**: choose what to build on, add files if you need any, and write
-the commands one per line, for example `RUN apk add --no-cache python3`.
+The page does not build layers: press **Refresh list** in its **Catalog** to see a new one. An app can, with `buildLayer` and
+`runCommands` of the SDK.
 
 ### Layers that need a key
 
@@ -234,9 +236,8 @@ A recipe does it with `TEMPLATE app.conf /etc/app.conf`. The file is added after
 needs no key, and the commands do not see the file. To run a program with its key, boot the finished layer.
 `recipes/example_template.recipe` is a small one to start from.
 
-In the page, make such a layer under **New layer**: write the file with its placeholder, press **Create
-layer**, then **Select it in Machine**. The page asks for the value above **Boot Linux** and keeps it in
-memory only.
+In the page, select such a layer: it asks for the value above **Boot Linux** and keeps it in
+memory unless you save it.
 
 Saving a session is refused if it would put the value in a layer.
 See [docs/STORAGE.md](docs/STORAGE.md#template-layers).

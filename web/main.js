@@ -1,10 +1,8 @@
 import {
-  Machine, Store, checkLayer, paramsOf, hasMemory64, parseManifest, fmtBytes, compatibleStack, mergeStack, buildLayer, joinLayers, stackId,
-  parseCommands, runCommands, keptLayers, dropLayers, savedSecrets, saveSecret, deleteSecret, secretFromFile,
+  Machine, Store, paramsOf, hasMemory64, fmtBytes, compatibleStack, keptLayers, dropLayers, savedSecrets, saveSecret, deleteSecret, secretFromFile,
 } from '../sdk/index.js';
 import './stack-panel.js';
 import './catalog-panel.js';
-import './builder-panel.js';
 import './secrets-panel.js';
 import './changes-panel.js';
 import './telemetry-panel.js';
@@ -12,9 +10,9 @@ import { Terminals } from './terminals.js';
 
 const $ = (id) => document.getElementById(id);
 const terminals = new Terminals($('terms'), $('panes'));
-// The views: the machine (set up before boot, a console after), the catalog, making a layer, and secrets.
+// The views: the machine (set up before boot, a console after), the catalog, and secrets.
 function showView(name) {
-  for (const v of ['machine', 'catalog', 'builder', 'secrets']) {
+  for (const v of ['machine', 'catalog', 'secrets']) {
     $(`view-${v}`).classList.toggle('active', v === name);
     $(`tab-${v}`).setAttribute('aria-selected', String(v === name));
   }
@@ -26,13 +24,12 @@ function showScreen(name) {
 $('tab-machine').onclick = () => showView('machine');
 $('tab-catalog').onclick = () => { refreshKept(); showView('catalog'); };
 $('tab-secrets').onclick = () => { loadSecrets(); showView('secrets'); };
-$('tab-builder').onclick = () => { maker.suggested = [baseDigest, ...extra].at(-1); refreshKnown(); showView('builder'); };
 addEventListener('resize', () => terminals.fit());
 // Its room also changes without the window: the strip below wraps as chips are added.
 if (globalThis.ResizeObserver) new ResizeObserver(() => terminals.fit()).observe($('panes'));
 
 const app = document.querySelector('main'); // every panel's events end up here
-const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes'), maker = $('maker'), secretsView = $('secrets');
+const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes'), secretsView = $('secrets');
 const HEX = /^[0-9a-f]{64}$/;
 const options = new URLSearchParams(location.search); // ?wasm64, ?nojit, ?nothreads, ?netprivate
 const store = new Store(); // the server this page came from (scripts/serve.py), see docs/STORAGE.md
@@ -257,7 +254,7 @@ async function loadCatalog() {
   renderBases();
 }
 function renderBases() {
-  builder.bases = runningView.bases = catalogView.bases = maker.bases = bases;
+  builder.bases = runningView.bases = catalogView.bases = bases;
 }
 
 // ---- the layer stack: what is in it, and whether it can be trusted ----
@@ -435,7 +432,7 @@ function renderPanel(notice) {
 async function refreshKnown() {
   store.unused().catch(() => null).then((v) => { catalogView.unused = v; }); // looks at every blob: nothing waits for it
   const list = await store.layers().catch(() => []); // shown as empty
-  builder.known = runningView.known = catalogView.store = maker.store = listing = list;
+  builder.known = runningView.known = catalogView.store = listing = list;
 }
 
 catalogView.fetchBlob = async (d) => {
@@ -503,20 +500,14 @@ app.addEventListener('layer-delete', async ({ detail: { digest } }) => {
   await refreshStack();
 });
 
-/** Call a layer `name` in the store. False if the person would rather leave the name where it is. */
-async function giveName(name, digest) {
-  const other = listing.find((l) => l.digest !== digest && l.names?.includes(name));
-  if (other && !confirm(`${name} is layer ${other.digest.slice(0, 12)}… now. Move the name to ${digest.slice(0, 12)}…?`)) return false;
-  await store.setName(name, digest);
-  return true;
-}
-
 app.addEventListener('layer-name', async ({ detail: { digest } }) => {
   const old = listing.find((l) => l.digest === digest)?.names?.[0] ?? '';
   const name = prompt(`What to call layer ${digest.slice(0, 12)}…, here and on the command line.${old ? ' Leave it empty to remove the name.' : ''}`, old)?.trim();
   if (name === undefined || name === old) return;
   try {
-    if (name && !await giveName(name, digest)) return;
+    const other = name && listing.find((l) => l.digest !== digest && l.names?.includes(name));
+    if (other && !confirm(`${name} is layer ${other.digest.slice(0, 12)}… now. Move the name to ${digest.slice(0, 12)}…?`)) return;
+    if (name) await store.setName(name, digest);
     if (old) await store.removeName(old);
     setStatus(name ? `layer ${digest.slice(0, 12)}… is now ${name}` : `layer ${digest.slice(0, 12)}… has no name now`);
   } catch (e) {
@@ -597,77 +588,6 @@ for (const id of ['cores', 'ram', 'disk', 'load']) {
   $(id).onchange = () => localStorage.setItem(key, $(id).value);
 }
 
-// ---- making a layer from files ----
-
-let made = null;     // the last one, for the "use it" button
-let building = null; // AbortController while a layer is being made
-app.addEventListener('layer-cancel', () => building?.abort());
-app.addEventListener('layer-create', async ({ detail: { on, name, items, commands, cores, ramMib, spaceMib } }) => {
-  if (building) return;
-  building = new AbortController();
-  maker.notice = null;
-  maker.busy = true;
-  try {
-    const steps = parseCommands(commands);
-    await refreshKnown();
-    const state = listing.find((l) => l.digest === on);
-    if (!state) throw new Error('what it was to be built on is no longer in the store');
-    const stack = [...(state.chain ?? []), on];
-    const under = await store.readStack(stack).catch((e) => { throw e.layer === undefined ? e : new Error(`layer ${e.layer} under it is ${e.status}`); });
-    const layer = steps.length ? await buildInMachine(under, items, steps, { cores, ramMib, spaceMib }, building.signal)
-      : await buildLayer(items, mergeStack(under.parsed), await stackId(stack));
-    await checkLayer(under, layer); // before anything is uploaded
-    await store.upload(layer, { signal: building.signal, progress: (done, total) => { maker.progress = { done, total }; } });
-    if ((await store.get(layer.digest, { fresh: true })).status !== 'ok') throw new Error('the saved layer did not verify when read back');
-    made = layer.digest;
-    // The layer is safe by now: a name that cannot be used is no reason to say otherwise.
-    const unnamed = name ? await giveName(name, made).then((ok) => (ok ? '' : ' It has no name.'), (e) => ` It has no name: ${e.message}.`) : '';
-    await refreshKnown();
-    maker.done(made);
-    maker.notice = { kind: 'info', text: `Saved layer ${made.slice(0, 12)}…${layer.params.length ? `. It asks for ${layer.params.join(', ')} at boot` : ''}.${unnamed}`, action: { event: 'layer-made-use', label: 'Select it in Machine' } };
-  } catch (e) {
-    maker.notice = { kind: 'error', text: `Not saved: ${building.signal.aborted ? 'cancelled' : e.message}` };
-  } finally {
-    building = null;
-    maker.busy = false;
-  }
-});
-
-/** One layer from files and commands: the files are in place when a machine boots, and what it holds after the
- *  commands is saved. Files to fill in are added to the result, so building needs none of their values. */
-async function buildInMachine(stack, items, steps, { cores, ramMib, spaceMib }, signal) {
-  const builtOn = await stackId(stack.digests), below = mergeStack(stack.parsed);
-  const templates = items.filter((it) => it.kind === 'file' && it.template);
-  const files = items.filter((it) => !templates.includes(it));
-  if (templates.length) await buildLayer(templates, below, builtOn); // what is wrong with them should show before the long part
-  const draft = files.length ? await buildLayer(files, below, builtOn) : null;
-  // The layers under it may have templates of their own, and those are part of the machine.
-  await loadSecrets();
-  const needed = paramsOf(stack.parsed);
-  const missing = needed.filter((n) => !hasSecret(n));
-  if (missing.length) throw new Error(`what it is built on needs ${missing.join(', ')}: save it under Secrets first`);
-  if (needed.length) maker.log(`secrets given to this machine: ${needed.join(', ')}`);
-  const relay = await relayConfig();
-  const vm = await Machine.boot({ ...machineOptions(cores, ramMib), cmdline: `${$('cmdline').value} quiet`, stack, draft, spaceMib, relay, secrets: secrets() });
-  if (cores > 1 && !vm.build.threads) maker.log(`note: the ${cores} cores take turns here, which is no faster than one`);
-  if (!relay) maker.log('note: no relay, so this machine has no network');
-  const run = await runCommands(vm, steps, { log: (line) => maker.log(line), signal });
-  if (!run.digest && !templates.length) throw new Error('the commands changed nothing');
-  if (!run.digest) return buildLayer(templates, below, builtOn);
-  const manifest = parseManifest(new TextDecoder().decode(run.blobs.find((b) => b.digest === run.digest).bytes));
-  // Of the files' data, keep what the commands left in place.
-  const used = new Set(manifest.entries.flatMap((e) => e.chunks.map((c) => c.digest)));
-  const layer = { digest: run.digest, params: [], blobs: [...(draft?.blobs ?? []).filter((b) => used.has(b.digest)), ...run.blobs.filter((b) => used.has(b.digest) || b.digest === run.digest)] };
-  return templates.length ? joinLayers(layer, await buildLayer(templates, mergeStack([...stack.parsed, manifest]), builtOn)) : layer;
-}
-
-app.addEventListener('layer-made-use', () => {
-  if (running) return setStatus('stop the machine first', true);
-  showView('machine');
-  showScreen('setup');
-  builder.emit('layer-use', { digest: made });
-});
-
 /** Show what a machine that was just started says. */
 function watchMachine() {
   lastStatus = null;
@@ -729,13 +649,12 @@ function stop() {
   setRunning(false);
 }
 
-/** What every machine of this page has in common. */
-function machineOptions(cores, memoryMib) {
+function machineOptions() {
   const kernel = catalog.kernels.find((k) => k.id === $('kernel').value);
   if (!kernel) throw new Error('the server offers no kernel. Run `make linux` there.');
   if (!catalog.initramfs) throw new Error('the server offers no initramfs. Run `make layer` there.');
   return {
-    store, kernel: kernel.url, initramfs: catalog.initramfs.url, cores, memoryMib, cmdline: $('cmdline').value, loadAhead: $('load').value === 'ahead',
+    store, kernel: kernel.url, initramfs: catalog.initramfs.url, cores: +$('cores').value, memoryMib: +$('ram').value, cmdline: $('cmdline').value, loadAhead: $('load').value === 'ahead',
     jit: !options.has('nojit'), wide: options.has('wasm64'), threads: !options.has('nothreads'),
   };
 }
@@ -761,7 +680,7 @@ $('boot').onclick = async () => {
       return setStatus(`enter a value for ${missing.join(', ')}`, true);
     }
     known = [];
-    show(await Machine.boot({ ...machineOptions(+$('cores').value, +$('ram').value), stack: info, spaceMib: +$('disk').value, relay: await relayConfig(), secrets: secrets() }));
+    show(await Machine.boot({ ...machineOptions(), stack: info, spaceMib: +$('disk').value, relay: await relayConfig(), secrets: secrets() }));
     $('commit').disabled = false;
     setStatus('booting…');
   } catch (e) {

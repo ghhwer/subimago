@@ -130,7 +130,8 @@ class CatalogPanel extends Panel {
         h('span', { class: 'grow' }, `${this.#unused.blobs} blobs (${fmtBytes(this.#unused.bytes)}) belong to no layer, as an upload that did not finish leaves them.`),
         h('button', { class: 'b danger', id: 'prune', onclick: () => this.emit('prune') }, 'Clean up'))],
       this.#unused?.recent > 0 && h('div', { class: 'dim', style: 'margin-top:.4rem' }, `${this.#unused.recent} more are too recent to judge: their layer may still be uploading.`),
-      h('div', { class: 'row', style: 'margin-top:.6rem' }, h('button', { class: 'b', onclick: () => this.emit('refresh-known') }, 'Refresh list')),
+      h('div', { class: 'row', style: 'margin-top:.6rem' }, h('button', { class: 'b', onclick: () => this.emit('refresh-known') }, 'Refresh list'),
+        h('span', { class: 'dim', id: 'how' }, 'New layers are made on the command line: ', h('span', { class: 'mono' }, 'subimago build RECIPE --name NAME'))),
     ];
   }
 

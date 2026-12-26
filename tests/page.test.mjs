@@ -335,29 +335,15 @@ test('one health indicator, and saved states that bring their dependencies with 
 
 test('layers are given names, which every view shows', async (t) => {
   if (!ready) return t.skip();
-  const Ev = panel.ownerDocument.defaultView.Event, maker = $('maker'), q = (sel) => maker.shadowRoot.querySelector(sel);
-  const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
-  const make = async (path, name) => {
-    maker.notice = null;
-    click(q('[data-new=dir]'));
-    type(q('[data-field=path]'), path);
-    type(q('#name'), name);
-    click(q('#create'));
-    await wait(() => /Saved layer/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
-    return q('.notice').textContent;
-  };
+  const on = sha(`subimago-stack 1\n${panel.stack[0].digest}\n`);
+  const [first, second] = [await put(`subimago-layer 1\nbuilt_on ${on}\nsealed 0\nD opt/first 755 0 0 0\n`), await put(`subimago-layer 1\nbuilt_on ${on}\nsealed 0\nD opt/second 755 0 0 0\n`)];
+  assert.ok((await fetch(`${base}/names/first`, { method: 'PUT', body: JSON.stringify({ digest: first }) })).ok); // as the command line would
   const called = async () => new Map((await (await fetch(`${base}/layers`)).json()).flatMap((l) => l.names.map((n) => [n, l.digest])));
   const of = (p, d) => card(p, d)?.querySelector('b.name')?.textContent;
-  click($('tab-builder'));
-  await wait(() => q('#on')?.options.length > 0, 'states to build on');
-  assert.doesNotMatch(await make('/opt/first', 'first'), /no name/);
-  const first = (await called()).get('first');
-  assert.equal(q('#name').value, '', 'the next one starts without');
-  assert.match(q('#on').selectedOptions[0].textContent, /first/, 'and is built on this one, by its name');
-  assert.match(await make('/opt/second', 'Not Good'), /It has no name: a name is a letter/, 'saved all the same');
-  const second = q('#on').value;
   click($('tab-catalog'));
   click(button(catalog.shadowRoot, 'Layers')); // it may be browsing
+  assert.match(catalog.shadowRoot.querySelector('#how').textContent, /subimago build/);
+  click(button(catalog.shadowRoot, 'Refresh list'));
   await wait(() => card(catalog, second), 'both in the catalog');
   assert.deepEqual([of(catalog, first), of(panel, first), of(catalog, second)], ['first', 'first', undefined]);
 
@@ -385,29 +371,15 @@ test('layers are given names, which every view shows', async (t) => {
   assert.equal((await called()).size, 0);
 });
 
-test('a layer with a key is made in the page, asks for it before boot, and gives it to the worker only', async (t) => {
+test('a layer with a key asks for it before boot, and gives it to the worker only', async (t) => {
   if (!ready) return t.skip();
   const Ev = panel.ownerDocument.defaultView.Event;
-  const maker = $('maker'), q = (sel) => maker.shadowRoot.querySelector(sel);
   const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
   const saved = panel.stack.slice(1).map((l) => l.digest), root = panel.stack[0].digest;
-  click($('tab-builder'));
-  await wait(() => q('#on')?.options.length > 0, 'states to build on');
-  assert.equal(q('#create').disabled, true, 'nothing to make yet');
-  q('#on').value = root;
-  q('#on').dispatchEvent(new Ev('change'));
-  click(q('[data-new=file]'));
-  type(q('[data-field=path]'), '/tmp/app.conf');
-  type(q('textarea'), 'key={{subimago:API_KEY}}\n');
-  assert.equal(q('[data-field=template]').checked, true, 'the placeholder is noticed');
-  assert.match(q('.card.item').textContent, /asks for API_KEY/);
-  click(q('#create'));
-  await wait(() => /Not saved: .*mounts something else/.test(q('.notice')?.textContent ?? ''), 'a path nobody would see is refused');
-  type(q('[data-field=path]'), '/etc/app.conf');
-  click(q('#create'));
-  await wait(() => /Saved layer .* asks for API_KEY/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
-  click(button(maker.shadowRoot, 'Select it in Machine'));
-  await wait(() => panel.stack.length === 2 && panel.stack[1].digest !== saved[0], 'selected');
+  const text = 'key={{subimago:API_KEY}}\n';
+  const made = await put(`subimago-layer 1\nbuilt_on ${sha(`subimago-stack 1\n${root}\n`)}\nsealed 0\nP API_KEY\nT etc/app.conf 600 0 0 0 ${text.length} ${await put(text)}:${text.length}\n`);
+  panel.dispatchEvent(new CustomEvent('layer-use', { detail: { digest: made }, bubbles: true }));
+  await wait(() => panel.stack.length === 2 && panel.stack[1].digest === made, 'selected');
   const layer = panel.stack[1];
   assert.deepEqual([layer.usable, layer.builtOn, panel.stack[0].digest], [true, true, root]);
   await wait(() => /needs API_KEY/.test(card(panel, layer.digest).textContent), 'the card says so');
@@ -534,69 +506,6 @@ test('a cached layer is read from this browser, and a damaged copy is not used',
   click(button(catalog.shadowRoot, 'Clear cache'));
   await wait(() => !catalog.shadowRoot.querySelector('#kept'), 'cleared');
   assert.equal((await keptBlobs(all)).size, 0);
-  click($('tab-machine'));
-});
-
-test('commands run in a machine of their own, and files, commands and templates make one layer', async (t) => {
-  if (!ready) return t.skip();
-  const Ev = panel.ownerDocument.defaultView.Event;
-  const maker = $('maker'), q = (sel) => maker.shadowRoot.querySelector(sel);
-  const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
-  const root = panel.stack[0].digest;
-  const file = (path, text) => { click(q('[data-new=file]')); type(q('[data-field=path]'), path); type(q('textarea:not(#commands)'), text); };
-  const say = (w, text) => w.onmessage({ data: { type: 'output', data: new TextEncoder().encode(text) } });
-  let agent;
-  const typed = () => agent.seen.map((args) => args[2]);
-  // The stub takes the place of the guest: it answers each command with `reply(command)`.
-  const build = async (reply) => {
-    workers.length = 0;
-    click(q('#create'));
-    await wait(() => workers.length === 1, () => 'worker: ' + q('.notice')?.textContent, 30000);
-    const w = workers[0];
-    agent = fakeAgent(w, ([, , command]) => reply(command));
-    say(w, 'boot messages\r\n/ # \x1b[6n');
-    await wait(() => w.sent.some((m) => m.type === 'commit') || q('#create').textContent === 'Create layer', () => typed().join());
-    return w;
-  };
-  click($('tab-builder'));
-  await wait(() => q('#on')?.options.length > 0, 'states');
-  q('#on').value = root;
-  q('#on').dispatchEvent(new Ev('change'));
-  file('/opt/tool/conf', 'plain');
-  file('/opt/tool/key', '{{subimago:TOOL_KEY}}');
-  type(q('#commands'), 'RUN apk add thing\necho hi');
-
-  // A command that fails: nothing is saved, and what was entered is still there.
-  await build((s) => (s.includes('apk add thing') ? { print: 'ERROR: no such package\n', status: 1 } : {}));
-  await wait(() => /Not saved: .apk add thing. failed with status 1/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
-  assert.match(q('#log').textContent, /RUN apk add thing\nERROR: no such package/);
-  assert.match(q('#commands').value, /echo hi/);
-
-  // Cancelling while it boots.
-  workers.length = 0;
-  click(q('#create'));
-  await wait(() => workers.length === 1, 'worker', 30000);
-  click(q('#cancel'));
-  await wait(() => /Not saved: cancelled/.test(q('.notice')?.textContent ?? ''), 'cancelled');
-
-  const w = await build(() => ({}));
-  const { fs, type: first } = w.sent[0];
-  assert.deepEqual([first, fs.base, fs.layers, fs.params], ['start', root, [], {}], 'no value is asked for');
-  const draft = fs.blobs.map((b) => new TextDecoder().decode(b)).find((b) => sha(b) === fs.draft);
-  assert.match(draft, /F opt\/tool\/conf/);
-  assert.doesNotMatch(draft, /key/, 'commands do not see a file that asks for a key');
-  assert.match(typed().at(-1), /^sync/);
-  // The guest's commit: the draft and what the commands did.
-  const made = draft.trimEnd() + '\nD opt/tool/zz 755 0 0 0\n';
-  w.onmessage({ data: { type: 'commit', digest: sha(made), blobs: [{ digest: sha(made), bytes: new Uint8Array(Buffer.from(made)) }] } });
-  await wait(() => /Saved layer .* asks for TOOL_KEY/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
-  const digest = q('#on').value; // the next one goes on top of it
-  const text = readFileSync(`${storeDir}/${digest}`, 'utf8');
-  assert.match(text, /P TOOL_KEY\n[\s\S]*F opt\/tool\/conf .*\nT opt\/tool\/key .*\nD opt\/tool\/zz/);
-  assert.ok(existsSync(`${storeDir}/${sha('plain')}`), 'the data of the files is uploaded');
-  assert.ok(!existsSync(`${storeDir}/${sha(made)}`), 'the layer without the template is not');
-  assert.equal(q('#commands').value, '');
-  workers.length = 0;
   click($('tab-machine'));
 });
 
