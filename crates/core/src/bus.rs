@@ -1,82 +1,61 @@
-/// The physical address was not backed by anything (or the device refused the
-/// access). The CPU turns this into the right access-fault exception.
+/// The physical address was not backed by anything: becomes an external abort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusError;
 
-/// The physical address space seen by the CPU. `size` is 1, 2, 4 or 8 bytes;
-/// values are little-endian and zero-extended.
+/// The interrupt controller's system-register interface, as seen by one core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gic {
+    /// ICC_IAR1_EL1: acknowledge the highest pending interrupt.
+    Iar,
+    /// ICC_HPPIR1_EL1
+    Hppir,
+    /// ICC_EOIR1_EL1
+    Eoir,
+    /// ICC_DIR_EL1
+    Dir,
+    /// ICC_PMR_EL1
+    Pmr,
+    /// ICC_BPR1_EL1
+    Bpr,
+    /// ICC_CTLR_EL1
+    Ctlr,
+    /// ICC_IGRPEN1_EL1
+    Igrpen,
+    /// ICC_RPR_EL1
+    Rpr,
+    /// ICC_SGI1R_EL1
+    Sgi,
+}
+
+/// The physical address space and the interrupt controller. `size` is 1, 2, 4 or 8 bytes; values
+/// are little-endian and zero-extended.
 pub trait Bus {
     fn load(&mut self, addr: u64, size: u8) -> Result<u64, BusError>;
     fn store(&mut self, addr: u64, size: u8, value: u64) -> Result<(), BusError>;
-
-    /// Other harts access this bus at the same time (on other threads), so a read-modify-write
-    /// must go through [`Bus::cas`] to be atomic.
+    /// Main RAM: host pointer, length, physical base. It must not move while the CPU exists.
+    fn ram(&mut self) -> (*mut u8, usize, u64);
+    /// Other cores run at the same time, on other threads.
     #[inline(always)]
     fn shared(&self) -> bool {
         false
     }
-
-    /// Store `new` at `addr` if it still holds `old` (both zero-extended, `size` bytes), as one
-    /// atomic step. `Ok(Ok(()))`: swapped; `Ok(Err(current))`: it held something else. The default
-    /// is for a bus nobody else touches.
-    fn cas(&mut self, addr: u64, size: u8, old: u64, new: u64) -> Result<Result<(), u64>, BusError> {
-        let cur = self.load(addr, size)?;
-        if cur == old {
-            self.store(addr, size, new)?;
-            Ok(Ok(()))
-        } else {
-            Ok(Err(cur))
-        }
+    fn gic_read(&mut self, core: usize, reg: Gic) -> u64;
+    fn gic_write(&mut self, core: usize, reg: Gic, v: u64);
+    /// The level of a core's private interrupt (the timer).
+    fn set_ppi(&mut self, core: usize, irq: u32, level: bool);
+    /// Whether an interrupt is signalled to this core.
+    fn irq_line(&mut self, core: usize) -> bool;
+    /// A broadcast TLB or instruction-cache invalidation: tell the other cores. `op` is opaque to
+    /// the bus and goes to [`crate::Cpu::remote`] there. `asid`: only that address space is concerned,
+    /// so a core running another one may do it later, before it enters this one (see `enter`).
+    fn broadcast(&mut self, _core: usize, _op: [u64; 2], _asid: Option<u16>) {}
+    /// The core is about to use this address space: returns what others want done before.
+    fn enter(&mut self, _core: usize, _asid: u16) -> Vec<[u64; 2]> {
+        Vec::new()
     }
-
-    /// The main RAM as `(bytes, base address)`, if it is one flat region.
-    /// Lets the CPU skip the generic `load`/`store` for ordinary memory.
-    #[inline(always)]
-    fn ram(&mut self) -> Option<(&mut [u8], u64)> {
+    /// Wait until the other cores have done what this one broadcast: `None` once they have, else
+    /// what they want from this core meanwhile (call again after doing it).
+    fn sync(&mut self, _core: usize) -> Option<Vec<[u64; 2]>> {
         None
-    }
-}
-
-/// Flat RAM mapped at `base`.
-pub struct Ram {
-    pub base: u64,
-    pub data: Vec<u8>,
-}
-
-impl Ram {
-    pub fn new(base: u64, len: usize) -> Self {
-        Self { base, data: vec![0; len] }
-    }
-
-    fn range(&self, addr: u64, size: u8) -> Option<std::ops::Range<usize>> {
-        let off = addr.checked_sub(self.base)? as usize;
-        let end = off.checked_add(size as usize)?;
-        (end <= self.data.len()).then_some(off..end)
-    }
-
-    /// Copy `bytes` into RAM at physical address `addr`.
-    pub fn write_bytes(&mut self, addr: u64, bytes: &[u8]) {
-        let off = (addr - self.base) as usize;
-        self.data[off..off + bytes.len()].copy_from_slice(bytes);
-    }
-}
-
-impl Bus for Ram {
-    #[inline(always)]
-    fn ram(&mut self) -> Option<(&mut [u8], u64)> {
-        Some((&mut self.data, self.base))
-    }
-
-    fn load(&mut self, addr: u64, size: u8) -> Result<u64, BusError> {
-        let r = self.range(addr, size).ok_or(BusError)?;
-        let mut buf = [0u8; 8];
-        buf[..size as usize].copy_from_slice(&self.data[r]);
-        Ok(u64::from_le_bytes(buf))
-    }
-
-    fn store(&mut self, addr: u64, size: u8, value: u64) -> Result<(), BusError> {
-        let r = self.range(addr, size).ok_or(BusError)?;
-        self.data[r].copy_from_slice(&value.to_le_bytes()[..size as usize]);
-        Ok(())
     }
 }

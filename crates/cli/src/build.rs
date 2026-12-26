@@ -318,13 +318,10 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     }
     let needs = fs.check_templates(&templates)?;
 
-    let mut m = Machine::new(MachineConfig { ram_mib: o.mem, sbi: true, fast_forward: false, ..Default::default() });
-    if !crate::NO_JIT.load(std::sync::atomic::Ordering::Relaxed) {
-        m.cpu.jit_enable(0);
-    }
+    let mut m = Machine::new(MachineConfig { ram_mib: o.mem, firmware: true, fast_forward: false, ..Default::default() });
     m.attach_fs("root", fs);
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let mut cmdline = "console=ttyS0 earlycon=sbi panic=-1 quiet rdinit=/init".to_string();
+    let mut cmdline = "console=ttyS0 panic=-1 quiet rdinit=/init".to_string();
     if o.network {
         m.attach_net(NetConfig { seed: since.as_nanos() as u64, ..Default::default() });
         cmdline += &format!(" subimago.epoch={}", since.as_secs());

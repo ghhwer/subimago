@@ -447,7 +447,7 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.deepEqual(start.fs.layers, [panel.stack[1].digest]);
   assert.equal(start.fs.blobs.length, 2, 'manifests only: data streams later');
   assert.equal(start.fs.storeUrl, 'blob/');
-  assert.deepEqual([start.ramMib, start.harts, start.fs.spaceMib], [512, 1, 1024], 'as set below, and one core');
+  assert.deepEqual([start.ramMib, start.cores, start.fs.spaceMib], [512, 1, 1024], 'as set below, and one core');
   assert.equal(localStorage.getItem('subimago.ram'), '512', 'remembered');
   assert.equal(new Set(start.fs.ahead.map((c) => c.digest)).size, start.fs.ahead.length);
   assert.ok(start.fs.ahead.length > 50 && start.fs.ahead.every((c) => c.len > 0), 'the layers’ data, to load ahead');
@@ -459,7 +459,7 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   for (const id of ['machinetoggle', 'changestoggle']) assert.equal($(id).disabled, false, id);
 
   // The feature strip shows what the worker says it is running.
-  workers[0].onmessage({ data: { type: 'features', bits: 64, ramMib: 256, jit: true, jitWhy: null, sbi: true } });
+  workers[0].onmessage({ data: { type: 'features', bits: 64, ramMib: 256, jit: true, jitWhy: null, firmware: true } });
   workers[0].onmessage({ data: { type: 'status', state: 'running', instret: 1e6, ms: 100, fetchedBytes: 0, jit: { blocks: 7, bytes: 2048 } } });
   const strip = () => $('features').textContent;
   assert.match(strip(), /guest memory 64-bit/);

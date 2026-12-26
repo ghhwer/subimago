@@ -37,8 +37,8 @@ echo "base layer $(cat "$L/base.digest")"
 D="$L/demofs"
 rm -rf "$D" && mkdir -p "$D"/{lib,sbin,etc,dev,proc,sys,tmp,run,root}
 cp -a "$L/rootfs/bin" "$D/bin"
-cp "$L/rootfs/lib/ld-musl-riscv64.so.1" "$D/lib/"
-ln -s ld-musl-riscv64.so.1 "$D/lib/libc.musl-riscv64.so.1"
+cp "$L/rootfs/lib/ld-musl-aarch64.so.1" "$D/lib/"
+ln -s ld-musl-aarch64.so.1 "$D/lib/libc.musl-aarch64.so.1"
 cat > "$D/sbin/subimago-init" <<'INIT'
 #!/bin/sh
 export PATH=/bin HOME=/root TERM=linux
@@ -55,8 +55,8 @@ echo "hello base layer $(cat "$L/demo.digest")"
 I="$L/initrd9p"
 rm -rf "$I" && mkdir -p "$I/bin" "$I/lib"
 cp "$L/rootfs/bin/busybox" "$I/bin/busybox"
-cp "$L/rootfs/lib/ld-musl-riscv64.so.1" "$I/lib/"
-ln -s ld-musl-riscv64.so.1 "$I/lib/libc.musl-riscv64.so.1"
+cp "$L/rootfs/lib/ld-musl-aarch64.so.1" "$I/lib/"
+ln -s ld-musl-aarch64.so.1 "$I/lib/libc.musl-aarch64.so.1"
 for a in sh mount mkdir umount switch_root echo sleep poweroff; do ln -s busybox "$I/bin/$a"; done
 cat > "$I/init" <<'INIT'
 #!/bin/sh

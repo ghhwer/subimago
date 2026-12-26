@@ -130,9 +130,9 @@ async function wasmBytes() {
 
 const BIG = 2048; // MiB of guest RAM from which only the 64-bit build will do
 
-/** The module for a machine with `harts` cores. Several run at once if the page may share memory and the build for it
+/** The module for a machine with `cores` cores. Several run at once if the page may share memory and the build for it
  *  is there; otherwise they take turns on one thread, which works but is no faster. */
-async function machineWasm(harts, ramMib) {
+async function machineWasm(cores, ramMib) {
   if (ramMib >= BIG) {
     if (!hasMemory64()) throw new Error('this browser cannot give a machine 2 GiB of memory or more: pick less');
     const wasm = await fetchBytes('subimago64.wasm').catch(() => { throw new Error('2 GiB of memory or more needs subimago64.wasm (make web)'); });
@@ -140,7 +140,7 @@ async function machineWasm(harts, ramMib) {
     build.why = 'for 2 GiB of memory or more';
     return { wasm, threads: false };
   }
-  if (harts > 1 && globalThis.crossOriginIsolated && !new URLSearchParams(location.search).has('nothreads')) {
+  if (cores > 1 && globalThis.crossOriginIsolated && !new URLSearchParams(location.search).has('nothreads')) {
     try {
       const wasm = await fetchBytes('subimago-mt.wasm');
       build.file = 'subimago-mt.wasm';
@@ -174,10 +174,10 @@ function renderFeatures() {
   if (r) {
     chips.push(chip('guest memory', `${r.bits}-bit`, r.bits === 64 ? 'on' : 'off', `${build.file}${build.why ? ` (${build.why})` : ''}: ${r.bits === 64 ? 'RAM can exceed 4 GiB' : 'RAM limited to under 4 GiB'}`));
     chips.push(chip('RAM', r.ramMib >= 1024 ? `${(r.ramMib / 1024).toFixed(1)} GiB` : `${r.ramMib} MiB`));
-    chips.push(chip('cores', `${r.harts}${r.harts > 1 ? (r.threads ? ' at once' : ' taking turns') : ''}`, r.threads ? 'on' : '', r.harts > 1 && !r.threads ? 'no faster than one: this needs subimago-mt.wasm (make web) and a page that may share memory (localhost or https)' : ''));
+    chips.push(chip('cores', `${r.cores}${r.cores > 1 ? (r.threads ? ' at once' : ' taking turns') : ''}`, r.threads ? 'on' : '', r.cores > 1 && !r.threads ? 'no faster than one: this needs subimago-mt.wasm (make web) and a page that may share memory (localhost or https)' : ''));
     const j = feat.jit;
     chips.push(chip('JIT', r.jit ? (j ? `on · ${j.blocks} blocks · ${(j.bytes / 1024).toFixed(0)} KiB` : 'on') : r.jitWhy ?? 'off', r.jit ? 'on' : 'off', 'hot blocks compiled to wasm'));
-    chips.push(chip('SBI', 'built-in', 'on', 'the emulator answers supervisor calls (timer, shutdown)'));
+    chips.push(chip('firmware', 'built-in', 'on', 'the emulator answers firmware calls (PSCI: starting cores, shutdown)'));
     chips.push(chip('root', 'layered 9p', 'on', 'layered content-addressed filesystem over virtio-9p'));
     chips.push(chip('network', relayName ? 'relay' : 'none', relayName ? 'on' : '', relayName ? `TCP and DNS through ${relayName}` : 'no network card: the guest cannot reach anything'));
     if (r.fs) chips.push(chip('layer data', $('load').value === 'ahead' ? 'loaded ahead' : 'streamed as needed', 'on'));
@@ -586,7 +586,7 @@ app.addEventListener('retry-upload', () => pending && finishCommit(pending.diges
 // ---- the machine ----
 
 // Remembered from one visit to the next. A value that is not (or no longer) offered gives the first choice.
-for (const id of ['harts', 'ram', 'disk', 'load']) {
+for (const id of ['cores', 'ram', 'disk', 'load']) {
   const key = `subimago.${id}`, saved = localStorage.getItem(key);
   if ([...$(id).options].some((o) => o.value === saved)) $(id).value = saved;
   $(id).onchange = () => localStorage.setItem(key, $(id).value);
@@ -603,7 +603,7 @@ function toLoadAhead(manifests) {
 let made = null;     // the last one, for the "use it" button
 let building = null; // AbortController while a layer is being made
 app.addEventListener('layer-cancel', () => building?.abort());
-app.addEventListener('layer-create', async ({ detail: { on, items, commands, harts, ramMib, spaceMib } }) => {
+app.addEventListener('layer-create', async ({ detail: { on, items, commands, cores, ramMib, spaceMib } }) => {
   if (building) return;
   building = new AbortController();
   maker.notice = null;
@@ -619,7 +619,7 @@ app.addEventListener('layer-create', async ({ detail: { on, items, commands, har
     if (lost >= 0) throw new Error(`layer ${lost} under it is ${got[lost].status}`);
     const manifests = got.map((g) => parseManifest(new TextDecoder().decode(g.bytes)));
     const below = mergeStack(manifests), builtOn = await stackId(stack);
-    const layer = steps.length ? await buildInMachine(stack, got.map((g) => g.bytes), manifests, items, steps, { harts, ramMib, spaceMib }, building.signal)
+    const layer = steps.length ? await buildInMachine(stack, got.map((g) => g.bytes), manifests, items, steps, { cores, ramMib, spaceMib }, building.signal)
       : await buildLayer(items, below, builtOn);
     // The Rust validator has the last word, before anything is uploaded.
     util ??= await Subimago.load(await wasmBytes());
@@ -643,7 +643,7 @@ app.addEventListener('layer-create', async ({ detail: { on, items, commands, har
 
 /** One layer from files and commands: the files are in place when a machine boots, and what it holds after the
  *  commands is saved. Files to fill in are added to the result, so building needs none of their values. */
-async function buildInMachine(stack, blobs, manifests, items, steps, { harts, ramMib, spaceMib }, signal) {
+async function buildInMachine(stack, blobs, manifests, items, steps, { cores, ramMib, spaceMib }, signal) {
   const builtOn = await stackId(stack), below = mergeStack(manifests);
   const templates = items.filter((it) => it.kind === 'file' && it.template);
   const files = items.filter((it) => !templates.includes(it));
@@ -654,12 +654,12 @@ async function buildInMachine(stack, blobs, manifests, items, steps, { harts, ra
   const missing = needed.filter((n) => !values.has(n));
   if (missing.length) throw new Error(`what it is built on needs ${missing.join(', ')}: select that in Machine and enter it there first`);
   const data = await templateData(manifests);
-  const { wasm, threads, kernel, initrd, net, cmdline } = await machineParts(harts, ramMib);
-  if (harts > 1 && !threads) maker.log(`note: the ${harts} cores take turns here, which is no faster than one`);
+  const { wasm, threads, kernel, initrd, net, cmdline } = await machineParts(cores, ramMib);
+  if (cores > 1 && !threads) maker.log(`note: the ${cores} cores take turns here, which is no faster than one`);
   if (!net) maker.log('note: no relay, so this machine has no network');
   const run = await runCommands({
     start: {
-      type: 'start', wasm, kernel, initrd, net, cmdline: `${cmdline} quiet`, ramMib, harts, threads, nojit: new URLSearchParams(location.search).has('nojit'),
+      type: 'start', wasm, kernel, initrd, net, cmdline: `${cmdline} quiet`, ramMib, cores, threads, nojit: new URLSearchParams(location.search).has('nojit'),
       fs: { base: stack[0], layers: stack.slice(1), blobs: [...blobs, ...data, ...(draft?.blobs ?? []).map((b) => b.bytes)], params: Object.fromEntries(needed.map((n) => [n, values.get(n)])), draft: draft?.digest, spaceMib, ahead: toLoadAhead(manifests), storeUrl: STORE },
     },
     transfer: [wasm, kernel, initrd], commands: steps, log: (line) => maker.log(line), signal,
@@ -742,11 +742,11 @@ function stop() {
 }
 
 /** What every machine needs besides its disk. */
-async function machineParts(harts, ramMib) {
+async function machineParts(cores, ramMib) {
   const image = catalog.kernels.find((k) => k.id === $('kernel').value);
   if (!image) throw new Error('the server offers no kernel. Run `make linux` there.');
   if (!catalog.initramfs) throw new Error('the server offers no initramfs. Run `make layer` there.');
-  const [{ wasm, threads }, kernel, initrd] = await Promise.all([machineWasm(harts, ramMib), fetchBytes(image.url), fetchBytes(catalog.initramfs.url)]);
+  const [{ wasm, threads }, kernel, initrd] = await Promise.all([machineWasm(cores, ramMib), fetchBytes(image.url), fetchBytes(catalog.initramfs.url)]);
   await relayFound;
   const net = netConfig();
   // The guest has no clock of its own; certificates need a plausible date.
@@ -786,10 +786,10 @@ $('boot').onclick = async () => {
     const params = Object.fromEntries(needed.map((n) => [n, values.get(n)]));
     const fs = { base: baseDigest, layers: extra, blobs: [...info.manifests, ...data], params, spaceMib: +$('disk').value, ahead: toLoadAhead(info.parsed), storeUrl: STORE };
     known = [];
-    const harts = +$('harts').value, ramMib = +$('ram').value;
-    const { wasm, threads, kernel, initrd, net, cmdline } = await machineParts(harts, ramMib);
+    const cores = +$('cores').value, ramMib = +$('ram').value;
+    const { wasm, threads, kernel, initrd, net, cmdline } = await machineParts(cores, ramMib);
     spawn({
-      msg: { type: 'start', wasm, kernel, initrd, net, cmdline, ramMib, harts, threads, fs, nojit: new URLSearchParams(location.search).has('nojit') },
+      msg: { type: 'start', wasm, kernel, initrd, net, cmdline, ramMib, cores, threads, fs, nojit: new URLSearchParams(location.search).has('nojit') },
       transfer: [wasm, kernel, initrd],
     });
     $('commit').disabled = false;

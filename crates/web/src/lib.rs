@@ -4,6 +4,11 @@
 //! allocating in wasm memory (`sm_alloc`), writing from JS, then passing the
 //! pointer back. Nothing here needs imports from the host.
 
+#![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
+
+#[cfg(target_arch = "wasm64")]
+mod grow;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use subimago_machine::net::{NetConfig, Policy};
@@ -12,13 +17,13 @@ use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 #[cfg(not(target_feature = "atomics"))]
 use subimago_machine::{Cpu, Soc};
 #[cfg(target_feature = "atomics")]
-use subimago_machine::{HartBus, HartRunner};
+use subimago_machine::{CoreBus, CoreRunner};
 
-/// The CPU type compiled code calls back into: in the build with threads, a hart's own.
+/// The CPU type compiled code calls back into: in the build with threads, a core's own.
 #[cfg(not(target_feature = "atomics"))]
 type JitCpu = Cpu<Soc>;
 #[cfg(target_feature = "atomics")]
-type JitCpu = subimago_machine::Cpu<HartBus>;
+type JitCpu = subimago_machine::Cpu<CoreBus>;
 
 #[derive(Default)]
 struct State {
@@ -80,27 +85,26 @@ pub unsafe extern "C" fn sm_free(ptr: u64, len: u64) {
     drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr as usize as *mut u8, len as usize)));
 }
 
-/// Create (or replace) the machine. `sbi` != 0: act as firmware for an S-mode
-/// guest (Linux). `sbi` == 0: bare M-mode. `fast_forward` != 0: skip idle time
-/// instantly instead of reporting it via `sm_run` = 4.
+/// Create (or replace) the machine. `firmware` != 0: answer PSCI calls, as Linux needs. `fast_forward` != 0:
+/// skip idle time instantly instead of reporting it via `sm_run` = 4.
 #[no_mangle]
-pub extern "C" fn sm_create(ram_mib: u64, sbi: u64, fast_forward: u64) -> i64 {
-    sm_create_smp(ram_mib, sbi, fast_forward, 1, 0)
+pub extern "C" fn sm_create(ram_mib: u64, firmware: u64, fast_forward: u64) -> i64 {
+    sm_create_smp(ram_mib, firmware, fast_forward, 1, 0)
 }
 
-/// Like `sm_create`, with `harts` harts (1 to 16) taking turns of `quantum` instructions
+/// Like `sm_create`, with `cores` cores (1 to 16) taking turns of `quantum` instructions
 /// (0: the default).
 #[no_mangle]
-pub extern "C" fn sm_create_smp(ram_mib: u64, sbi: u64, fast_forward: u64, harts: u64, quantum: u64) -> i64 {
+pub extern "C" fn sm_create_smp(ram_mib: u64, firmware: u64, fast_forward: u64, cores: u64, quantum: u64) -> i64 {
     with(|st| {
         if ram_mib.checked_mul(1 << 20).and_then(|b| usize::try_from(b).ok()).is_none() {
             return fail(st, format!("{ram_mib} MiB of guest RAM does not fit this {}-bit build; use the 64-bit module", usize::BITS));
         }
         st.machine = Some(Machine::new(MachineConfig {
             ram_mib: ram_mib as usize,
-            sbi: sbi != 0,
+            firmware: firmware != 0,
             fast_forward: fast_forward != 0,
-            harts: harts.clamp(1, 16) as usize,
+            cores: cores.clamp(1, 16) as usize,
             quantum: if quantum == 0 { MachineConfig::default().quantum } else { quantum },
             ..Default::default()
         }));
@@ -126,21 +130,17 @@ pub unsafe extern "C" fn sm_boot_linux(k: u64, klen: u64, i: u64, ilen: u64, c: 
     })
 }
 
-/// Load a flat binary at 0x80000000 and start there. `supervisor` != 0 enters
-/// S-mode (needs a machine created with `sbi`).
+/// Load a flat binary at the start of RAM (0x40000000) and start there, in EL1.
 ///
 /// # Safety
 /// `ptr` must be valid for `len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn sm_load_flat(ptr: u64, len: u64, supervisor: u64) -> i64 {
+pub unsafe extern "C" fn sm_load_flat(ptr: u64, len: u64) -> i64 {
     let data = bytes(ptr, len);
     with(|st| {
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
         m.load(RAM_BASE, data);
         m.set_entry(RAM_BASE);
-        if supervisor != 0 {
-            m.enter_supervisor(RAM_BASE);
-        }
         0
     })
 }
@@ -316,12 +316,12 @@ pub extern "C" fn sm_jit_enable(base: u64, chain: u64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn sm_jit_outbox_ptr() -> u64 {
-    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.jit_outbox().as_ptr() as usize as u64))
+    with(|st| st.machine.as_mut().map_or(0, |m| m.cpu.jit_outbox().as_ptr() as usize as u64))
 }
 
 #[no_mangle]
 pub extern "C" fn sm_jit_outbox_len() -> u64 {
-    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.jit_outbox().len() as u64))
+    with(|st| st.machine.as_mut().map_or(0, |m| m.cpu.jit_outbox().len() as u64))
 }
 
 #[no_mangle]
@@ -336,7 +336,7 @@ pub extern "C" fn sm_jit_ack() {
 /// Called by compiled code, which runs inside `sm_run`: must not touch `STATE`.
 ///
 /// # Safety
-/// `cpu` is the hart pointer the emulator itself passed to the compiled function.
+/// `cpu` is the core pointer the emulator itself passed to the compiled function.
 #[no_mangle]
 pub unsafe extern "C" fn sm_jit_ld(cpu: u64, addr: u64, size: u32) -> u64 {
     (*(cpu as usize as *mut JitCpu)).jit_load(addr, size)
@@ -407,13 +407,13 @@ pub extern "C" fn sm_ram_len() -> u64 {
 /// Program counter (debugging and differential tests).
 #[no_mangle]
 pub extern "C" fn sm_pc() -> u64 {
-    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.pc))
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.pc()))
 }
 
 /// Integer register `i` (0..31); out of range reads as 0.
 #[no_mangle]
 pub extern "C" fn sm_reg(i: u64) -> u64 {
-    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.regs[..32].get(i as usize).copied().unwrap_or(0)))
+    with(|st| st.machine.as_ref().map_or(0, |m| m.cpu.reg(i as usize)))
 }
 
 #[no_mangle]
@@ -636,6 +636,25 @@ pub extern "C" fn sm_ret_len() -> u64 {
     with(|st| st.ret.len() as u64)
 }
 
+/// Differential tests: one turn of `chunk` instructions for every core, or, with `exact` != 0, of just as many
+/// as the 16 u64 at `counts` say, in the interpreter. What each core ran goes to `counts` and the cores' states to
+/// the return buffer. Returns 0 while there is more to do.
+/// # Safety
+/// `counts` must point at 16 u64s.
+#[no_mangle]
+pub unsafe extern "C" fn sm_round(chunk: u64, exact: u64, counts: u64) -> i64 {
+    with(|st| {
+        let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
+        let counts = &mut *(counts as usize as *mut [u64; 16]);
+        let want = *counts;
+        let (stop, did) = m.round(chunk, (exact != 0).then_some(&want));
+        *counts = did;
+        st.out.extend(m.take_output());
+        st.ret = (0..m.cores()).flat_map(|h| m.core_state(h)).flat_map(|v| v.to_le_bytes()).collect();
+        (stop != Stop::Budget) as i64
+    })
+}
+
 /// Telemetry: little-endian u64 totals in the return buffer (`sm_ret_ptr`), in the order of
 /// `STAT_NAMES` in web/machine.js. Returns how many.
 #[no_mangle]
@@ -667,12 +686,12 @@ pub extern "C" fn sm_stats() -> u64 {
     })
 }
 
-// ---- harts on threads (the build with shared memory and `+atomics`) ----
+// ---- cores on threads (the build with shared memory and `+atomics`) ----
 //
-// One instance of this module runs per hart, each in its own Worker, all on the same shared
+// One instance of this module runs per core, each in its own Worker, all on the same shared
 // memory. The page's own instance is the device thread: it boots the machine, calls `sm_mt_prepare`
-// and then `sm_run` as usual (which services devices and waits). Each hart's Worker calls
-// `sm_mt_hart_new(h)` once, then `sm_mt_hart_slice()` over and over, installing what
+// and then `sm_run` as usual (which services devices and waits). Each core's Worker calls
+// `sm_mt_core_new(h)` once, then `sm_mt_core_slice()` over and over, installing what
 // `sm_mt_jit_*` hands out between slices exactly as the page does for `sm_run`.
 
 #[cfg(all(target_family = "wasm", target_feature = "atomics"))]
@@ -685,10 +704,10 @@ mod threads {
     static SHARED: AtomicUsize = AtomicUsize::new(0);
 
     thread_local! {
-        static HART: RefCell<Option<HartRunner>> = const { RefCell::new(None) };
+        static CORE: RefCell<Option<CoreRunner>> = const { RefCell::new(None) };
     }
 
-    /// Build what the harts share. Returns how many harts there are.
+    /// Build what the cores share. Returns how many cores there are.
     #[no_mangle]
     pub extern "C" fn sm_mt_prepare() -> i64 {
         with(|st| {
@@ -700,9 +719,9 @@ mod threads {
         })
     }
 
-    /// In a hart's Worker: make this instance's CPU for hart `h`.
+    /// In a core's Worker: make this instance's CPU for core `h`.
     #[no_mangle]
-    pub extern "C" fn sm_mt_hart_new(h: u64) -> i64 {
+    pub extern "C" fn sm_mt_core_new(h: u64) -> i64 {
         let p = SHARED.load(SeqCst) as *const Shared;
         if p.is_null() {
             return -1;
@@ -711,24 +730,24 @@ mod threads {
             Arc::increment_strong_count(p);
             Arc::from_raw(p)
         };
-        HART.with(|c| *c.borrow_mut() = Some(HartRunner::new(sh, h as usize)));
+        CORE.with(|c| *c.borrow_mut() = Some(CoreRunner::new(sh, h as usize)));
         0
     }
 
-    /// Run the hart for a slice (or wait, if it is stopped or asleep). 0: the machine is going away.
+    /// Run the core for a slice (or wait, if it is stopped or asleep). 0: the machine is going away.
     #[no_mangle]
-    pub extern "C" fn sm_mt_hart_slice() -> i64 {
-        HART.with(|c| c.borrow_mut().as_mut().map_or(0, |r| r.slice() as i64))
+    pub extern "C" fn sm_mt_core_slice() -> i64 {
+        CORE.with(|c| c.borrow_mut().as_mut().map_or(0, |r| r.slice() as i64))
     }
 
     #[no_mangle]
-    pub extern "C" fn sm_mt_hart_instret() -> u64 {
-        HART.with(|c| c.borrow().as_ref().map_or(0, |r| r.instret()))
+    pub extern "C" fn sm_mt_core_instret() -> u64 {
+        CORE.with(|c| c.borrow().as_ref().map_or(0, |r| r.instret()))
     }
 
     #[no_mangle]
     pub extern "C" fn sm_mt_jit_enable(base: u64, chain: u64) {
-        HART.with(|c| {
+        CORE.with(|c| {
             if let Some(r) = c.borrow_mut().as_mut() {
                 r.jit_enable(base as usize, chain != 0);
             }
@@ -737,7 +756,7 @@ mod threads {
 
     #[no_mangle]
     pub extern "C" fn sm_mt_jit_threshold(n: u64) {
-        HART.with(|c| {
+        CORE.with(|c| {
             if let Some(r) = c.borrow_mut().as_mut() {
                 r.jit_set_threshold(n.min(65535) as u16);
             }
@@ -746,17 +765,17 @@ mod threads {
 
     #[no_mangle]
     pub extern "C" fn sm_mt_jit_outbox_ptr() -> u64 {
-        HART.with(|c| c.borrow().as_ref().map_or(0, |r| r.jit_outbox().as_ptr() as usize as u64))
+        CORE.with(|c| c.borrow_mut().as_mut().map_or(0, |r| r.jit_outbox().as_ptr() as usize as u64))
     }
 
     #[no_mangle]
     pub extern "C" fn sm_mt_jit_outbox_len() -> u64 {
-        HART.with(|c| c.borrow().as_ref().map_or(0, |r| r.jit_outbox().len() as u64))
+        CORE.with(|c| c.borrow_mut().as_mut().map_or(0, |r| r.jit_outbox().len() as u64))
     }
 
     #[no_mangle]
     pub extern "C" fn sm_mt_jit_ack() {
-        HART.with(|c| {
+        CORE.with(|c| {
             if let Some(r) = c.borrow_mut().as_mut() {
                 r.jit_ack();
             }

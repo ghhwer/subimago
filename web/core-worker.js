@@ -1,11 +1,11 @@
-// One hart of a machine whose harts run at once: started by harts.js, ends when its parent Worker does.
+// One core of a machine whose cores run at once: started by cores.js, ends when its parent Worker does.
 import { TAIL_CALLS } from './machine.js';
 
 onmessage = async ({ data: { module, memory, h, stack, tls, jit } }) => {
   const x = (await WebAssembly.instantiate(module, { env: { memory } })).exports;
   x.__stack_pointer.value = stack;
   x.__wasm_init_tls(tls);
-  if (x.sm_mt_hart_new(BigInt(h)) !== 0n) throw new Error('there is no machine to join');
+  if (x.sm_mt_core_new(BigInt(h)) !== 0n) throw new Error('there is no machine to join');
   const table = x.__indirect_function_table;
   let base = 0;
   if (jit) {
@@ -16,8 +16,8 @@ onmessage = async ({ data: { module, memory, h, stack, tls, jit } }) => {
   const total = { installed: 0, bytes: 0, installMs: 0 };
   let told = 0;
   postMessage(total); // up
-  // Never returns to the event loop: a hart with nothing to do waits inside the slice.
-  while (x.sm_mt_hart_slice() !== 0n) {
+  // Never returns to the event loop: a core with nothing to do waits inside the slice.
+  while (x.sm_mt_core_slice() !== 0n) {
     const n = jit ? Number(x.sm_mt_jit_outbox_len()) : 0;
     if (!n) continue;
     const t = performance.now();

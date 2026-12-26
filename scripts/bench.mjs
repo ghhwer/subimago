@@ -1,15 +1,15 @@
 // Time guest workloads in the wasm build, the way the page runs them.
 //
-//   node scripts/bench.mjs [--build NAME=FILE.wasm]... [--only SUBSTRING[,SUBSTRING]] [--runs N] [--threshold HITS] [--region BLOCKS] [--nojit] [--stats]
+//   node scripts/bench.mjs [--build NAME=FILE.wasm[@IMAGES]]... [--only SUBSTRING[,SUBSTRING]] [--runs N] [--threshold HITS] [--region BLOCKS] [--nojit] [--stats]
 //
 // Give several --build options to compare them: runs alternate between the builds, and the table
 // shows each case's median seconds. Without one it measures web/subimago.wasm (`make web`).
+// IMAGES is the directory with that build's kernel and layers; image/cache/linux if left out.
 // Needs `make linux layer`, plus the layers from recipes/ (`make bench` builds those).
 import { existsSync, readFileSync } from 'node:fs';
 import { Subimago } from '../web/machine.js';
 
 const root = new URL('..', import.meta.url).pathname;
-const images = `${root}image/cache/linux/`;
 
 const py = (code) => `python -c '${code}'`;
 const js = (code) => `node -e '${code}'`;
@@ -44,8 +44,9 @@ let kernels = false, only = '', runs = 1, jit = true, showStats = false, thresho
 while (args.length) {
   const a = args.shift();
   if (a === '--build') {
-    const [name, file] = args.shift().split('=');
-    builds.push({ name, file });
+    const [name, where] = args.shift().split('=');
+    const [file, images] = where.split('@');
+    builds.push({ name, file, images: images ? `${images}/` : `${root}image/cache/linux/` });
   } else if (a === '--only') only = args.shift();
   else if (a === '--runs') runs = +args.shift();
   else if (a === '--threshold') threshold = +args.shift();
@@ -55,15 +56,15 @@ while (args.length) {
   else if (a === '--stats') showStats = true;
   else throw new Error(`unknown option ${a}`);
 }
-if (!builds.length) builds.push({ name: 'web', file: `${root}web/subimago.wasm` });
+if (!builds.length) builds.push({ name: 'web', file: `${root}web/subimago.wasm`, images: `${root}image/cache/linux/` });
 
 const read = (p) => readFileSync(p);
-const digestFile = (name) => `${images}${name === 'alpine' ? 'base' : name === 'pykernels' ? 'python' : name}.digest`;
+const digestFile = (images, name) => `${images}${name === 'alpine' ? 'base' : name === 'pykernels' ? 'python' : name}.digest`;
 
 /** Boot Alpine with `layers` on top, and return a function that runs one command in its shell. */
-async function boot(wasm, layers) {
-  const sm = (await Subimago.load(read(wasm))).create({ ramMib: 512, sbi: true, fastForward: true });
-  const base = read(digestFile('alpine')).toString().trim();
+async function boot({ file: wasm, images }, layers) {
+  const sm = (await Subimago.load(read(wasm))).create({ ramMib: 512, firmware: true, fastForward: true });
+  const base = read(digestFile(images, 'alpine')).toString().trim();
   const need = [base, ...layers];
   const seen = new Set();
   while (need.length) {
@@ -118,13 +119,13 @@ for (let run = 0; run < runs; run++) {
     if ((suite === 'pykernels') !== kernels) continue;
     const wanted = cases.filter(([name]) => only.split(',').some((o) => name.includes(o)));
     if (!wanted.length) continue;
-    if (!existsSync(digestFile(suite))) {
-      console.error(`skipping ${suite}: no ${digestFile(suite)} (run \`make bench\`)`);
-      continue;
-    }
-    const layers = suite === 'alpine' ? [] : [read(digestFile(suite)).toString().trim()];
     for (const build of builds) {
-      const sh = await boot(build.file, layers);
+      if (!existsSync(digestFile(build.images, suite))) {
+        console.error(`skipping ${suite}: no ${digestFile(build.images, suite)} (run \`make bench\`)`);
+        continue;
+      }
+      const layers = suite === 'alpine' ? [] : [read(digestFile(build.images, suite)).toString().trim()];
+      const sh = await boot(build, layers);
       for (const [name, command] of wanted) {
         const r = sh(command);
         if (!results.has(name)) results.set(name, new Map(builds.map((b) => [b.name, []])));
@@ -136,7 +137,7 @@ for (let run = 0; run < runs; run++) {
   }
 }
 
-const median = (v) => [...v].sort((a, b) => a - b)[v.length >> 1];
+const median = (v) => v.length ? [...v].sort((a, b) => a - b)[v.length >> 1] : NaN;
 const pad = (s, n) => String(s).padStart(n);
 console.log(`\n${'case'.padEnd(20)}${pad('M instr', 9)}${builds.map((b) => pad(`${b.name} s`, 12)).join('')}${builds.map((b) => pad(`${b.name} MIPS`, 12)).join('')}`);
 for (const [name, by] of results) {

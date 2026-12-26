@@ -3,7 +3,7 @@
 // Set from outside:  store (the store listing), bases, suggested (digest to build on), busy, notice,
 //                    progress ({done, total} bytes uploaded)
 // Call: log(line) for what the commands print, done(digest) when it is saved
-// Events (bubbling): layer-create {on, items, commands, harts, ramMib, spaceMib} (see buildLayer in layers.js, parseCommands in recipe.js),
+// Events (bubbling): layer-create {on, items, commands, cores, ramMib, spaceMib} (see buildLayer in layers.js, parseCommands in recipe.js),
 //                    layer-cancel
 
 import { fmtBytes, placeholders } from './layers.js';
@@ -32,7 +32,7 @@ class BuilderPanel extends Panel {
   #dest = '/root';
   #busy = false;
   #commands = '';
-  #machine = { harts: '1', ramMib: '512', spaceMib: '1024' };
+  #machine = { cores: '1', ramMib: '512', spaceMib: '1024' };
   // Kept from one render to the next, so output does not re-render the panel and the scroll position stays.
   #log = h('pre', { id: 'log', role: 'log', hidden: true, style: 'max-height:20rem' });
   #lines = [];
@@ -118,7 +118,7 @@ class BuilderPanel extends Panel {
       h('div', { class: 'dim' }, 'Run in a machine of their own after the files are in place, one per line, each in a new shell; the first that fails stops it. Installing packages needs a relay (Machine, Boot options). A file that asks for a key is added afterwards, so commands do not see it.'),
       commands,
       h('div', { class: 'row', style: 'margin-top:.6rem' }, 
-        pick('Cores', 'harts', 'for commands that do several things at once, such as make -j; one program with one thread is no faster', ['1', '2', '4', '8'].map((n) => [n, n])),
+        pick('Cores', 'cores', 'for commands that do several things at once, such as make -j; one program with one thread is no faster', ['1', '2', '4', '8'].map((n) => [n, n])),
         pick('Memory', 'ramMib', 'what the commands can use', size(512, 1024)),
         pick('Disk', 'spaceMib', 'how much the commands can write, whether or not it stays', size(256, 512, 1024)), create,
         this.#busy && h('button', { class: 'b danger', id: 'cancel', onclick: () => this.emit('layer-cancel') }, 'Cancel')),

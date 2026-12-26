@@ -17,7 +17,7 @@ import { RelayClient } from '../web/relay-client.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const BIN = `${root}target/debug/subimago-relay`;
-const linux = `${root}image/cache/linux/`;
+const linux = process.env.IMAGES ? `${process.env.IMAGES}/` : `${root}image/cache/linux/`;
 const target = process.env.WASM_TARGET ?? 'wasm32-unknown-unknown';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha = (b) => createHash('sha256').update(b).digest('hex');
@@ -66,7 +66,7 @@ test('relay: names resolve, and a stream sends no more than its window', async (
 });
 
 test('Linux in wasm reaches a server through the relay', async (t) => {
-  const file = `${root}target/${target}/release/subimago_web.wasm`;
+  const file = process.env.WASM ?? `${root}target/${target}/release/subimago_web.wasm`;
   if (!relay || !existsSync(`${linux}base.digest`) || !existsSync(file)) return t.skip('needs `make linux layer web` and the relay binary');
   const sm = (await Subimago.load(readFileSync(file))).create({ ramMib: 256, fastForward: true });
   sm.enableJit();

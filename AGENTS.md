@@ -27,9 +27,8 @@ Check the skip count before saying something is tested.
 
 | Needs | For |
 |---|---|
-| `make fetch-isa` | official RISC-V ISA tests |
-| `make baremetal` | machine tests, JIT loop test |
-| `make linux` | Linux boot, JIT lock-step and threaded wasm tests |
+| `make programs` | the instruction-set programs (interpreter and JIT) and the bare-metal machine tests; `make baremetal` builds only the latter |
+| `make linux` | Linux boot, JIT lock-step, process and threaded wasm tests |
 | `make linux layer web` | guest networking test (`tests/net.test.mjs`) |
 | `make layer` | layered filesystem tests |
 | `npm i --no-save jsdom` | page tests (`tests/page.test.mjs`) |
@@ -42,18 +41,16 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 
 **CPU**
 
-- `Cpu::step` is the reference interpreter. `Cpu::step_block` and the JIT must behave
-  exactly like it, including instruction counts, faults and interrupt timing.
-- After any change to `block.rs`, `jit.rs`, `mmu.rs` or trap handling, run
-  `tests/jit.test.mjs` (lock-step Linux boot with and without the JIT) on **both** wasm
-  targets (`WASM_TARGET=wasm64-unknown-unknown`), and the riscv-tests.
-- There are two JITs: wasm (the browser) and native x86-64 on Linux (the CLI, `x64.rs`).
-  Native `cargo test` covers the second one (`crates/machine/tests/jit_native.rs`, and the
-  riscv-tests in JIT mode); the wasm one is covered only by the Node tests.
-- Compiled code reads the TLB and `Jit` fields by memory offset. `Tlb` and `TlbEntry`
-  are `repr(C)` for that reason.
-- Blocks are keyed by physical address and are only dropped by `fence.i` and SBI
-  fences.
+- The interpreter is the reference. The JIT must behave exactly like it, including instruction counts, faults and
+  interrupt timing.
+- After any change to `cpu.rs`, `jit.rs`, `jit_simd.rs`, `mem.rs` or exception handling, run `tests/jit.test.mjs` (lock-step
+  Linux boot with and without the JIT) on **both** wasm targets (`WASM_TARGET=wasm64-unknown-unknown`), and
+  `tests/programs.test.mjs` (instruction-set programs, compiled).
+- The JIT exists in wasm only, so native `cargo test` covers the interpreter; the Node tests cover the JIT.
+- Compiled code reads the processor's state, the TLB and the jump cache by memory offset. Those structures are `repr(C)` for
+  that reason.
+- Natively, cores that run at once are processes, not threads: what they share must live in the shared mapping
+  (`crates/machine/src/share.rs`).
 
 **Wasm and JavaScript**
 

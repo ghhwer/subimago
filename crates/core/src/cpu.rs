@@ -1,631 +1,586 @@
+//! Core state, the run loop, the decoded-block cache and exceptions.
+
 use crate::bus::Bus;
-use crate::csr::{Csr, TSR, TVM};
-use crate::rvc;
+use crate::mem::Tlb;
+use crate::op::{decode, Op, K};
+use crate::sys::Sregs;
 
+/// Private interrupt number of the virtual timer.
+pub const PPI_VTIMER: u32 = 27;
 
-pub const CAUSE_FETCH_MISALIGNED: u64 = 0;
-pub const CAUSE_FETCH_ACCESS: u64 = 1;
-pub const CAUSE_ILLEGAL: u64 = 2;
-pub const CAUSE_BREAKPOINT: u64 = 3;
-pub const CAUSE_LOAD_MISALIGNED: u64 = 4;
-pub const CAUSE_LOAD_ACCESS: u64 = 5;
-pub const CAUSE_STORE_MISALIGNED: u64 = 6;
-pub const CAUSE_STORE_ACCESS: u64 = 7;
-pub const CAUSE_ECALL_U: u64 = 8;
-pub const CAUSE_FETCH_PAGE: u64 = 12;
-pub const CAUSE_LOAD_PAGE: u64 = 13;
-pub const CAUSE_STORE_PAGE: u64 = 15;
-
-/// Privilege levels (encodings match the spec).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Prv {
-    U = 0,
-    S = 1,
-    M = 3,
-}
-
+/// A synchronous exception on its way to EL1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    Fetch,
-    Load,
-    Store,
+pub(crate) struct Exc {
+    pub esr: u64,
+    /// Fault address, for aborts.
+    pub far: Option<u64>,
 }
 
-/// A synchronous exception; delivered to the trap handler by [`Cpu::step`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Exception {
-    pub cause: u64,
-    pub tval: u64,
-}
+pub(crate) type R<T> = Result<T, Exc>;
 
-impl Exception {
-    fn new(cause: u64, tval: u64) -> Self {
-        Self { cause, tval }
+impl Exc {
+    pub fn new(ec: u64, iss: u64) -> Self {
+        Self { esr: ec << 26 | 1 << 25 | iss, far: None }
     }
-    pub(crate) fn illegal(inst: u32) -> Self {
-        Self::new(CAUSE_ILLEGAL, inst as u64)
+    pub fn undefined() -> Self {
+        Self::new(0, 0)
     }
 }
 
-type R<T> = Result<T, Exception>;
-
-/// Running totals since reset, for telemetry. Cheap to keep: all but the two `jit_` counters
-/// are on paths that are already slow.
+/// Running totals since reset, for telemetry.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
-    /// Calls into compiled blocks, and the instructions they retired.
+    /// Calls from the dispatcher into compiled code, and the instructions they retired.
     pub jit_entries: u64,
     pub jit_instr: u64,
-    /// Blocks decoded (block-cache misses) and whole-cache flushes.
+    /// Blocks decoded and code invalidations that dropped something.
     pub decodes: u64,
     pub flushes: u64,
-    /// Page-table walks (software TLB misses).
     pub tlb_misses: u64,
     pub exceptions: u64,
     pub interrupts: u64,
 }
 
-/// RV64IMAFDC hart with M/S/U privilege and Sv39.
+/// How `fa` and `fb` encode NZCV. Flags are kept as the operands of the instruction that set them
+/// and worked out when something looks.
+pub(crate) mod f {
+    /// fa = NZCV in bits 31..28
+    pub const PACKED: u32 = 0;
+    /// fa - fb
+    pub const SUB64: u32 = 1;
+    /// fa - fb, both sign-extended from 32 bits (which keeps every comparison right in 64)
+    pub const SUB32: u32 = 2;
+    /// fa + fb
+    pub const ADD64: u32 = 3;
+    pub const ADD32: u32 = 4;
+    /// fa is the result, sign-extended; C = V = 0
+    pub const LOGIC: u32 = 5;
+    /// fa compared with fb, as f64 bits
+    pub const FCMP: u32 = 6;
+}
+
+/// One core's state. A machine that interleaves cores swaps these in and out of a [`Cpu`]; decoded
+/// and compiled code is shared, as it is keyed by physical address.
+#[repr(C)] // compiled code reads and writes the leading fields by offset
+pub struct Core {
+    /// x0..x30, the current stack pointer, the slot writes to xzr go to, and a constant zero.
+    pub x: [u64; 34],
+    pub v: [[u64; 2]; 32],
+    pub pc: u64,
+    pub(crate) fa: u64,
+    pub(crate) fb: u64,
+    pub(crate) fop: u32,
+    /// Instructions left in this slice (compiled code gets and returns it; kept here around helpers).
+    pub(crate) left: i32,
+    /// Set by helpers of compiled code: leave to the dispatcher, which looks at `exc`.
+    pub(crate) fault: u32,
+    pub(crate) pad: u32,
+    /// Ored into TLB tags: the epoch of the current translation context, and of EL0's.
+    pub(crate) mix: u64,
+    pub(crate) umix: u64,
+    /// Xored into jump-cache tags.
+    pub(crate) jmix: u64,
+    /// Host address of the TLB's entries and of the jump cache.
+    pub(crate) tlb_ptr: u64,
+    pub(crate) jc_ptr: u64,
+    pub(crate) s: Sregs,
+    pub(crate) tlb: Box<Tlb>,
+    pub(crate) exc: Option<Exc>,
+    pub(crate) core: usize,
+    pub(crate) el: u8,
+    /// PSTATE.SP: EL1 uses SP_EL1 (rather than SP_EL0).
+    pub(crate) spsel: bool,
+    /// PSTATE.DAIF, in SPSR position (bits 9..6).
+    pub(crate) daif: u64,
+    /// The interrupt controller signals an interrupt.
+    pub irq: bool,
+    /// Waiting for an interrupt.
+    pub wfi: bool,
+    /// Exclusive monitor: physical address, size and the value read.
+    pub(crate) mon: Option<(u64, u8, [u64; 2])>,
+    /// Instructions retired before this slice, and the slice's length.
+    pub(crate) icount: u64,
+    pub(crate) slice: i32,
+    /// Guest time in ticks as of `time_at` retired instructions.
+    pub(crate) time: u64,
+    pub(crate) time_at: u64,
+    /// Of the compiled code the jump cache may lead to.
+    pub(crate) era: u32,
+}
+
+impl Core {
+    pub fn new(core: usize) -> Self {
+        let tlb = Tlb::new();
+        let mut h = Self {
+            x: [0; 34],
+            v: [[0; 2]; 32],
+            pc: 0,
+            fa: 0,
+            fb: 0,
+            fop: f::PACKED,
+            left: 0,
+            fault: 0,
+            pad: 0,
+            mix: 0,
+            umix: 0,
+            jmix: 0,
+            tlb_ptr: tlb.e.as_ptr() as usize as u64,
+            jc_ptr: tlb.jc.as_ptr() as usize as u64,
+            s: Sregs::new(core),
+            tlb,
+            exc: None,
+            core,
+            el: 1,
+            spsel: true,
+            daif: 0x3c0,
+            irq: false,
+            wfi: false,
+            mon: None,
+            icount: 0,
+            slice: 0,
+            time: 0,
+            time_at: 0,
+            era: 0,
+        };
+        h.new_context();
+        h
+    }
+
+    /// Instructions retired so far.
+    #[inline]
+    pub fn retired(&self) -> u64 {
+        self.icount + (self.slice - self.left) as u64
+    }
+
+    pub(crate) fn nzcv(&self) -> u64 {
+        pack(self.fop, self.fa, self.fb)
+    }
+
+    pub(crate) fn set_nzcv(&mut self, v: u64) {
+        self.fop = f::PACKED;
+        self.fa = v & 0xf000_0000;
+        self.fb = 0;
+    }
+
+    /// Whether an armed, unmasked timer has expired, and else when it will.
+    pub fn timer_deadline(&self) -> Option<u64> {
+        (self.s.cntv_ctl & 3 == 1).then(|| self.s.cntv_cval.wrapping_add(self.s.cntvoff))
+    }
+
+    pub fn el(&self) -> u8 {
+        self.el
+    }
+
+    /// Everything a program could see of this core: x0..x30, sp, pc, PSTATE, the vectors, system registers.
+    pub fn state(&self) -> Vec<u64> {
+        let s = &self.s;
+        let mut v = self.x[..32].to_vec();
+        v.extend([self.pc, self.nzcv() | self.daif | (self.el as u64) << 2 | self.spsel as u64]);
+        v.extend(self.v.iter().flatten());
+        v.extend([s.sp_el0, s.sp_el1, s.tpidr_el0, s.tpidrro_el0, s.tpidr_el1, s.fpcr, s.fpsr, s.sctlr, s.ttbr0, s.ttbr1, s.tcr, s.mair, s.vbar]);
+        v.extend([s.esr, s.far, s.elr, s.spsr, s.cpacr, s.contextidr, s.par, s.cntv_ctl, s.cntv_cval, self.retired()]);
+        v
+    }
+
+    /// The last exception's syndrome, return address and fault address, for people looking into a hang.
+    pub fn last_exception(&self) -> [u64; 3] {
+        [self.s.esr, self.s.elr, self.s.far]
+    }
+}
+
+/// NZCV (bits 31..28) from the lazy form.
+pub(crate) fn pack(op: u32, a: u64, b: u64) -> u64 {
+    let (n, z, c, v) = match op {
+        f::PACKED => return a,
+        f::SUB64 => {
+            let r = a.wrapping_sub(b);
+            ((r as i64) < 0, r == 0, a >= b, ((a ^ b) & (a ^ r)) >> 63 != 0)
+        }
+        f::SUB32 => {
+            let (a, b) = (a as u32, b as u32);
+            let r = a.wrapping_sub(b);
+            ((r as i32) < 0, r == 0, a >= b, ((a ^ b) & (a ^ r)) >> 31 != 0)
+        }
+        f::ADD64 => {
+            let r = a.wrapping_add(b);
+            ((r as i64) < 0, r == 0, r < a, (!(a ^ b) & (a ^ r)) >> 63 != 0)
+        }
+        f::ADD32 => {
+            let (a, b) = (a as u32, b as u32);
+            let r = a.wrapping_add(b);
+            ((r as i32) < 0, r == 0, r < a, (!(a ^ b) & (a ^ r)) >> 31 != 0)
+        }
+        f::FCMP => {
+            let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+            if x < y {
+                (true, false, false, false)
+            } else if x == y {
+                (false, true, true, false)
+            } else if x > y {
+                (false, false, true, false)
+            } else {
+                (false, false, true, true)
+            }
+        }
+        _ => ((a as i64) < 0, a == 0, false, false),
+    };
+    (n as u64) << 31 | (z as u64) << 30 | (c as u64) << 29 | (v as u64) << 28
+}
+
+pub(crate) fn cond_packed(cond: u8, p: u64) -> bool {
+    let (n, z, c, v) = (p >> 31 & 1 != 0, p >> 30 & 1 != 0, p >> 29 & 1 != 0, p >> 28 & 1 != 0);
+    let r = match cond >> 1 {
+        0 => z,
+        1 => c,
+        2 => n,
+        3 => v,
+        4 => c && !z,
+        5 => n == v,
+        6 => n == v && !z,
+        _ => return true,
+    };
+    r != (cond & 1 != 0)
+}
+
+/// Large, as programs like Node are; less with threads, where every core has its own.
+pub(crate) const BLOCKS: usize = if cfg!(target_feature = "atomics") { 1 << 16 } else { 1 << 18 };
+/// Compiled functions that can be installed at once (table slots); slot 0 is never used.
+pub(crate) const SLOTS: usize = 1 << 15;
+pub(crate) const MAX_OPS: usize = 64;
+
+pub(crate) struct Block {
+    pub pa: u64,
+    /// The generation of its code page when the ops were last known to match memory.
+    pub gen: u32,
+    pub hot: u32,
+    /// Table slot of the compiled region that starts here; 0: none.
+    pub slot: u32,
+    /// Handed to the host, not installed yet; or not worth compiling.
+    pub queued: bool,
+    pub ops: Box<[Op]>,
+}
+
 pub struct Cpu<B: Bus> {
+    pub h: Core,
     pub stats: Stats,
-    /// x0..x31, and a slot after them that the block interpreter writes when an op has no
-    /// destination register (so x0 never needs zeroing); nothing reads it.
-    pub regs: [u64; 33],
-    /// FP registers; singles are NaN-boxed in the low 32 bits.
-    pub fregs: [u64; 32],
-    pub pc: u64,
-    pub prv: Prv,
-    pub csr: Csr,
     pub bus: B,
-    pub(crate) reservation: Option<u64>,
-    /// What the load-reserved read: a store-conditional on a shared bus succeeds if memory still holds it.
-    pub(crate) reservation_val: u64,
-    pub(crate) tlb: Box<crate::mmu::Tlb>,
-    pub(crate) blocks: crate::block::BlockCache,
-    pub(crate) jit: crate::jit::Jit,
-    /// When set, `ecall` from S-mode does not trap: it sets `host_call` and
-    /// retires, so the embedder can act as the M-mode firmware (SBI).
-    pub sbi_intercept: bool,
-    /// An intercepted S-mode ecall just retired; arguments are in a0-a7.
+    /// PSCI: an `hvc` retired, with its arguments in x0..x3.
     pub host_call: bool,
-    /// A `wfi` retired (and nothing was pending when the embedder last looked).
-    pub wfi: bool,
-    /// Set when an instruction wrote minstret/mcycle: that write replaces the
-    /// increment the instruction would otherwise have caused.
-    pub(crate) instret_written: bool,
+    pub(crate) ram_ptr: *mut u8,
+    pub(crate) ram_len: u64,
+    pub(crate) ram_base: u64,
+    pub(crate) shared: bool,
+    pub(crate) blocks: Vec<Block>,
+    /// Per RAM page: 0 while no code was decoded from it, else a count that invalidations advance.
+    pub(crate) page_gen: Vec<u32>,
+    pub(crate) jit: crate::jit::Jit,
+    /// `time` ticks per this many instructions; 0: `h.time` is brought up to date by the embedder.
+    pub instr_per_tick: u64,
+    /// Reads the current time for an embedder with a real clock.
+    pub clock: Option<Box<dyn Fn() -> u64>>,
 }
 
-/// The state that belongs to one hart. A machine with several harts interleaves them on one
-/// [`Cpu`] by swapping a `Hart` in and out ([`Cpu::swap_hart`]): the bus, the decoded-block
-/// cache and compiled code are shared, as they are keyed by physical address.
-pub struct Hart {
-    pub regs: [u64; 33],
-    pub fregs: [u64; 32],
-    pub pc: u64,
-    pub prv: Prv,
-    pub csr: Csr,
-    pub(crate) reservation: Option<u64>,
-    pub(crate) reservation_val: u64,
-    pub(crate) tlb: Box<crate::mmu::Tlb>,
-    pub wfi: bool,
-}
-
-impl Hart {
-    pub fn new(hartid: u64) -> Self {
-        let csr = Csr { hartid, ..Csr::default() };
-        Self { regs: [0; 33], fregs: [0; 32], pc: 0, prv: Prv::M, csr, reservation: None, reservation_val: 0, tlb: crate::mmu::Tlb::new(), wfi: false }
-    }
-
-    /// Forget cached translations (a remote `sfence.vma`).
-    pub fn flush_tlb(&mut self) {
-        self.tlb.flush();
-    }
-
-    /// Whether this hart sits between the load and the store of an LR/SC pair.
-    pub fn reserved(&self) -> bool {
-        self.reservation.is_some()
-    }
-}
-
-fn sext32(v: u32) -> u64 {
-    v as i32 as i64 as u64
+pub(crate) fn slot_of(pa: u64) -> usize {
+    ((pa >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BLOCKS.trailing_zeros())) as usize
 }
 
 impl<B: Bus> Cpu<B> {
-    pub fn new(bus: B, pc: u64) -> Self {
-        Self { regs: [0; 33], fregs: [0; 32], pc, prv: Prv::M, csr: Csr::default(), bus, reservation: None, reservation_val: 0, tlb: crate::mmu::Tlb::new(), blocks: crate::block::BlockCache::new(), jit: crate::jit::Jit::new(), stats: Stats::default(), sbi_intercept: false, host_call: false, wfi: false, instret_written: false }
+    pub fn new(mut bus: B) -> Self {
+        let (ram_ptr, len, ram_base) = bus.ram();
+        let shared = bus.shared();
+        let blocks = (0..BLOCKS).map(|_| Block { pa: u64::MAX, gen: 0, hot: 0, slot: 0, queued: false, ops: Box::new([]) }).collect();
+        Self {
+            h: Core::new(0),
+            stats: Stats::default(),
+            bus,
+            host_call: false,
+            ram_ptr,
+            ram_len: len as u64,
+            ram_base,
+            shared,
+            blocks,
+            page_gen: vec![0; len >> 12],
+            jit: crate::jit::Jit::new(),
+            instr_per_tick: 10,
+            clock: None,
+        }
     }
 
-    /// Exchange the running hart with `h`.
-    pub fn swap_hart(&mut self, h: &mut Hart) {
-        std::mem::swap(&mut self.regs, &mut h.regs);
-        std::mem::swap(&mut self.fregs, &mut h.fregs);
-        std::mem::swap(&mut self.pc, &mut h.pc);
-        std::mem::swap(&mut self.prv, &mut h.prv);
-        std::mem::swap(&mut self.csr, &mut h.csr);
-        std::mem::swap(&mut self.reservation, &mut h.reservation);
-        std::mem::swap(&mut self.reservation_val, &mut h.reservation_val);
-        std::mem::swap(&mut self.tlb, &mut h.tlb);
-        std::mem::swap(&mut self.wfi, &mut h.wfi);
+    pub fn pc(&self) -> u64 {
+        self.h.pc
     }
 
-    /// Whether the running hart sits between the load and the store of an LR/SC pair.
-    pub fn reserved(&self) -> bool {
-        self.reservation.is_some()
+    /// Register `i` (31: the stack pointer; beyond: 0), for debugging and tests.
+    pub fn reg(&self, i: usize) -> u64 {
+        self.h.x[..32].get(i).copied().unwrap_or(0)
     }
 
-    /// Telemetry for an embedder. `blocks_valid`, `blocks_compiled` and `block_cache_bytes`.
+    pub fn swap_core(&mut self, h: &mut Core) {
+        std::mem::swap(&mut self.h, h);
+        self.jit_check_era();
+    }
+
+    /// (live blocks, compiled ones, bytes): for telemetry.
     pub fn block_cache_usage(&self) -> (usize, usize, usize) {
-        self.blocks.usage()
-    }
-
-    /// Forget this hart's cached translations and its LR reservation (it is being reset).
-    pub fn flush_tlb_local(&mut self) {
-        self.tlb.flush();
-        self.reservation = None;
-        self.wfi = false;
-    }
-
-    /// Drop all cached translations (an embedder acting as firmware needs this for SBI fences).
-    pub fn flush_tlb(&mut self) {
-        self.tlb.flush();
-        self.blocks.flush(); // SBI fences include remote fence.i
-        self.jit_reset_native();
-        self.stats.flushes += 1;
-    }
-
-    fn set(&mut self, rd: usize, v: u64) {
-        if rd != 0 {
-            self.regs[rd] = v;
+        let mut u = (0, 0, self.blocks.len() * std::mem::size_of::<Block>());
+        for b in self.blocks.iter().filter(|b| b.pa != u64::MAX) {
+            u.0 += 1;
+            u.1 += (b.slot != 0) as usize;
+            u.2 += b.ops.len() * std::mem::size_of::<Op>();
         }
+        u
     }
 
-    // ---- memory access through the MMU ----
-
-    pub(crate) fn fetch16(&mut self, va: u64) -> R<u16> {
-        let pa = self.translate(va, Access::Fetch)?;
-        self.bus.load(pa, 2).map(|v| v as u16).map_err(|_| Exception::new(CAUSE_FETCH_ACCESS, va))
+    /// Enter EL1 at `pc` with `x0`, MMU off, interrupts masked: how a boot loader or PSCI starts a core.
+    pub fn reset(&mut self, pc: u64, x0: u64) {
+        let (core, icount, time, time_at) = (self.h.core, self.h.icount, self.h.time, self.h.time_at);
+        self.h = Core::new(core);
+        (self.h.icount, self.h.time, self.h.time_at) = (icount, time, time_at);
+        self.h.pc = pc;
+        self.h.x[0] = x0;
     }
 
-    /// Aligned load with the TLB hit and the RAM access inline; anything
-    /// unusual (misaligned, TLB miss, MMIO) takes the general path.
-    #[inline(always)]
-    pub(crate) fn load_fast<const N: usize>(&mut self, va: u64) -> R<u64> {
-        if va & (N as u64 - 1) == 0 {
-            let pa = self.translate(va, Access::Load)?;
-            if let Some((ram, base)) = self.bus.ram() {
-                let off = pa.wrapping_sub(base) as usize;
-                if let Some(s) = ram.get(off..off.wrapping_add(N)) {
-                    let mut b = [0u8; 8];
-                    b[..N].copy_from_slice(s);
-                    return Ok(u64::from_le_bytes(b));
-                }
-            }
-            return self.bus.load(pa, N as u8).map_err(|_| Exception::new(CAUSE_LOAD_ACCESS, va));
+    /// Guest time (`cntvct`) right now.
+    pub fn now(&self) -> u64 {
+        if let Some(c) = &self.clock {
+            return c();
         }
-        self.mem_read(va, N as u8)
+        self.h.time + (self.h.retired() - self.h.time_at) / self.instr_per_tick
+    }
+
+    /// Say what time it is; it advances from here with the instructions retired.
+    pub fn set_time(&mut self, now: u64) {
+        self.h.time = now;
+        self.h.time_at = self.h.retired();
+        self.update_timer();
+    }
+
+    /// Bring the timer's interrupt and the interrupt line up to date.
+    pub(crate) fn update_timer(&mut self) {
+        let level = self.h.timer_deadline().is_some_and(|d| self.now() >= d);
+        self.bus.set_ppi(self.h.core, PPI_VTIMER, level);
+        self.h.irq = self.bus.irq_line(self.h.core);
+    }
+
+    pub fn refresh_irq(&mut self) {
+        self.h.irq = self.bus.irq_line(self.h.core);
     }
 
     #[inline(always)]
-    pub(crate) fn store_fast<const N: usize>(&mut self, va: u64, val: u64) -> R<()> {
-        if va & (N as u64 - 1) == 0 {
-            let pa = self.translate(va, Access::Store)?;
-            if let Some((ram, base)) = self.bus.ram() {
-                let off = pa.wrapping_sub(base) as usize;
-                if let Some(s) = ram.get_mut(off..off.wrapping_add(N)) {
-                    s.copy_from_slice(&val.to_le_bytes()[..N]);
-                    return Ok(());
-                }
-            }
-            return self.bus.store(pa, N as u8, val).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, va));
-        }
-        self.mem_write(va, N as u8, val)
+    pub(crate) fn irq_ready(&self) -> bool {
+        self.h.irq && self.h.daif & 0x80 == 0
     }
 
-    pub(crate) fn mem_read(&mut self, va: u64, size: u8) -> R<u64> {
-        if va & (size as u64 - 1) != 0 {
-            // Misaligned: handled in "hardware" byte by byte (all bytes
-            // translated before any is accessed).
-            let mut pas = [0u64; 8];
-            for i in 0..size as usize {
-                pas[i] = self.translate(va.wrapping_add(i as u64), Access::Load)?;
+    // ---- running ----
+
+    /// Run about `n` instructions (blocks are finished, so a few more) or until the core waits or
+    /// makes a host call. Returns how many retired.
+    pub fn run(&mut self, n: u32) -> u64 {
+        self.begin(n);
+        while self.h.left > 0 && !self.h.wfi && !self.host_call {
+            if self.irq_ready() {
+                self.take_irq();
             }
-            let mut v = 0u64;
-            for i in 0..size as usize {
-                let b = self.bus.load(pas[i], 1).map_err(|_| Exception::new(CAUSE_LOAD_ACCESS, va))?;
-                v |= b << (8 * i);
-            }
-            return Ok(v);
+            self.block_once(true);
         }
-        let pa = self.translate(va, Access::Load)?;
-        self.bus.load(pa, size).map_err(|_| Exception::new(CAUSE_LOAD_ACCESS, va))
+        self.end()
     }
 
-    pub(crate) fn mem_write(&mut self, va: u64, size: u8, val: u64) -> R<()> {
-        if va & (size as u64 - 1) != 0 {
-            let mut pas = [0u64; 8];
-            for i in 0..size as usize {
-                pas[i] = self.translate(va.wrapping_add(i as u64), Access::Store)?;
+    /// Run exactly `n` instructions in the interpreter, unless the core waits or makes a host call: the reference
+    /// that compiled code is compared with.
+    pub fn run_exact(&mut self, n: u32) -> u64 {
+        self.begin(n);
+        while self.h.left > 0 && !self.h.wfi && !self.host_call {
+            if self.irq_ready() {
+                self.take_irq();
             }
-            for i in 0..size as usize {
-                self.bus.store(pas[i], 1, (val >> (8 * i)) & 0xff).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, va))?;
-            }
-            return Ok(());
+            self.block_once(false);
         }
-        let pa = self.translate(va, Access::Store)?;
-        self.bus.store(pa, size, val).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, va))
+        self.end()
     }
 
-    // ---- stepping ----
-
-    /// Execute one instruction, or take one pending interrupt. Exceptions and
-    /// interrupts are delivered architecturally (mtvec/stvec, mepc, ...).
-    pub fn step(&mut self) {
-        if let Some(cause) = self.pending_interrupt() {
-            self.take_trap(cause, 0, true);
-            return;
-        }
-        self.step_exec();
+    fn begin(&mut self, n: u32) {
+        self.h.slice = n as i32;
+        self.h.left = n as i32;
     }
 
-    /// Execute one instruction (interrupts already considered) and deliver any exception.
-    pub(crate) fn step_exec(&mut self) {
-        match self.exec_one() {
-            Ok(()) if std::mem::take(&mut self.instret_written) => {}
-            Ok(()) => self.csr.instret = self.csr.instret.wrapping_add(1),
-            Err(e) => {
-                self.instret_written = false;
-                self.take_trap(e.cause, e.tval, false)
-            }
-        }
+    fn end(&mut self) -> u64 {
+        let did = (self.h.slice - self.h.left) as u64;
+        self.h.icount += did;
+        self.h.slice = 0;
+        self.h.left = 0;
+        did
     }
 
-    pub(crate) fn exec_one(&mut self) -> R<()> {
-        let pc = self.pc;
-        let off = pc & 0xfff;
-        // Fast path: same code page as last time and the whole instruction is inside it.
-        let tag = (pc >> 12) << 2 | self.prv as u64;
-        if tag == self.tlb.fetch_tag && off <= 0xffc {
-            let pa = self.tlb.fetch_page | off;
-            if let Ok(w) = self.bus.load(pa, 4) {
-                let lo = w as u16;
-                return if lo & 3 != 3 {
-                    let inst = rvc::expand(lo).ok_or(Exception::illegal(lo as u32))?;
-                    self.execute(inst, lo as u32, 2)
-                } else {
-                    self.execute(w as u32, w as u32, 4)
-                };
+    /// The block at the pc: its index in `blocks`.
+    #[inline(always)]
+    pub(crate) fn find_block(&mut self) -> R<usize> {
+        let pc = self.h.pc;
+        let e = &self.h.tlb.bc[(pc >> 2) as usize & (crate::mem::JC - 1)];
+        if e.tag == pc ^ self.h.jmix {
+            let b = &self.blocks[e.blk as usize];
+            if b.pa == e.pa {
+                return Ok(e.blk as usize);
             }
         }
-        let pa = self.translate(pc, Access::Fetch)?;
-        self.tlb.fetch_tag = tag;
-        self.tlb.fetch_page = pa & !0xfff;
-        let lo = self.fetch16(pc)?;
-        let (raw, len, inst) = if lo & 3 != 3 {
-            (lo as u32, 2u64, rvc::expand(lo).ok_or(Exception::illegal(lo as u32))?)
-        } else {
-            let hi = self.fetch16(pc.wrapping_add(2))?;
-            let w = lo as u32 | (hi as u32) << 16;
-            (w, 4, w)
+        self.find_block_slow()
+    }
+
+    #[inline(never)]
+    fn find_block_slow(&mut self) -> R<usize> {
+        let pc = self.h.pc;
+        if pc & 3 != 0 {
+            return Err(Exc { esr: 0x22 << 26 | 1 << 25, far: Some(pc) });
+        }
+        let pa = self.fetch_pa(pc)?;
+        let i = slot_of(pa);
+        let page = (pa.wrapping_sub(self.ram_base) >> 12) as usize;
+        if page >= self.page_gen.len() {
+            // Running from a device: nothing sensible does.
+            return Err(Exc { esr: (0x20 + self.h.el as u64) << 26 | 1 << 25 | 0x10, far: Some(pc) });
+        }
+        if self.page_gen[page] == 0 {
+            self.page_gen[page] = 1;
+        }
+        let gen = self.page_gen[page];
+        let b = &self.blocks[i];
+        if b.pa != pa || (b.gen != gen && !self.still_good(i)) {
+            self.build(i, pa);
+        }
+        self.blocks[i].gen = gen;
+        let tag = pc ^ self.h.jmix;
+        self.h.tlb.bc[(pc >> 2) as usize & (crate::mem::JC - 1)] = crate::mem::Bc { tag, pa, blk: i as u32 };
+        self.h.tlb.note_exec(pc);
+        Ok(i)
+    }
+
+    pub(crate) fn code_word(&self, pa: u64) -> u32 {
+        debug_assert!(pa - self.ram_base < self.ram_len);
+        unsafe { (self.ram_ptr.add((pa - self.ram_base) as usize) as *const u32).read_unaligned() }
+    }
+
+    /// Whether memory still holds what a block (and the compiled code that starts there) was made from.
+    fn still_good(&self, i: usize) -> bool {
+        let b = &self.blocks[i];
+        b.ops.iter().enumerate().all(|(k, o)| self.code_word(b.pa + 4 * k as u64) == o.inst) && (b.slot == 0 || self.jit_still_good(b.slot))
+    }
+
+    pub(crate) fn decode_block(&mut self, pa: u64) -> Box<[Op]> {
+        let mut ops = Vec::with_capacity(16);
+        let mut at = pa;
+        loop {
+            let o = decode(self.code_word(at));
+            ops.push(o);
+            at += 4;
+            if o.ends_block() || ops.len() == MAX_OPS || at & 0xfff == 0 {
+                break;
+            }
+        }
+        ops.into_boxed_slice()
+    }
+
+    fn build(&mut self, i: usize, pa: u64) {
+        self.stats.decodes += 1;
+        let ops = self.decode_block(pa);
+        // A compiled region outlives the eviction of the block it starts with.
+        let slot = self.jit_region_at(pa);
+        self.blocks[i] = Block { pa, gen: 0, hot: 0, slot, queued: false, ops };
+    }
+
+    fn block_once(&mut self, free: bool) {
+        let i = match self.find_block() {
+            Ok(i) => i,
+            Err(e) => return self.take_sync(e),
         };
-        self.execute(inst, raw, len)
+        if self.jit.enabled && free {
+            let b = &mut self.blocks[i];
+            if b.slot != 0 {
+                let slot = b.slot;
+                return self.jit_enter(slot);
+            }
+            if !b.queued {
+                b.hot += 1;
+                if b.hot >= self.jit.threshold {
+                    self.jit_queue(i);
+                    if self.blocks[i].slot != 0 {
+                        let slot = self.blocks[i].slot;
+                        return self.jit_enter(slot);
+                    }
+                }
+            }
+        }
+        // SAFETY: `ops` is not touched while the block runs: blocks are replaced only by `build`, from
+        // `find_block`. (Invalidations only advance page generations.)
+        let ops: &[Op] = unsafe { &*(&*self.blocks[i].ops as *const [Op]) };
+        let ops = if free || ops.len() <= self.h.left as usize { ops } else { &ops[..self.h.left as usize] };
+        self.interpret(ops);
     }
 
-    pub(crate) fn execute(&mut self, inst: u32, raw: u32, len: u64) -> R<()> {
-        let pc = self.pc;
-        let illegal = Exception::illegal(raw);
-        let rd = ((inst >> 7) & 31) as usize;
-        let f3 = (inst >> 12) & 7;
-        let rs1 = ((inst >> 15) & 31) as usize;
-        let rs2 = ((inst >> 20) & 31) as usize;
-        let f7 = inst >> 25;
-        let a = self.regs[rs1];
-        let b = self.regs[rs2];
-        let imm_i = ((inst as i32) >> 20) as i64 as u64;
-        let imm_s = ((((inst as i32) >> 25) << 5) | ((inst >> 7) & 31) as i32) as i64 as u64;
-        let imm_b = {
-            let v = ((inst >> 31) & 1) << 12 | ((inst >> 7) & 1) << 11 | ((inst >> 25) & 0x3f) << 5 | ((inst >> 8) & 0xf) << 1;
-            (((v as i32) << 19) >> 19) as i64 as u64
-        };
-        let imm_u = (inst & 0xffff_f000) as i32 as i64 as u64;
-        let imm_j = {
-            let v = ((inst >> 31) & 1) << 20 | ((inst >> 12) & 0xff) << 12 | ((inst >> 20) & 1) << 11 | ((inst >> 21) & 0x3ff) << 1;
-            (((v as i32) << 11) >> 11) as i64 as u64
-        };
+    // ---- exceptions ----
 
-        let mut next = pc.wrapping_add(len);
-
-        match inst & 0x7f {
-            0x37 => self.set(rd, imm_u),
-            0x17 => self.set(rd, pc.wrapping_add(imm_u)),
-            0x6f => {
-                self.set(rd, next);
-                next = pc.wrapping_add(imm_j);
-            }
-            0x67 if f3 == 0 => {
-                let target = a.wrapping_add(imm_i) & !1;
-                self.set(rd, next);
-                next = target;
-            }
-            0x63 => {
-                let taken = match f3 {
-                    0 => a == b,
-                    1 => a != b,
-                    4 => (a as i64) < (b as i64),
-                    5 => (a as i64) >= (b as i64),
-                    6 => a < b,
-                    7 => a >= b,
-                    _ => return Err(illegal),
-                };
-                if taken {
-                    next = pc.wrapping_add(imm_b);
-                }
-            }
-            0x03 => {
-                let addr = a.wrapping_add(imm_i);
-                let v = match f3 {
-                    0 => self.mem_read(addr, 1)? as i8 as i64 as u64,
-                    1 => self.mem_read(addr, 2)? as i16 as i64 as u64,
-                    2 => self.mem_read(addr, 4)? as i32 as i64 as u64,
-                    3 => self.mem_read(addr, 8)?,
-                    4 => self.mem_read(addr, 1)?,
-                    5 => self.mem_read(addr, 2)?,
-                    6 => self.mem_read(addr, 4)?,
-                    _ => return Err(illegal),
-                };
-                self.set(rd, v);
-            }
-            0x23 => {
-                let addr = a.wrapping_add(imm_s);
-                match f3 {
-                    0..=3 => self.mem_write(addr, 1 << f3, b)?,
-                    _ => return Err(illegal),
-                }
-            }
-            0x13 => {
-                let shamt = (imm_i & 0x3f) as u32;
-                let v = match f3 {
-                    0 => a.wrapping_add(imm_i),
-                    1 if f7 >> 1 == 0 => a << shamt,
-                    2 => ((a as i64) < (imm_i as i64)) as u64,
-                    3 => (a < imm_i) as u64,
-                    4 => a ^ imm_i,
-                    5 if f7 >> 1 == 0 => a >> shamt,
-                    5 if f7 >> 1 == 0x10 => ((a as i64) >> shamt) as u64,
-                    6 => a | imm_i,
-                    7 => a & imm_i,
-                    _ => return Err(illegal),
-                };
-                self.set(rd, v);
-            }
-            0x1b => {
-                let shamt = (imm_i & 0x1f) as u32;
-                let a32 = a as u32;
-                let v = match f3 {
-                    0 => sext32(a32.wrapping_add(imm_i as u32)),
-                    1 if f7 == 0 => sext32(a32 << shamt),
-                    5 if f7 == 0 => sext32(a32 >> shamt),
-                    5 if f7 == 0x20 => sext32(((a32 as i32) >> shamt) as u32),
-                    _ => return Err(illegal),
-                };
-                self.set(rd, v);
-            }
-            0x33 => {
-                let v = match (f7, f3) {
-                    (0x00, 0) => a.wrapping_add(b),
-                    (0x20, 0) => a.wrapping_sub(b),
-                    (0x00, 1) => a << (b & 0x3f),
-                    (0x00, 2) => ((a as i64) < (b as i64)) as u64,
-                    (0x00, 3) => (a < b) as u64,
-                    (0x00, 4) => a ^ b,
-                    (0x00, 5) => a >> (b & 0x3f),
-                    (0x20, 5) => ((a as i64) >> (b & 0x3f)) as u64,
-                    (0x00, 6) => a | b,
-                    (0x00, 7) => a & b,
-                    (0x01, 0) => a.wrapping_mul(b),
-                    (0x01, 1) => (((a as i64 as i128) * (b as i64 as i128)) >> 64) as u64,
-                    (0x01, 2) => (((a as i64 as i128) * (b as u128 as i128)) >> 64) as u64,
-                    (0x01, 3) => (((a as u128) * (b as u128)) >> 64) as u64,
-                    (0x01, 4) => match (a as i64, b as i64) {
-                        (_, 0) => u64::MAX,
-                        (i64::MIN, -1) => a,
-                        (x, y) => (x / y) as u64,
-                    },
-                    (0x01, 5) => if b == 0 { u64::MAX } else { a / b },
-                    (0x01, 6) => match (a as i64, b as i64) {
-                        (x, 0) => x as u64,
-                        (i64::MIN, -1) => 0,
-                        (x, y) => (x % y) as u64,
-                    },
-                    (0x01, 7) => if b == 0 { a } else { a % b },
-                    _ => return Err(illegal),
-                };
-                self.set(rd, v);
-            }
-            0x3b => {
-                let (a32, b32) = (a as u32, b as u32);
-                let v = match (f7, f3) {
-                    (0x00, 0) => sext32(a32.wrapping_add(b32)),
-                    (0x20, 0) => sext32(a32.wrapping_sub(b32)),
-                    (0x00, 1) => sext32(a32 << (b32 & 0x1f)),
-                    (0x00, 5) => sext32(a32 >> (b32 & 0x1f)),
-                    (0x20, 5) => sext32(((a32 as i32) >> (b32 & 0x1f)) as u32),
-                    (0x01, 0) => sext32(a32.wrapping_mul(b32)),
-                    (0x01, 4) => match (a32 as i32, b32 as i32) {
-                        (_, 0) => u64::MAX,
-                        (i32::MIN, -1) => sext32(a32),
-                        (x, y) => sext32((x / y) as u32),
-                    },
-                    (0x01, 5) => if b32 == 0 { u64::MAX } else { sext32(a32 / b32) },
-                    (0x01, 6) => match (a32 as i32, b32 as i32) {
-                        (x, 0) => sext32(x as u32),
-                        (i32::MIN, -1) => 0,
-                        (x, y) => sext32((x % y) as u32),
-                    },
-                    (0x01, 7) => if b32 == 0 { sext32(a32) } else { sext32(a32 % b32) },
-                    _ => return Err(illegal),
-                };
-                self.set(rd, v);
-            }
-            0x2f => self.atomic(inst, raw, f3, rd, a, b)?,
-            0x07 | 0x27 | 0x43 | 0x47 | 0x4b | 0x4f | 0x53 => self.exec_fp(inst, raw)?,
-            0x0f => {
-                // FENCE is a no-op (single hart); FENCE.I drops the decoded blocks.
-                if f3 == 1 {
-                    self.blocks.flush();
-                    self.jit_reset_native();
-                    self.stats.flushes += 1;
-                }
-            }
-            0x73 => {
-                if f3 == 0 {
-                    match inst >> 20 {
-                        _ if f7 == 0x09 => {
-                            // SFENCE.VMA
-                            if self.prv == Prv::U || (self.prv == Prv::S && self.csr.mstatus & TVM != 0) {
-                                return Err(illegal);
-                            }
-                            self.tlb.flush();
-                        }
-                        0x000 if self.sbi_intercept && self.prv == Prv::S => self.host_call = true,
-                        0x000 => return Err(Exception::new(CAUSE_ECALL_U + [0, 1, 0, 3][self.prv as usize], 0)),
-                        0x001 => return Err(Exception::new(CAUSE_BREAKPOINT, pc)),
-                        0x102 => {
-                            if self.prv == Prv::U || (self.prv == Prv::S && self.csr.mstatus & TSR != 0) {
-                                return Err(illegal);
-                            }
-                            self.do_sret();
-                            return Ok(());
-                        }
-                        0x302 => {
-                            if self.prv != Prv::M {
-                                return Err(illegal);
-                            }
-                            self.do_mret();
-                            return Ok(());
-                        }
-                        0x105 => {
-                            if self.prv == Prv::U {
-                                return Err(illegal);
-                            }
-                            self.wfi = true;
-                        }
-                        _ => return Err(illegal),
-                    }
-                } else {
-                    let csr = (inst >> 20) as u16;
-                    let imm_form = f3 & 4 != 0;
-                    let src = if imm_form { rs1 as u64 } else { a };
-                    let writes = f3 & 3 == 1 || rs1 != 0;
-                    let old = if f3 & 3 == 1 && rd == 0 {
-                        // CSRRW with rd=x0 must not read, but still permission-checks.
-                        self.csr_read(csr, true).ok_or(illegal)?
-                    } else {
-                        self.csr_read(csr, writes).ok_or(illegal)?
-                    };
-                    let new = match f3 & 3 {
-                        1 => src,
-                        2 => old | src,
-                        3 => old & !src,
-                        _ => return Err(illegal),
-                    };
-                    if writes {
-                        self.csr_write(csr, new);
-                    }
-                    self.set(rd, old);
-                    // A write may change translation or privilege state; the next
-                    // fetch simply re-walks (no TLB), so nothing more to do here.
-                }
-            }
-            _ => return Err(illegal),
-        }
-
-        self.pc = next;
-        Ok(())
+    pub(crate) fn pstate(&self) -> u64 {
+        self.h.nzcv() | self.h.daif | (self.h.el as u64) << 2 | self.h.spsel as u64
     }
 
-    fn atomic(&mut self, inst: u32, raw: u32, f3: u32, rd: usize, addr: u64, b: u64) -> R<()> {
-        let illegal = Exception::illegal(raw);
-        let size: u8 = match f3 {
-            2 => 4,
-            3 => 8,
-            _ => return Err(illegal),
-        };
-        let f5 = inst >> 27;
-        let is_lr = f5 == 0x02;
-        if addr & (size as u64 - 1) != 0 {
-            return Err(Exception::new(if is_lr { CAUSE_LOAD_MISALIGNED } else { CAUSE_STORE_MISALIGNED }, addr));
+    pub(crate) fn set_el(&mut self, el: u8, spsel: bool) {
+        let h = &mut self.h;
+        let bank = |el: u8, s: bool| el == 1 && s;
+        if bank(h.el, h.spsel) != bank(el, spsel) {
+            if bank(h.el, h.spsel) {
+                h.s.sp_el1 = std::mem::replace(&mut h.x[31], h.s.sp_el0);
+            } else {
+                h.s.sp_el0 = std::mem::replace(&mut h.x[31], h.s.sp_el1);
+            }
         }
-        let ext = |v: u64| if size == 4 { sext32(v as u32) } else { v };
-        match f5 {
-            0x02 => {
-                if (inst >> 20) & 31 != 0 {
-                    return Err(illegal);
-                }
-                let pa = self.translate(addr, Access::Load)?;
-                let v = self.bus.load(pa, size).map_err(|_| Exception::new(CAUSE_LOAD_ACCESS, addr))?;
-                self.reservation = Some(pa);
-                self.reservation_val = v;
-                self.set(rd, ext(v));
-            }
-            0x03 => {
-                let pa = self.translate(addr, Access::Store)?;
-                if self.reservation == Some(pa) {
-                    let ok = if self.bus.shared() {
-                        // Other harts may have stored since the load-reserved: it holds if memory is unchanged.
-                        let (old, new) = (self.reservation_val, if size == 4 { b & 0xffff_ffff } else { b });
-                        self.bus.cas(pa, size, old, new).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?.is_ok()
-                    } else {
-                        self.bus.store(pa, size, b).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?;
-                        true
-                    };
-                    self.set(rd, !ok as u64);
-                } else {
-                    self.set(rd, 1);
-                }
-                self.reservation = None;
-            }
-            0x00 | 0x01 | 0x04 | 0x08 | 0x0c | 0x10 | 0x14 | 0x18 | 0x1c => {
-                let pa = self.translate(addr, Access::Store)?;
-                let shared = self.bus.shared();
-                let old = loop {
-                    let old = self.bus.load(pa, size).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?;
-                    let (so, sb) = if size == 4 { (old as i32 as i64, b as i32 as i64) } else { (old as i64, b as i64) };
-                    let (uo, ub) = if size == 4 { (old as u32 as u64, b as u32 as u64) } else { (old, b) };
-                    let new = match f5 {
-                        0x01 => b,
-                        0x00 => old.wrapping_add(b),
-                        0x04 => old ^ b,
-                        0x0c => old & b,
-                        0x08 => old | b,
-                        0x10 => if so < sb { old } else { b },
-                        0x14 => if so > sb { old } else { b },
-                        0x18 => if uo < ub { old } else { b },
-                        _ => if uo > ub { old } else { b },
-                    };
-                    if !shared {
-                        self.bus.store(pa, size, new).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?;
-                        break old;
-                    }
-                    let new = if size == 4 { new & 0xffff_ffff } else { new };
-                    if self.bus.cas(pa, size, old, new).map_err(|_| Exception::new(CAUSE_STORE_ACCESS, addr))?.is_ok() {
-                        break old;
-                    }
-                };
-                self.set(rd, ext(old));
-            }
-            _ => return Err(illegal),
+        h.el = el;
+        h.spsel = spsel;
+        h.select_context();
+    }
+
+    fn enter_el1(&mut self, kind: u64) {
+        let h = &self.h;
+        let from = if h.el == 0 { 0x400 } else if h.spsel { 0x200 } else { 0 };
+        self.h.s.spsr = self.pstate();
+        self.h.s.elr = self.h.pc;
+        self.set_el(1, true);
+        self.h.daif = 0x3c0;
+        self.h.pc = self.h.s.vbar + from + kind;
+    }
+
+    pub(crate) fn take_sync(&mut self, e: Exc) {
+        self.stats.exceptions += 1;
+        self.h.left -= 1; // so that a fault loop still ends the slice
+        let mut esr = e.esr;
+        // Aborts and misaligned pc are written for EL1; from EL0 the class is one less.
+        let ec = esr >> 26;
+        if self.h.el == 0 && (ec == 0x21 || ec == 0x25) {
+            esr -= 1 << 26;
         }
-        Ok(())
+        if let Some(far) = e.far {
+            self.h.s.far = far;
+        }
+        self.h.s.esr = esr;
+        self.enter_el1(0);
+    }
+
+    fn take_irq(&mut self) {
+        self.stats.interrupts += 1;
+        self.enter_el1(0x80);
+    }
+
+    pub(crate) fn eret(&mut self) {
+        let spsr = self.h.s.spsr;
+        let pc = self.h.s.elr;
+        self.h.set_nzcv(spsr);
+        self.h.daif = spsr & 0x3c0;
+        self.h.mon = None;
+        self.set_el((spsr >> 2 & 3).min(1) as u8, spsr & 1 != 0);
+        self.h.pc = pc;
+    }
+
+    /// Whether an op's kind is one the block loop must stop at early when an interrupt became deliverable.
+    #[inline(always)]
+    pub(crate) fn after_sys(&self, k: K) -> bool {
+        k == K::Sys && self.irq_ready()
     }
 }
-
-#[cfg(test)]
-impl Cpu<crate::bus::Ram> {
-    fn ram_write(&mut self, addr: u64, bytes: &[u8]) {
-        self.bus.write_bytes(addr, bytes);
-    }
-}
-
-#[cfg(test)]
-mod tests;

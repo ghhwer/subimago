@@ -7,8 +7,8 @@
                            │ JS shim (thin, in a Worker)
  ┌─────────────────────────▼───────────────────────────────────┐
  │ subimago.wasm (Rust)                                         │
- │  core    RV64 hart: block-cached interpreter + block JITs (wasm, x86-64) │
- │  devices CLINT/PLIC, UART|virtio-console, virtio-9p, virtio-net │
+ │  core      AArch64: block-cached interpreter + wasm JIT       │
+ │  devices   GICv3, timer, UART, virtio-9p, virtio-net         │
  │  netstack  userspace gateway: DHCP, DNS, TCP/UDP termination │
  └───────────────────────────────┬──────────────────────────────┘
                                  │ Transport (trait; JS implements it)
@@ -18,7 +18,7 @@
                               internet
 ```
 
-The guest is a real Linux (riscv64, Alpine/musl userland). Nothing in it is
+The guest is a real Linux (aarch64, Alpine/musl userland). Nothing in it is
 patched; the guest sees an ordinary ethernet NIC.
 
 ## Networking
@@ -52,7 +52,7 @@ network" needs a relay somewhere. Decisions:
    `npm` and `curl` work against real HTTPS servers without us touching
    certificate handling. The rootfs ships a CA bundle.
 
-As built (phase 5):
+As built:
 
 - The gateway is sans-I/O: it takes ethernet frames and emits relay-protocol frames, so
   the wasm module still has no imports and the host is the `Transport`.
@@ -80,146 +80,68 @@ The guest filesystem is an immutable base plus content-addressed diff layers, se
 by a VFS inside the WASM over virtio-9p, with layers fetched from an untrusted
 store. See docs/STORAGE.md.
 
-## Phases
+## Status
 
-| Phase | Deliverable | Status |
-|---|---|---|
-| 0 | Workspace, RV64IM interpreter, tests, builds for wasm32 | done |
-| 1a | A, C, Zicsr, M/S/U privilege, traps/delegation, interrupts, Sv39 (hand-written tests; PMP stored, not enforced; no TLB) | done |
-| 1b | Official riscv-tests: all 245 rv64ui/um/ua/uc/uf/ud/mi/si binaries pass (`make isa`); `breakpoint` skipped (needs debug triggers) | done |
-| 1c | F/D via rustc_apfloat (own sqrt, NaN-boxing, canonical NaNs); all rv64uf/ud pass | done |
-| 2a | TLB; CLINT, PLIC, 16550 UART; generated device tree; native SBI (no firmware blob); deterministic instruction-based time with idle fast-forward; terminal runner (`crates/machine`, `crates/cli`; 4 bare-metal programs pass) | done |
-| 2b | Boot Linux 6.12 to a busybox shell (`make linux && make boot`): 464M instructions, ~13 s native / ~20 s in wasm-under-Node, deterministic. Idle waits in real time (`--fast-forward` for CI) | done |
-| 3 | WASM build (~120 KB, no imports) + xterm.js page in a Worker (`crates/web`, `web/`, `make serve`). Linux boot + typed commands verified through the same wasm/JS wrapper in Node; the page itself (HTML/xterm/Worker) confirmed working in a real browser (no network, as expected before phase 5). **Milestone A minus fs/net** | done |
-| 4 | virtio-mmio + virtio-9p (`crates/machine/src/virtio.rs`) over a layered, content-addressed VFS with a 9P2000.L server (`crates/vfs`, docs/STORAGE.md). Linux boots a tiny initramfs, mounts the 9p root and `switch_root`s onto it; guest changes commit as a diff layer and restore from a digest list, natively (`make layer`, `subimago run --base/--layer/--commit`) and in wasm under Node and the page. Chunks stream lazily on demand (`Stop::Fetch`); only manifests are needed up front. **Milestone A** | done |
-| 4.5 | Relay service + fetch client, policy, e2e tests (`crates/relay`, `web/relay-client.js`) | done |
-| 5 | virtio-net + in-WASM gateway (`crates/net`, smoltcp) wired to the relay client (`web/net.js`) and to native sockets (`subimago run --net`). HTTPS, `apk add` and `curl` work natively; DHCP, DNS and `wget` through the relay work in wasm under Node (`tests/net.test.mjs`). Not yet checked in a real browser | done |
-| 5.5 | Speed: fetch cache, decoded-block cache with a predecoded fast path, inline RAM access (Linux boot 32 → 121 MIPS native, 26 → 88 in wasm/Node), then a wasm block JIT (below). Differential tests keep it honest (`tests/jit.test.mjs`, riscv-tests through both `step` and `step_block`) | done |
-| 6 | Python, then Node (measure; extend the JIT if needed). **Milestone B** | |
-
-Network (phase 5) is deliberately ordered after the filesystem, but its
-interfaces (`Transport`, device model) are fixed now so earlier phases don't
-paint us into a corner.
+Linux 6.12 boots with an Alpine userland in the browser, under Node and natively; the layered filesystem streams and commits;
+networking works through the relay; Python and Node run. What is missing is under each section below.
 
 ## Execution engine
 
-`Cpu::step` is the plain one-instruction interpreter (kept as the reference and
-for tests). `Cpu::step_block` is what the machine runs:
+The guest's processor is AArch64: EL0 and EL1 of ARMv8.0 with Advanced SIMD, plus LSE atomics and CRC32. `Cpu::run`
+interprets decoded blocks and enters compiled code where there is some.
 
-- **Block cache** (`crates/core/src/block.rs`): runs of instructions on one
-  physical page, RVC-expanded and predecoded, keyed by physical address so
-  aliases share a block. A block ends after a jump, SYSTEM or FENCE, at the
-  page end, or at 32 ops; not-taken branches stay inside it. Integer ALU,
-  loads/stores, branches and jumps take a tight fast path; everything else
-  calls the full `execute`. The loop is written for the host compiler: it reads
-  each op by reference, every load, store and branch has its own arm (no second
-  dispatch), an op without a result writes `Op::dst` = 32, a scratch slot after
-  `regs` (so x0 is never rewritten), and retired instructions are counted by
-  advancing the op index instead of a counter. Together that took about 18% off
-  the host instructions per guest instruction. Coherency follows the architecture: blocks drop on
-  `fence.i` and SBI fences, not on ordinary stores. Blocks chain across plain
-  branches and jumps, and the machine polls devices every 4096 instructions, so a
-  device or timer interrupt arrives up to that much late.
-- **Wasm JIT** (`crates/core/src/jit.rs`, wasm only): WebAssembly cannot
-  patch its own code, so the emulator *writes* a wasm module for a hot block
-  (1000 hits) into an outbox, and the host compiles it between `run()` slices
-  and puts the function in the emulator's own exported function table
-  (`--export-table --growable-table`). The emulator then calls it with
-  `call_indirect`. The module still has no imports; compiled code imports the
-  emulator's memory and two helpers (`sm_jit_ld`/`sm_jit_st`) so the MMU, MMIO
-  and faults behave exactly as in the interpreter. Compiled blocks keep guest
-  registers in wasm locals, write back on every exit and are position
-  independent (pc is an argument). Aligned loads and stores probe the
-  emulator's software TLB and touch RAM inline (the layout is `repr(C)` and
-  the per-call translation context is handed over in `Jit`); misaligned,
-  TLB-miss, MMIO and faulting accesses call the helpers. A block whose
-  conditional branch jumps back to its own first op becomes a wasm `loop`
-  that runs while a whole further pass fits in the instruction budget, so
-  counts and interrupt timing stay the interpreter's. Only the leading run of
-  fast ops is compiled; the interpreter carries on from the first slow op. Floating-point
-  instructions are not slow ops in wasm: they compile to a call of `sm_jit_fp`, which runs
-  `exec_fp` on the hart's state (the F registers live there). Integer inputs are stored to the
-  hart first and an integer result is read back, since registers are wasm locals. The native
-  x86-64 JIT still stops at them.
-  A 32-bit instruction that straddles the end of a page cannot be decoded with its block, since its
-  second half is on another page. It is a one-op block of kind `STEP`, run by `step_exec` every time.
-  The wasm JIT compiles that block as a stub that calls `sm_jit_step` and then chains on from wherever
-  the pc ended up. It does not run CSR and `fence` instructions (they need an exact instruction count
-  and may flush blocks), and it stops chaining after a trap or when an interrupt is pending, so the
-  interpreter sees the state at the same point it would have. Without this, every pass over such a
-  boundary in hot code (CPython's interpreter loop has one) left compiled code, about 11% of a
-  Python loop.
-  Compiled blocks reach each other without going back through the interpreter
-  loop: a static exit to a compiled block on the same page checks that block's
-  header in memory and tail-calls its table slot (`return_call_indirect`, when the
-  host supports tail calls). Other exits (an indirect jump, a return, another page) do the
-  same lookup `Cpu::jit_find` does, inline: probe the fetch half of the software TLB, hash the
-  physical address to its slot, and tail-call if that block is compiled in full. After a fault
-  they never chain, since the pc is then the faulting instruction. A hot block also
-  pulls in the blocks its branches lead to on the same page (up to 8, already
-  decoded): they compile into one function with a dispatch loop, so moving
-  between them is a jump and the registers stay in locals. After a `fence.i`, a
-  block that decodes to the same instructions keeps its compiled code (Linux
-  fences whenever it maps an executable page; a region is not kept, since only its
-  first block is compared). Lowering the 1000-hit threshold made things slower:
-  the cost is in moving between blocks, not in compiling. JS enables it with
-  `Subimago.enableJit()` (the page does, `?nojit` turns it off).
-- **Native x86-64 JIT** (`crates/core/src/x64.rs`, Linux only, the CLI): the same
-  ops and the same contract as the wasm JIT, but the generated machine code runs
-  in place, so there is no outbox or host step: a block is compiled the moment it
-  gets hot (50 hits) into an executable arena. It is a template compiler: guest
-  registers stay in memory (no register allocation), loads and stores probe the
-  TLB inline and call helpers otherwise. Compiled blocks jump straight into each
-  other: a static exit that stays on the page goes through a patchable cell that
-  is filled in when its target is compiled, and any other exit (indirect jumps,
-  other pages) asks `native_lookup`, which probes the fetch TLB and the block
-  cache. Each block has a second entry that skips the prologue and checks that
-  the whole block fits in the instruction budget, so counts and interrupt timing
-  stay the interpreter's. `fence.i` throws all native code away. `--no-jit`
-  turns it off. `crates/machine/tests/jit_native.rs` runs Linux in lock step
-  with and without it, and the riscv-tests run in a third, JIT, mode.
+- **Blocks** are runs of decoded instructions on one physical page, keyed by physical address, so aliases share them. They are
+  dropped when the guest invalidates its instruction cache.
+- **Wasm JIT** (`crates/core/src/jit.rs`, `jit_simd.rs`). WebAssembly cannot patch its own code, so the emulator *writes* a wasm
+  module into an outbox and the host compiles it between `run()` slices. All regions found in one slice are one module, which
+  puts its functions into the emulator's own function table itself. The emulator still has no imports; compiled code imports
+  the emulator's memory and a few helpers.
+  - A *region* is a hot block (2400 hits) and what its direct branches reach on the same physical page, up to 400
+    instructions. The dominator tree gives structured control flow, so guest loops are wasm loops, and registers stay in
+    wasm locals.
+  - Flags are never computed eagerly: the operands are kept, and a condition becomes one wasm comparison of them.
+  - Loads and stores probe the software TLB inline. Misses, devices and faults call helpers that are the interpreter's own
+    code, as do system instructions, atomics and the rarer SIMD.
+  - NEON maps to wasm SIMD where the two agree. Every NaN result goes to the interpreter's code.
+  - Regions tail-call each other through a jump cache, when the host supports tail calls.
+  - Compiled code may run past the end of a slice by a straight stretch of a region.
+- **No native JIT**: the CLI interprets, at about 165 MIPS.
+- **32- and 64-bit builds.** The same source builds for `wasm32` and `wasm64` (memory64, a tier-3 Rust target: `make web` needs
+  the `rust-src` component and skips it with a note otherwise). The wasm64 build lets guest RAM reach 2 GiB and more; it pays
+  for explicit bounds checks. Every integer crossing the JS boundary is 64-bit in both builds, so JS sees one ABI (BigInt);
+  `web/machine.js` adapts it to numbers. Firefox copies the whole of a 64-bit memory whenever it grows, so that build's allocator
+  (`crates/web/src/grow.rs`) grows it 128 MiB at a time.
 
-  Measured against QEMU 10.0.13 (TCG, one core) booting the same kernel and
-  Alpine userland, boot time subtracted (seconds): shell loop 6.5 (QEMU) / 17.2
-  (interpreter) / 5.9 (JIT); `sha256sum` of 32 MiB 10.6 / 18.4 / 5.2; Python
-  integer loop 2.2 / 8.2 / 2.4; Python JSON decode of a 0.8 MB document 20 times
-  9.9 / 33.3 / 12.1. Without the JIT the interpreter spent about 75 host
-  instructions per guest instruction, 2.4 per cycle, so it was instruction-bound
-  rather than stalled.
-- **32- and 64-bit builds.** The same source builds for `wasm32` and for
-  `wasm64` (memory64, tier-3 Rust target: `make web` needs the `rust-src`
-  component and skips it with a note otherwise). The wasm64 build lets guest
-  RAM exceed 4 GiB (`sm_create` refuses a size the build cannot address
-  rather than wrapping). Every integer crossing the JS boundary is 64-bit in
-  both builds, so JS sees one ABI (BigInt); `web/machine.js` adapts it to
-  numbers. The page loads `subimago.wasm` (the 32-bit build runs 12-20% faster:
-  the 64-bit one needs explicit bounds checks) and `subimago64.wasm` only for `?wasm64`. The tests run against both
-  (`WASM_TARGET=wasm64-unknown-unknown`).
+Guest workloads are measured with `make bench` (`scripts/bench.mjs`). Node 25, wasm32, seconds:
 
-Measured (Node 25, this machine, wasm32 / wasm64), interpreter → JIT: cold
-Linux boot 92 → 95 / 81 → 81 MIPS (mostly cold code, MMIO and traps); a hot ALU
-loop 147 → 836 / 125 → 694; a mixed kernel+userland `sha256sum` 118 → 193 /
-108 → 156. wasm64 runs about 15% slower than wasm32 (explicit bounds checks
-instead of guard pages), so it is the choice when you need the RAM, not for
-speed. The block cache is 32768 entries: at 8192, hot blocks evicted each other
-and lost their hit counts and compiled code. Known limits: each block still
-returns to the dispatcher instead of linking to its successor inside wasm, the
-fast ops behind a slow op in a block are interpreted (about 9% of
-`sha256sum`), and each block is its own module.
+| | |
+|---|---|
+| shell loop, 100,000 passes | 4.9 |
+| `sha256sum` of 32 MiB | 4.5 |
+| Python: start / import json, re, asyncio | 1.25 / 4.7 |
+| Python: integer loop / float loop / JSON | 2.1 / 1.4 / 2.5 |
+| Node: start / integer loop / JSON | 2.1 / 1.6 / 1.5 |
+| `npm --version` | 7.1 |
 
-Guest workloads are measured with `make bench` (`scripts/bench.mjs`). Polling every
-4096 instructions instead of 128, and hashing the block cache's slots instead of
-XORing in the page number, made them 1.2 to 1.6 times as fast on wasm64 (Node 25, median
-of 3): a shell loop 56 → 82 MIPS, `sha256sum` 157 → 246, a Python integer loop 80 → 140,
-a Node one 119 → 157. The figures above predate both changes.
+Not implemented:
 
-Tried and dropped, because they made no measurable difference: a tight loop from one
-compiled block to the next, compiling blocks of one or two instructions, and doubling the
-block cache.
+- FP exception flags other than QC, rounding modes other than nearest for arithmetic, flush-to-zero.
+- Everything after ARMv8.0 except LSE atomics and CRC32: no crypto, FP16 arithmetic, DotProd, PAN or SVE. The guest is told
+  so, and programs that check run without; binaries built for a later baseline will not.
+- 32-bit ARM programs.
 
-Python is slow mostly because it executes many instructions: about 260 for one pass of an
-empty `for` loop. Alpine's build is already optimized (PGO, LTO, computed gotos). About a
-tenth of that loop is `__tls_get_addr`, a cost of libpython being a shared library.
+## Machine
+
+RAM at 0x4000_0000, a GICv3 at 0x0800_0000, a 16550 UART at 0x0900_0000, virtio-9p and virtio-net at 0x0a00_0000, a test finisher at
+0x0b00_0000, a 10 MHz virtual timer, and PSCI over HVC answered by the emulator, so there is no firmware blob.
+
+## How the processor is tested
+
+- 5376 self-checking programs from GCC's test suite (C torture and NEON intrinsics; `make programs`), in the interpreter and with
+  nearly everything compiled. 4 are skipped: DotProd and flush-to-zero.
+- Linux in lock step with and without the JIT, on 1 and 4 cores: all registers, flags, vectors and system registers after every
+  turn, RAM every 2000 turns.
+- Small bare-metal programs for interrupts, the timer, firmware calls and atomics between cores (`make baremetal`).
 
 ## Seeing inside
 
@@ -238,7 +160,7 @@ the JavaScript API and the CLI.
 | Setting | Today | What it takes |
 |---|---|---|
 | **Memory** | `--mem` in the CLI, `ramMib` in the JavaScript API, 256 MiB to 4 GiB in the page (from 2 GiB with the wasm64 build) | asking the browser what it can allocate before offering it |
-| **Core count** | 1 to 16 in the CLI (`--harts`, `--threads`) and the JavaScript API (`harts`, interleaved); 1, 2, 4 or 8 in the page, on a Worker each | faster boot with several |
+| **Core count** | 1 to 16 in the CLI (`--cores`, `--processes`) and the JavaScript API (`cores`, taking turns); 1, 2, 4 or 8 in the page, on a Worker each | faster boot with several |
 | **Max MIPS** | none: the machine runs as fast as the host allows | the host pacing `run()` slices against a budget per unit of real time |
 
 **Max MIPS** is for keeping many instances from starving each other and the page.
@@ -246,25 +168,17 @@ It should limit how fast a machine runs, not change what it computes. Guest time
 is derived from instructions retired (with idle time supplied by the host), so a
 throttled guest would see its clock run slow unless the pacing accounts for it.
 
-**Multi-core** is built in two forms (docs/SMP.md): harts interleaved on one host thread,
-which is deterministic and the default, and a thread per hart, which is faster but not
-deterministic. Lock-step testing relies on the first, so it stays. What is left:
-
-- Threaded harts have no automated test with the 9p filesystem or networking.
+**Multi-core** is built in two forms (docs/SMP.md): cores that take turns on one host thread, which is deterministic and the
+default, and cores that run at once in processes or Workers. Lock-step testing relies on the first, so it stays.
 
 ## Why our own core
 
-Surveyed 2026-12: the Rust RISC-V crates on crates.io are either stale
-(`rvemu` 2021, `rv64emu` 2023) or RV64IMAC only (`rueda-rvemu`). Mainstream
-riscv64 userlands (Alpine, Debian) are built for rv64gc and need F/D. We
-also need the dispatch loop to be replaceable by a JIT. Writing the core is a
-few thousand lines; the existing ones remain useful as test oracles.
+The module has no requirements beyond a WebAssembly engine, and the dispatch loop is built around the wasm JIT. ARM64
+because some software only comes as ARM binaries.
 
 ## Open questions
 
-- Guest image: decided. Kernel built from a pinned 6.12 LTS tarball (riscv
-  defconfig, no modules) with the xPack GCC; userland is Alpine's minirootfs
-  (musl + busybox) packed into an initramfs. Revisit the kernel config for
-  boot time once it boots.
+- Guest image: decided. Kernel built from a pinned 6.12 LTS tarball with a small configuration
+  (`scripts/kernel.config`, no modules); userland is Alpine's minirootfs (musl + busybox).
 - Relay deployment: who runs it for users of a hosted page? Self-hosted
   only for now.
