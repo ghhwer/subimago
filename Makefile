@@ -73,7 +73,7 @@ $(foreach f,$(wildcard image/cache/linux/python.digest image/cache/linux/node.di
 FORCE:
 
 image/cache/linux/%.digest: recipes/example_%.recipe
-	$(CARGO) run --release -p subimago-cli -- build $< > $@.tmp && mv $@.tmp $@
+	$(CARGO) run --release -p subimago-cli -- build $< --images image/cache/linux --store image/cache/linux/store > $@.tmp && mv $@.tmp $@
 
 bench: web image/cache/linux/python.digest image/cache/linux/node.digest ## Time guest workloads in the wasm build (BENCH_ARGS, see scripts/bench.mjs)
 	$(NODE) scripts/bench.mjs $(BENCH_ARGS)

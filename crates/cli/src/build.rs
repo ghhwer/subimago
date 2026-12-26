@@ -2,7 +2,7 @@
 //! what changed as one new layer. The recipe is a small subset of a Dockerfile:
 //!
 //! ```text
-//! FROM alpine [LAYER-DIGEST]...   # a base ("alpine", "hello" or a digest), plus layers on top
+//! FROM alpine [LAYER]...          # a base ("alpine", "hello") or a layer, by name or digest, plus layers on top
 //! BUILD memory=1024 cores=4       # the machine that builds: memory, disk (MiB), cores, timeout (seconds)
 //! COPY src /dest                  # from the recipe's directory; only before the first RUN
 //! RUN apk add --no-cache python3  # sh, stops at the first failing command; `\` continues a line
@@ -11,8 +11,12 @@
 //!
 //! Whoever boots the layer supplies the value of NAME. A template is added after the commands, which do not
 //! see it, so building needs no value.
+//!
+//! What has not changed since the last build is not done again: see `cache.rs`.
 
+use super::cache::{self, Cache};
 use super::net;
+use super::store::Layers;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -21,13 +25,15 @@ use std::time::{Duration, Instant};
 use subimago_agent as agent;
 use subimago_machine::net::proto::{self, Frame};
 use subimago_machine::net::NetConfig;
-use subimago_machine::vfs::{self, parse_hex, template::MAX_TEMPLATE, DirStore, Limits, Quota, TemplateFile, Vfs};
+use subimago_machine::vfs::{self, parse_hex, template::MAX_TEMPLATE, Digest, Limits, Quota, TemplateFile, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop};
 
 /// Linux's limit for one argument, less what is put around a command.
 const MAX_COMMAND: usize = 128 * 1024 - 100;
 /// An image with an agent has it running before its shell shows a prompt.
 const AGENT_WAIT: Duration = Duration::from_secs(5);
+/// Commands that took less than this together are sooner run again than saved.
+const WORTH_SAVING: Duration = Duration::from_secs(3);
 
 #[derive(Debug, PartialEq)]
 pub enum Step {
@@ -36,7 +42,7 @@ pub enum Step {
     Template(String, String),
 }
 
-/// The machine a layer is built in. What is not set is up to the next in line: options, recipe, defaults.
+/// The machine a layer is built in. What is not set is up to the next in line: options, recipe, configuration, defaults.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Settings {
     /// MiB.
@@ -285,6 +291,11 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
         self.m.vsock_deliver(&b).expect("frames of our own");
     }
 
+    /// The guest caches writes (9p cache=loose): flush them before reading its changes.
+    fn sync(&mut self, timeout: Duration) -> Result<(), String> {
+        if self.command("sync", Instant::now() + timeout)? == 0 { Ok(()) } else { Err("sync failed".into()) }
+    }
+
     /// Run a shell command to its end and return its status, showing what it prints.
     fn command(&mut self, command: &str, deadline: Instant) -> Result<i32, String> {
         self.streams += 1;
@@ -346,36 +357,82 @@ pub struct Options {
     pub params: vfs::Params,
     /// These win over the recipe's.
     pub settings: Settings,
+    /// For what neither sets.
+    pub fallback: Settings,
     pub network: bool,
+    /// Do every step again.
+    pub force: bool,
 }
 
-/// Returns the new layer's digest, or `None` if the recipe changed nothing.
-pub fn build(o: &Options) -> Result<Option<String>, String> {
+pub struct Built {
+    /// `None` if the recipe changed nothing.
+    pub digest: Option<Digest>,
+    /// The same as last time, so nothing was done.
+    pub unchanged: bool,
+}
+
+pub fn read_recipe(path: &Path) -> Result<Recipe, String> {
+    let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse(&String::from_utf8_lossy(&text)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The values that what a recipe starts from needs.
+pub fn needs(l: &Layers, r: &Recipe) -> Result<Vec<String>, String> {
+    Ok(starts_from(l, r)?.iter().filter_map(|d| l.all.get(d)?.manifest.as_ref()).flat_map(|m| m.params.clone()).collect())
+}
+
+/// The stack a recipe starts from, base first.
+fn starts_from(l: &Layers, r: &Recipe) -> Result<Vec<Digest>, String> {
+    let first = l.find(&r.base)?;
+    // Given by its digest, a layer made on nothing is itself the base.
+    let mut stack = if parse_hex(&r.base).is_some() && first.chain.is_none() { vec![first.digest] } else { l.stack(first)? };
+    for what in &r.layers {
+        stack.push(l.find(what)?.digest);
+    }
+    Ok(stack)
+}
+
+pub fn build(o: &Options) -> Result<Built, String> {
     let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
-    let text = read(o.recipe.clone())?;
-    let recipe = parse(&String::from_utf8_lossy(&text)).map_err(|e| format!("{}: {e}", o.recipe.display()))?;
+    let recipe = read_recipe(&o.recipe)?;
     let context = o.recipe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
 
     let defaults = Settings { memory: Some(512), disk: Some(1024), cores: Some(1), timeout: Some(1800) };
-    let settings = o.settings.or(recipe.settings).or(defaults);
+    let settings = o.settings.or(recipe.settings).or(o.fallback).or(defaults);
     let [memory, disk, cores, timeout] = [settings.memory, settings.disk, settings.cores, settings.timeout].map(|v| v.expect("has a default"));
     let step_timeout = Duration::from_secs(timeout);
 
-    let digest = |s: &str| parse_hex(s).ok_or_else(|| format!("bad digest {s:?}"));
-    let base = match recipe.base.as_str() {
-        "alpine" | "hello" => {
-            let file = if recipe.base == "alpine" { "base.digest" } else { "demo.digest" };
-            digest(String::from_utf8_lossy(&read(o.images.join(file))?).trim())?
+    let layers = Layers::open(o.images.clone(), o.store.clone())?;
+    let stack = starts_from(&layers, &recipe).map_err(|e| format!("{}: FROM: {e}", o.recipe.display()))?;
+    let (base, on_top) = stack.split_first().expect("has a base");
+
+    let cache = Cache::open(&o.store, &o.recipe)?;
+    // With values filled in, what was built may depend on them, and they are not for writing down, not even as a hash.
+    let cached = o.params.names().next().is_none();
+    let keys = step_keys(&stack, &recipe, context, o.network)?;
+    let last = *keys.last().expect("has the start");
+    if cached && !o.force {
+        if let Some(digest) = cache.layer(&last) {
+            return Ok(Built { digest, unchanged: true });
         }
-        d => digest(d)?,
-    };
-    let layers = recipe.layers.iter().map(|l| digest(l)).collect::<Result<Vec<_>, _>>()?;
-    let store = Rc::new(DirStore(o.store.clone()));
-    let mut fs = Vfs::mount_with(store, &base, &layers, o.params.clone(), Quota::with_space(disk), Limits::default()).map_err(|e| format!("mount: {e}"))?;
-    for step in &recipe.steps {
-        if let Step::Copy(src, dest) = step {
-            eprintln!("subimago: COPY {src} {dest}");
-            copy(&mut fs, context, src, dest)?;
+    }
+    // The last command that need not run again, and the changes up to there.
+    let is_run = |i: &usize| matches!(recipe.steps[*i], Step::Run(_));
+    let saved = (0..recipe.steps.len()).rev().filter(is_run).filter(|_| cached && !o.force).find_map(|i| Some((i, cache.step(&keys[i + 1])?)));
+
+    let store: Rc<dyn vfs::Store> = Rc::new(cache.store());
+    let quota = Quota::with_space(disk);
+    let mut fs = match saved {
+        Some((_, Some(draft))) => Vfs::mount_draft(store, base, on_top, &draft, o.params.clone(), quota, Limits::default()),
+        _ => Vfs::mount_with(store, base, on_top, o.params.clone(), quota, Limits::default()),
+    }
+    .map_err(|e| format!("mount: {e}"))?;
+    if saved.is_none() {
+        for step in &recipe.steps {
+            if let Step::Copy(src, dest) = step {
+                eprintln!("subimago: COPY {src} {dest}");
+                copy(&mut fs, context, src, dest)?;
+            }
         }
     }
     // Looked at before the commands run, so that a mistake shows at once.
@@ -387,64 +444,134 @@ pub fn build(o: &Options) -> Result<Option<String>, String> {
     }
     let needs = fs.check_templates(&templates)?;
 
-    let mut m = Box::new(Machine::new(MachineConfig {
-        ram_mib: memory as usize,
-        firmware: true,
-        fast_forward: false,
-        cores: cores as usize,
-        processes: cores > 1 && cfg!(target_os = "linux"), // or they take turns
-        ..Default::default()
-    }));
-    m.attach_fs("root", fs);
-    m.attach_vsock();
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let mut cmdline = "console=ttyS0 panic=-1 quiet rdinit=/init".to_string();
-    if o.network {
-        m.attach_net(NetConfig { seed: since.as_nanos() as u64, ..Default::default() });
-        cmdline += &format!(" subimago.epoch={}", since.as_secs());
+    let first = saved.map_or(0, |(i, _)| i + 1);
+    let done = (0..first).filter(is_run).count();
+    if done > 0 {
+        eprintln!("subimago: {done} command{} not changed: going on from there", if done == 1 { " has" } else { "s have" });
     }
-    let mut seed = [0u8; 64];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)).map_err(|e| format!("no entropy: {e}"))?;
-    m.seed_rng(&seed);
-    let initrd = read(o.images.join("initramfs-9p.cpio.gz"))?;
-    m.boot_linux(&read(o.images.join("Image"))?, Some(&initrd), &cmdline)?;
-
-    m.start_cores(); // before there are threads: they are forks
-
-    let (tx, rx) = channel();
-    let sockets = net::Host::new(true, move |frames| {
-        let _ = tx.send(frames);
-    });
-    let mut g = Guest { m, sockets, net: rx, console: Vec::new(), streams: 0, met: false };
-    eprintln!("subimago: booting ({memory} MiB of memory, {disk} MiB of disk, {cores} core{})", if cores == 1 { "" } else { "s" });
-    g.command("true", Instant::now() + Duration::from_secs(300))?;
-
-    for step in &recipe.steps {
-        let Step::Run(cmd) = step else { continue };
-        eprintln!("subimago: RUN {cmd}");
-        let began = Instant::now();
-        let status = g.command(&format!("set -e; exec 2>&1\n{cmd}\n"), began + step_timeout)?;
-        if status != 0 {
-            return Err(format!("RUN {cmd}: exit status {status}; nothing committed"));
+    let commands: Vec<usize> = (first..recipe.steps.len()).filter(is_run).collect();
+    let (mut idle, mut guest) = (Some(fs), None);
+    if !commands.is_empty() {
+        let mut m = Box::new(Machine::new(MachineConfig {
+            ram_mib: memory as usize,
+            firmware: true,
+            fast_forward: false,
+            cores: cores as usize,
+            processes: cores > 1 && cfg!(target_os = "linux"), // or they take turns
+            ..Default::default()
+        }));
+        m.attach_fs("root", idle.take().expect("put there above"));
+        m.attach_vsock();
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let mut cmdline = "console=ttyS0 panic=-1 quiet rdinit=/init".to_string();
+        if o.network {
+            m.attach_net(NetConfig { seed: since.as_nanos() as u64, ..Default::default() });
+            cmdline += &format!(" subimago.epoch={}", since.as_secs());
         }
-        eprintln!("subimago: done in {:.1}s", began.elapsed().as_secs_f64());
+        let mut seed = [0u8; 64];
+        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)).map_err(|e| format!("no entropy: {e}"))?;
+        m.seed_rng(&seed);
+        let initrd = read(o.images.join("initramfs-9p.cpio.gz"))?;
+        m.boot_linux(&read(o.images.join("Image"))?, Some(&initrd), &cmdline)?;
+
+        m.start_cores(); // before there are threads: they are forks
+
+        let (tx, rx) = channel();
+        let sockets = net::Host::new(true, move |frames| {
+            let _ = tx.send(frames);
+        });
+        let g = guest.insert(Guest { m, sockets, net: rx, console: Vec::new(), streams: 0, met: false });
+        eprintln!("subimago: booting ({memory} MiB of memory, {disk} MiB of disk, {cores} core{})", if cores == 1 { "" } else { "s" });
+        g.command("true", Instant::now() + Duration::from_secs(300))?;
+
+        let mut unsaved = Duration::ZERO;
+        for i in commands {
+            let Step::Run(cmd) = &recipe.steps[i] else { continue };
+            eprintln!("subimago: RUN {cmd}");
+            let began = Instant::now();
+            let status = g.command(&format!("set -e; exec 2>&1\n{cmd}\n"), began + step_timeout)?;
+            if status != 0 {
+                let hint = if done > 0 { ". It went on from saved steps, without what those left in /tmp or running: --force does them again" } else { "" };
+                return Err(format!("RUN {cmd}: exit status {status}; nothing committed{hint}"));
+            }
+            eprintln!("subimago: done in {:.1}s", began.elapsed().as_secs_f64());
+            unsaved += began.elapsed();
+            if cached && unsaved >= WORTH_SAVING {
+                g.sync(step_timeout)?;
+                if let Ok(d) = g.m.fs_mut().expect("attached above").save_draft() {
+                    cache.save_step(&keys[i + 1], d);
+                    unsaved = Duration::ZERO;
+                }
+            }
+        }
+        g.sync(step_timeout)?;
     }
-    // The guest caches writes (9p cache=loose): flush before reading its changes.
-    if g.command("sync", Instant::now() + step_timeout)? != 0 {
-        return Err("sync failed".into());
-    }
-    let fs = g.m.fs_mut().expect("attached above");
+    let fs = match &mut guest {
+        Some(g) => g.m.fs_mut().expect("attached above"),
+        None => idle.as_mut().expect("no machine took it"),
+    };
     for step in &recipe.steps {
         if let Step::Template(src, dest) = step {
             eprintln!("subimago: TEMPLATE {src} {dest}");
         }
     }
-    let layer = fs.commit_with(&templates)?;
+    let digest = fs.commit_with(&templates)?;
+    cache.publish(cached.then_some(&last), digest)?;
+    cache.tidy(&keys);
     if !needs.is_empty() {
         eprintln!("subimago: the layer needs {}: run it with --param {}", needs.join(", "), needs.join(" --param "));
     }
-    Ok(layer.map(|d| vfs::hex(&d)))
+    Ok(Built { digest, unchanged: false })
 }
+
+/// The key of the start, then of every step: what the changes up to there depend on.
+fn step_keys(stack: &[Digest], recipe: &Recipe, context: &Path, network: bool) -> Result<Vec<Digest>, String> {
+    let mut keys = vec![cache::key(None, &[&stack.concat(), &[network as u8]])];
+    for step in &recipe.steps {
+        let before = keys.last();
+        let from = |op: &str, src: &str| {
+            let path = source(op, context, src)?;
+            cache::hash_source(&path).map_err(|e| format!("{op} {}: {e}", path.display()))
+        };
+        keys.push(match step {
+            Step::Copy(src, dest) => cache::key(before, &[b"COPY", src.as_bytes(), dest.as_bytes(), &from("COPY", src)?]),
+            Step::Run(cmd) => cache::key(before, &[b"RUN", cmd.as_bytes()]),
+            Step::Template(src, dest) => cache::key(before, &[b"TEMPLATE", src.as_bytes(), dest.as_bytes(), &from("TEMPLATE", src)?]),
+        });
+    }
+    Ok(keys)
+}
+
+/// The layers to make for `wanted` (all, if empty), each after those it starts from.
+pub fn order(all: &[(String, Recipe)], wanted: &[String]) -> Result<Vec<usize>, String> {
+    fn visit(i: usize, all: &[(String, Recipe)], path: &mut Vec<usize>, out: &mut Vec<usize>) -> Result<(), String> {
+        if out.contains(&i) {
+            return Ok(());
+        }
+        if path.contains(&i) {
+            let names: Vec<_> = path.iter().chain([&i]).map(|&k| all[k].0.as_str()).collect();
+            return Err(format!("these start from each other: {}", names.join(", ")));
+        }
+        path.push(i);
+        let r = &all[i].1;
+        for from in r.layers.iter().chain([&r.base]) {
+            if let Some(k) = all.iter().position(|(name, _)| name == from) {
+                visit(k, all, path, out)?;
+            }
+        }
+        path.pop();
+        out.push(i);
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for (i, (name, _)) in all.iter().enumerate() {
+        if wanted.is_empty() || wanted.contains(name) {
+            visit(i, all, &mut Vec::new(), &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -470,6 +597,31 @@ mod tests {
         for bad in ["", "RUN ls", "FROM alpine\nRUN", "FROM alpine\nENV A=1", "FROM alpine\nRUN ls\nCOPY a /a", "FROM alpine\nRUN ls \\"] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_key_changes_with_the_step_and_all_before_it() {
+        let keys = |text: &str, stack: &[Digest]| step_keys(stack, &parse(text).unwrap(), Path::new(env!("CARGO_MANIFEST_DIR")), true).unwrap();
+        let (text, base) = ("FROM alpine\nCOPY Cargo.toml /a\nRUN one\nRUN two\nTEMPLATE Cargo.toml /b", [[1; 32]]);
+        let k = keys(text, &base);
+        assert_eq!(k.len(), 5);
+        let same = |other: Vec<Digest>| k.iter().zip(&other).take_while(|(a, b)| a == b).count();
+        assert_eq!(same(keys(&text.replace("FROM alpine", "# why\nFROM alpine\nBUILD cores=4"), &base)), 5, "the machine is not part of the result");
+        assert_eq!(same(keys(&text.replace("two", "2"), &base)), 3);
+        assert_eq!(same(keys(&text.replace("/b", "/c"), &base)), 4);
+        assert_eq!(same(keys(&text.replace("COPY Cargo.toml", "COPY src/main.rs"), &base)), 1);
+        assert_eq!(same(keys(text, &[[1; 32], [2; 32]])), 0);
+    }
+
+    #[test]
+    fn layers_are_made_after_those_they_start_from() {
+        let all = |froms: &[(&str, &str)]| froms.iter().map(|(n, from)| (n.to_string(), parse(&format!("FROM {from}")).unwrap())).collect::<Vec<_>>();
+        let p = all(&[("app", "tools"), ("tools", "python"), ("node", "alpine"), ("python", "alpine")]);
+        assert_eq!(order(&p, &[]).unwrap(), [3, 1, 0, 2]);
+        assert_eq!(order(&p, &["tools".into()]).unwrap(), [3, 1]);
+        assert_eq!(order(&all(&[("a", "alpine b"), ("b", "alpine")]), &[]).unwrap(), [1, 0]);
+        assert!(order(&all(&[("a", "b"), ("b", "a")]), &[]).unwrap_err().contains("a, b, a"));
+        assert!(order(&all(&[("a", "a")]), &[]).is_err());
     }
 
     #[test]

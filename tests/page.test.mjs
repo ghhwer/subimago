@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, symlinkSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { fakeAgent } from './fake-agent.mjs';
@@ -48,11 +48,13 @@ before(async () => {
   if (!ready) return;
   storeDir = mkdtempSync(`${tmpdir()}/subimago-page-`);
   cpSync(`${linux}store`, storeDir, { recursive: true });
+  const images = mkdtempSync(`${tmpdir()}/subimago-page-images-`); // the names of layers are kept there
+  for (const n of ['Image', 'initramfs-9p.cpio.gz', 'base.digest', 'demo.digest']) if (existsSync(linux + n)) symlinkSync(linux + n, `${images}/${n}`);
   const free = createServer().listen(0, '127.0.0.1');
   await once(free, 'listening');
   const { port } = free.address();
   await new Promise((r) => free.close(r));
-  server = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: storeDir }, stdio: 'ignore' });
+  server = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: storeDir, SUBIMAGO_IMAGES: images }, stdio: 'ignore' });
   base = `http://127.0.0.1:${port}`;
   await wait(() => fetch(`${base}/layers`).then((r) => r.ok, () => false), 'server');
 
@@ -329,6 +331,58 @@ test('one health indicator, and saved states that bring their dependencies with 
   panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: a }, bubbles: true }));
   await settled(1); // b went with what it was built on
   for (const d of saved) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
+});
+
+test('layers are given names, which every view shows', async (t) => {
+  if (!ready) return t.skip();
+  const Ev = panel.ownerDocument.defaultView.Event, maker = $('maker'), q = (sel) => maker.shadowRoot.querySelector(sel);
+  const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
+  const make = async (path, name) => {
+    maker.notice = null;
+    click(q('[data-new=dir]'));
+    type(q('[data-field=path]'), path);
+    type(q('#name'), name);
+    click(q('#create'));
+    await wait(() => /Saved layer/.test(q('.notice')?.textContent ?? ''), () => q('.notice')?.textContent);
+    return q('.notice').textContent;
+  };
+  const called = async () => new Map((await (await fetch(`${base}/layers`)).json()).flatMap((l) => l.names.map((n) => [n, l.digest])));
+  const of = (p, d) => card(p, d)?.querySelector('b.name')?.textContent;
+  click($('tab-builder'));
+  await wait(() => q('#on')?.options.length > 0, 'states to build on');
+  assert.doesNotMatch(await make('/opt/first', 'first'), /no name/);
+  const first = (await called()).get('first');
+  assert.equal(q('#name').value, '', 'the next one starts without');
+  assert.match(q('#on').selectedOptions[0].textContent, /first/, 'and is built on this one, by its name');
+  assert.match(await make('/opt/second', 'Not Good'), /It has no name: a name is a letter/, 'saved all the same');
+  const second = q('#on').value;
+  click($('tab-catalog'));
+  click(button(catalog.shadowRoot, 'Layers')); // it may be browsing
+  await wait(() => card(catalog, second), 'both in the catalog');
+  assert.deepEqual([of(catalog, first), of(panel, first), of(catalog, second)], ['first', 'first', undefined]);
+
+  const ask = async (digest, label, answer) => { globalThis.prompt = (text, old) => { ask.old = old; return answer; }; $('status').textContent = ''; click(button(card(catalog, digest), label)); };
+  await ask(second, 'name', ' second ');
+  await wait(() => of(catalog, second) === 'second', 'named');
+  await ask(second, 'rename', 'tools');
+  await wait(() => of(catalog, second) === 'tools', 'renamed');
+  assert.equal(ask.old, 'second');
+  assert.deepEqual([(await called()).has('second'), (await called()).get('tools')], [false, second]);
+  const yes = globalThis.confirm;
+  globalThis.confirm = () => false;
+  await ask(second, 'rename', 'first');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await called()).get('first'), first, 'a name is not taken from another layer unasked');
+  globalThis.confirm = yes;
+  await ask(second, 'rename', 'first');
+  await wait(() => of(catalog, second) === 'first' && !of(catalog, first), 'moved');
+  assert.deepEqual([...(await called()).keys()], ['first']);
+  await ask(second, 'rename', '');
+  await wait(() => !of(catalog, second), 'removed');
+  await ask(second, 'name', 'base');
+  await wait(() => /could not name the layer: a name is/.test($('status').textContent), () => $('status').textContent);
+  for (const d of [second, first]) { click(button(card(catalog, d), 'delete')); await wait(() => !card(catalog, d), 'deleted'); }
+  assert.equal((await called()).size, 0);
 });
 
 test('a layer with a key is made in the page, asks for it before boot, and gives it to the worker only', async (t) => {

@@ -17,9 +17,13 @@
                   them. The page offers exactly these and builds none of the list itself
   /layers         GET           convenience listing of the manifests in the store (verified against
                   their names; corrupt ones are flagged, not hidden). `chain` is the stack a
-                  layer was committed on, base first, when it can be worked out from built_on
+                  layer was committed on, base first, when it can be worked out from built_on. `names` is
+                  what it is called here
   /layers/<sha256>  DELETE      remove one layer: its manifest and the chunks no other layer uses. Base
                   layers are protected, and so is a layer others were built on.
+  /names/<name>   PUT, DELETE   call a layer by a name, which another may have had until now (the body is JSON,
+                  {"digest": ...}), or no longer. A name is the file <name>.digest next to the images, which
+                  `subimago` on the command line reads and writes too
   /unused         GET, DELETE   blobs no layer refers to, as left by an upload that did not finish: count them,
                   or remove them. What was uploaded or asked about (/have) lately is kept, since the
                   layer it belongs to may still be on its way
@@ -53,6 +57,8 @@ RECENT = float(os.environ.get("SUBIMAGO_PRUNE_AGE") or 600)  # seconds an unused
 _asked = {}  # digest -> when /have last said it is here: an upload in progress counts on it
 
 
+# As `check_name` in crates/cli/src/store.rs: a name cannot be taken for the start of a digest.
+NAME = re.compile(r"^(?![0-9a-f]{4,}$)[a-z][a-z0-9._-]{0,63}\Z")
 KERNEL = re.compile(r"^Image(-[A-Za-z0-9._+-]+)?$")
 BOOT_INITRAMFS = "initramfs-9p.cpio.gz"  # mounts the layers; the only one the page boots
 BASE_NAMES = {"base.digest": ("alpine", "Alpine: full userland"), "demo.digest": ("hello", "Hello: busybox only")}
@@ -72,6 +78,48 @@ def bases():
             ident, name = BASE_NAMES.get(os.path.basename(path), (stem, stem))
             out.append({"id": ident, "name": name, "digest": d})
     return out
+
+
+def reserved_names():
+    return {n for stem, (ident, _) in BASE_NAMES.items() for n in (stem.split(".")[0], ident)} | {os.path.basename(p).split(".")[0] for p in BASE_FILES}
+
+
+def names():
+    """{name: digest}, without the bases."""
+    out, reserved = {}, reserved_names()
+    try:
+        files = sorted(os.listdir(IMAGES))
+    except OSError:
+        return out
+    for file in files:
+        name = file[:-len(".digest")]
+        if file.endswith(".digest") and NAME.match(name) and name not in reserved:
+            try:
+                with open(os.path.join(IMAGES, file)) as f:
+                    d = f.read(100).strip()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if HEX.match(d):
+                out[name] = d
+    return out
+
+
+def set_name(name, digest):
+    """Returns (status, reply). `digest` None: forget the name."""
+    if not NAME.match(name) or name in reserved_names():
+        return 400, {"error": "a name is a letter, then lower-case letters, digits, '.', '_' and '-'; not that of a base, nor like the start of a digest"}
+    path = os.path.join(IMAGES, name + ".digest")
+    if digest is None:
+        if name not in names():
+            return 404, {"error": "no such name"}
+        os.remove(path)
+        return 200, {"name": name}
+    if not any(l["digest"] == digest and not l["corrupt"] for l in list_layers()):
+        return 404, {"error": "no such layer"}
+    with open(path + ".tmp", "w") as f:
+        f.write(digest + "\n")
+    os.replace(path + ".tmp", path)
+    return 200, {"name": name, "digest": digest}
 
 
 def base_digests():
@@ -127,6 +175,8 @@ def delete_layer(digest):
     if digest in used:
         return 409, {"error": "another layer uses this blob as file data"}
     os.remove(os.path.join(STORE, digest))
+    for name in [n for n, d in names().items() if d == digest]:
+        os.remove(os.path.join(IMAGES, name + ".digest"))
     # Only sweep when every remaining reference can be trusted: a damaged manifest may have lost some.
     sweep = all(hashlib.sha256(data).hexdigest() == d for d, data in manifests.items()) and bases <= set(manifests)
     count = freed = 0
@@ -225,11 +275,14 @@ def list_layers():
     """Manifests in the store. Verified against their names so a damaged file shows up as corrupt."""
     out = []
     try:
-        names = os.listdir(STORE)
+        files = os.listdir(STORE)
     except FileNotFoundError:
         return out
     bases = base_digests()
-    for name in sorted(names):
+    called = {}
+    for n, d in names().items():
+        called.setdefault(d, []).append(n)
+    for name in sorted(files):
         path = os.path.join(STORE, name)
         if not HEX.match(name):
             continue
@@ -253,7 +306,7 @@ def list_layers():
                     "corrupt": hashlib.sha256(data).hexdigest() != name,
                 }
         if _listing_cache[key]:
-            out.append({**_listing_cache[key], "base": name in bases})
+            out.append({**_listing_cache[key], "base": name in bases, "names": called.get(name, [])})
     return add_chains(out)
 
 
@@ -356,6 +409,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith("/relay/"):
             return self._relay()
         d = self.path[len("/layers/"):]
+        if self.path.startswith("/names/"):
+            return self._name(None)
         if self.path != "/unused" and (not self.path.startswith("/layers/") or not HEX.match(d)):
             return self.send_error(404)
         if not self._local_host():  # destructive: not for a name rebound to 127.0.0.1
@@ -364,6 +419,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         with _store_lock:
             self._json(*(unused_blobs(True) if self.path == "/unused" else delete_layer(d)))
+
+    def _name(self, digest):
+        # As for deleting: a name decides what gets booted.
+        if not self._local_host():
+            return self.send_error(404)
+        if self._same_origin():
+            with _store_lock:
+                self._json(*set_name(self.path[len("/names/"):], digest))
 
     def _local_host(self):
         port = self.server.server_address[1]
@@ -380,6 +443,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_PUT(self):
         if not self._same_origin():
             return
+        if self.path.startswith("/names/"):
+            try:
+                digest = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1000)))["digest"]
+                assert HEX.match(digest)
+            except Exception:
+                return self.send_error(400, 'body must be {"digest": "<sha256 hex>"}')
+            return self._name(digest)
         d, path = self._blob_path()
         if not self.path.startswith("/blob/") or not d:
             return self.send_error(400, "PUT /blob/<sha256 hex>")

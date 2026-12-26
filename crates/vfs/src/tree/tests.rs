@@ -445,6 +445,29 @@ fn a_draft_is_part_of_the_next_commit() {
     assert!(mount().commit().unwrap().is_some(), "the draft alone is a change");
 }
 
+#[test]
+fn saving_a_draft_changes_nothing_and_going_on_from_it_gives_the_same_layer() {
+    let (st, mut v) = setup();
+    let base = *v.layers().0;
+    assert_eq!(v.save_draft().unwrap(), None, "no changes yet");
+    let etc = walk(&v, "etc").unwrap();
+    let f = v.create(etc, b"one", 0o644, 0, 0).unwrap();
+    v.write(f, 0, b"first").unwrap();
+    let draft = v.save_draft().unwrap().unwrap();
+    assert_eq!((v.layers().1.len(), v.changes().len()), (0, 1), "still uncommitted");
+    let mut resumed = Vfs::mount_draft(st.clone(), &base, &[], &draft, Params::default(), Quota::default(), Limits::default()).unwrap();
+    for v in [&mut v, &mut resumed] {
+        let etc = walk(v, "etc").unwrap();
+        let one = walk(v, "etc/one").unwrap();
+        v.write(one, 5, b" and more").unwrap();
+        let two = v.create(etc, b"two", 0o644, 0, 0).unwrap();
+        v.write(two, 0, b"second").unwrap();
+    }
+    let (a, b) = (v.commit().unwrap().unwrap(), resumed.commit().unwrap().unwrap());
+    assert_eq!(a, b);
+    assert_ne!(a, draft);
+}
+
 // ---- templates ----
 
 const KEY: &[u8] = b"sk-very-secret-value";

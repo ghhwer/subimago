@@ -218,6 +218,37 @@ test('/catalog offers the images and bases the server has, and nothing else', as
   }
 });
 
+test('layers have names, which move, and go with the layer', async () => {
+  const [images, store] = ['images', 'names'].map((n) => mkdtempSync(`${tmpdir()}/subimago-${n}-`));
+  const add = (data) => { writeFileSync(`${store}/${sha(data)}`, data); return sha(data); };
+  const layer = (f) => add(`subimago-layer 1\nbuilt_on -\nsealed 0\nD ${f} 755 0 0 0\n`);
+  const [root_, a, b] = ['root', 'a', 'b'].map(layer), blob = add('no layer');
+  writeFileSync(`${images}/base.digest`, `${root_}\n`);
+  writeFileSync(`${images}/python.digest`, `${b}\n`); // as the command line leaves it
+  writeFileSync(`${images}/Bad Name.digest`, `${b}\n`);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store, SUBIMAGO_IMAGES: images }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
+  const name = (n, digest, headers = {}) => fetch(`${url}/names/${n}`, digest ? { method: 'PUT', body: JSON.stringify({ digest }), headers } : { method: 'DELETE', headers }).then((r) => r.status);
+  const names = async () => Object.fromEntries((await (await fetch(`${url}/layers`)).json()).map((l) => [l.digest, l.names]));
+  try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(await names(), { [root_]: [], [a]: [], [b]: ['python'] });
+    assert.equal(await name('tools', a), 200);
+    assert.equal(readFileSync(`${images}/tools.digest`, 'utf8'), `${a}\n`);
+    assert.equal(await name('python', a), 200);
+    assert.deepEqual(await names(), { [root_]: [], [a]: ['python', 'tools'], [b]: [] });
+    for (const bad of ['base', 'demo', 'alpine', 'hello', 'Tools', 'beef', '9x', '..%2Fx', 'a%0A', 'a/b', '']) assert.equal(await name(bad, a), 400, JSON.stringify(bad));
+    assert.deepEqual([await name('x', blob), await name('x', sha('absent')), await name('x', 'junk')], [404, 404, 400]);
+    assert.deepEqual([await name('tools', b, { Origin: 'http://evil.example' }), await name('tools', null, { Origin: 'http://evil.example' })], [403, 403]);
+    assert.deepEqual([await name('tools'), await name('tools'), await name('base')], [200, 404, 400]);
+    assert.equal((await fetch(`${url}/layers/${a}`, { method: 'DELETE' })).status, 200);
+    assert.deepEqual(readdirSync(images).sort(), ['Bad Name.digest', 'base.digest'], 'its name went with it');
+  } finally {
+    p.kill();
+  }
+});
+
 test('cross-origin writes are refused', async () => {
   const data = Buffer.from('from another site');
   const r = await put(sha(data), data, { Origin: 'http://evil.example' });

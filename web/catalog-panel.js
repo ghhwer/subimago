@@ -6,10 +6,10 @@
 //
 // Set from outside:  store (the store listing), unused ({blobs, bytes, recent} no layer refers to), bases, kernels, booted, notice, fetchBlob,
 //                    kept (the layers this browser has a copy of, see local.js), caching ({done, total} while one is made)
-// Events (bubbling): layer-delete {digest}, refresh-known, prune, cache-add {digest}, cache-remove {digest}, cache-cancel, cache-clear
+// Events (bubbling): layer-delete {digest}, layer-name {digest}, refresh-known, prune, cache-add {digest}, cache-remove {digest}, cache-cancel, cache-clear
 
 import { parseManifest, mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode, dependencyTree, keptBytes } from '../sdk/index.js';
-import { Panel, h, nest, needs, colorOf, short } from './ui.js';
+import { Panel, h, nest, needs, named, colorOf, short } from './ui.js';
 
 class CatalogPanel extends Panel {
   #tab = 'layers';
@@ -102,7 +102,7 @@ class CatalogPanel extends Panel {
       return h('div', { class: `card store ${k.base ? 'base' : ''} ${k.corrupt ? 'bad' : ''}`, 'data-digest': k.digest, style: '--c:#30363d' },
         h('div', { class: 'row' },
           k.base && h('span', { class: 'chip lock' }, '🔒 base · protected'),
-          base && h('b', {}, base.name),
+          base ? h('b', {}, base.name) : named(k),
           needs(k.params),
           k.corrupt && h('span', { class: 'chip err' }, 'corrupt'),
           kept && h('span', { class: `chip ${kept.complete ? 'ok' : 'warn'}` }, kept.complete ? 'cached' : 'partly cached'),
@@ -111,6 +111,7 @@ class CatalogPanel extends Panel {
           !k.corrupt && h('button', { class: 'b', title: 'look through this layer and what it was built on', onclick: () => this.browse(k.digest) }, 'browse stack'),
           !k.corrupt && !kept?.complete && h('button', { class: 'b', title: 'keep a copy of this layer, and of what it was built on, in this browser', disabled: !!this.#caching, onclick: () => this.emit('cache-add', { digest: k.digest }) }, kept ? 'finish caching' : 'cache'),
           kept && this.#uncache(k.digest),
+          !k.base && !k.corrupt && h('button', { class: 'b', title: 'what to call this layer, here and on the command line', onclick: () => this.emit('layer-name', { digest: k.digest }) }, k.names?.length ? 'rename' : 'name'),
           !k.base && h('button', { class: 'b danger', title: locked ?? 'delete from the store, for good', disabled: !!locked, onclick: () => this.emit('layer-delete', { digest: k.digest }) }, 'delete')),
         h('div', { class: 'mono', title: k.digest }, short(k.digest) + '…'),
         h('div', { class: 'dim' }, `${k.entries} entries`, k.mtime ? ` · saved ${new Date(k.mtime * 1000).toLocaleString()}` : ''));
@@ -173,7 +174,7 @@ class CatalogPanel extends Panel {
     const { ready, error } = this.#view();
     const source = this.#source;
     const { stack, at, merged } = source;
-    const name = (d) => this.#bases.find((b) => b.digest === d)?.name ?? 'layer';
+    const name = (d) => this.#bases.find((b) => b.digest === d)?.name ?? (this.#store.find((k) => k.digest === d)?.names?.[0] || 'layer');
     const top = this.#store.find((k) => k.digest === stack.at(-1));
     const bar = h('div', { class: 'row', style: 'margin-bottom:.6rem' },
       h('button', { class: 'b', onclick: () => { this.#tab = 'layers'; this.update(); } }, '← Layers'),

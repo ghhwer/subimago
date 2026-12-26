@@ -47,6 +47,10 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   `demo.digest`) are refused. If any remaining manifest is damaged, or a base is missing, chunks are kept. The page also refuses to delete a layer that is in
   its stack or used by its running guest; the server does not know about other tabs. `make layer`
   adds to the store and never empties it.
+- **Names** (`names` in `/layers`, `PUT`/`DELETE /names/<name>`): a name is a file `NAME.digest` next to the images and points to one
+  layer; giving it to another moves it, and deleting the layer removes it. The digest is still what is verified and booted.
+- **From the command line**, `subimago layer remove` and `layer prune` follow the same rules on a directory
+  (`crates/cli/src/store.rs`). They do not know what the server was asked about, so do not prune during an upload.
 - **Unused data** (`GET`/`DELETE /unused`): blobs no manifest refers to, left by an upload that did not
   finish. The catalog counts them and offers to remove them. Kept: anything written or asked about
   through `/have` in the last ten minutes, since its manifest may still be on its way, and everything
@@ -264,9 +268,24 @@ and commits, as `subimago build` does (`sdk/recipe.js`, `crates/cli/src/build.rs
   changes, so the commit is one layer on the chosen stack. If a command fails, nothing is saved.
 - Templates of the new layer are added to its manifest afterwards. Commands do not see them, and building
   needs no value for them. Templates in the stack underneath do need theirs.
-- The network is the page's relay, if there is one. There is no build cache.
+- The network is the page's relay, if there is one. Every command runs each time: only the command line saves steps.
 
 The Rust validator checks the result before anything is uploaded.
+
+## What builds save
+
+`subimago build` keeps what the next build can use in `.build` inside the store (`crates/cli/src/cache.rs`):
+
+- **Keys.** The stack a recipe starts from and whether there is a network give the first key; every step adds itself, and for `COPY` and
+  `TEMPLATE` a hash of the files (names, contents, modes, links). Comments and the machine's memory, disk and cores are not part of it.
+- **`layer-KEY`** names the layer a whole recipe gave. If the store still has it, nothing runs.
+- **`step-KEY`** names a manifest with all changes up to a command (`Vfs::save_draft`), saved after commands that took 3 seconds
+  or more, together. The next build mounts it as a draft and goes on, so the result is still one layer. A step is not a layer: neither the
+  server nor `layer list` shows it. Processes and the contents of `/tmp` and `/run` are not in it.
+- **Data** is hard-linked between `.build` and the store where the filesystem allows. A build writes to `.build` only, and a finished layer
+  is put in the store with its manifest last, so a failed build leaves nothing there.
+- A finished build drops the steps its recipe no longer leads to. `subimago layer prune --builds` drops all of them.
+- With `--param` nothing is saved or reused: a result may depend on the values, and not even a hash of those is written down.
 
 ## Scope
 

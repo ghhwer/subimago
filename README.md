@@ -92,6 +92,50 @@ Downloads and build output go under `image/cache/`.
 
 To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
+### The command line
+
+```sh
+cargo build --release -p subimago-cli      # then, as target/release/subimago:
+subimago run alpine --net                  # boot in the terminal; Ctrl-A x quits
+subimago build recipes/example_python.recipe --name python
+subimago run python --mem 1024 --net
+subimago layer list                        # also show, name, unname, remove, prune and build
+```
+
+A layer goes by its name, its digest or the first characters of that. The page shows the
+same names, and can give them in the **Catalog** and under **New layer**: they are `NAME.digest` files next to the guest images,
+which the server and the command line share. `subimago help` lists every option.
+
+Settings you would repeat go in `subimago.toml`, in the project's directory or any above it, or in
+`~/.config/subimago/config.toml` for all projects:
+
+```toml
+images = "image/cache/linux"   # guest images; relative to this file
+store = "/srv/layers"          # layers; `store` in `images` if left out
+
+[build]                        # what a recipe's BUILD line does not say
+memory = 1024
+cores = 4
+```
+
+`subimago config set build.cores 4` writes them (`--user` for all projects) and `subimago config show` tells where each comes
+from. Options win over the environment (`SUBIMAGO_IMAGES`, `SUBIMAGO_STORE`), which wins over the files.
+
+A project with several layers lists their recipes there too:
+
+```toml
+[layers]
+python = "recipes/python.recipe"
+tools = "recipes/tools.recipe"    # begins with FROM python
+```
+
+`subimago build` then makes them all, each after what it starts from, and names them. `subimago build tools` makes that one and
+what it starts from.
+
+A build does only what has changed: it goes on from the last command that is the same as before, with the same files copied and
+the same layers underneath. It cannot tell that a download has a newer version: `--force` does everything again. What a command leaves
+in `/tmp` is not kept for the next build, so clean up and use such files in the same `RUN`.
+
 `subimago run` gives the guest one CPU core. `--cores N` gives it up to 16 that take turns
 (repeatable, no faster); add `--processes` (Linux) to run each in a process of its own. In the page,
 choose *cores* under Boot options or in New layer; they run at once where the browser can share memory
@@ -150,7 +194,7 @@ changed as one new layer:
 
 ```sh
 cargo build --release -p subimago-cli                # needs `make linux layer` first
-target/release/subimago build recipes/example_python.recipe  # prints the new layer's digest
+target/release/subimago build recipes/example_python.recipe --name python  # prints the new layer's digest
 ```
 
 ```
@@ -168,7 +212,7 @@ Git ignores everything in `recipes/` that is not named `example_...`, so your ow
 More cores help commands that do several things at once, such as `make -j`; a package install is no faster.
 `--mem`, `--disk`, `--cores` and `--timeout` win over it.
 
-The layer goes into the page's store (`--store` to change it), so it appears on the **Machine**
+The layer goes into the page's store unless you choose another, so it appears on the **Machine**
 view under its base. A recipe has networking unless you pass `--no-net`. There is no build cache:
 every run does all the steps again. Two layers built separately on `alpine` cannot be stacked on
 each other; to get both, put the first one's digest on the second recipe's `FROM` line.
@@ -182,8 +226,8 @@ A layer can hold a file with a placeholder, such as `key={{subimago:API_KEY}}`. 
 supplies the value on their own machine; the store never sees it:
 
 ```sh
-subimago layer build mylayer --store STORE --template etc/app.conf   # prints the digest, and "needs API_KEY"
-API_KEY=... subimago run ... --layer DIGEST --param API_KEY          # or --param API_KEY=@file
+subimago layer build mylayer --template etc/app.conf   # prints the digest, and "needs API_KEY"
+API_KEY=... subimago run DIGEST --param API_KEY        # or --param API_KEY=@file
 ```
 
 A recipe does it with `TEMPLATE app.conf /etc/app.conf`. The file is added after the commands have run: building

@@ -487,7 +487,8 @@ app.addEventListener('layer-use', async ({ detail: { digest } }) => {
 
 app.addEventListener('layer-delete', async ({ detail: { digest } }) => {
   if (!HEX.test(digest) || isBase(digest) || (running && booted.includes(digest))) return;
-  if (!confirm(`Delete layer ${digest.slice(0, 12)}… from the store?\n\nThis cannot be undone. Layers committed on top of it keep their own files but may depend on what it added.`)) return;
+  const called = listing.find((l) => l.digest === digest)?.names?.join(', ');
+  if (!confirm(`Delete layer ${called ? `${called} (${digest.slice(0, 12)}…)` : `${digest.slice(0, 12)}…`} from the store?\n\nThis cannot be undone. Layers committed on top of it keep their own files but may depend on what it added.`)) return;
   try {
     const reply = await store.remove(digest);
     dataBad.clear();
@@ -500,6 +501,28 @@ app.addEventListener('layer-delete', async ({ detail: { digest } }) => {
   }
   await refreshKnown();
   await refreshStack();
+});
+
+/** Call a layer `name` in the store. False if the person would rather leave the name where it is. */
+async function giveName(name, digest) {
+  const other = listing.find((l) => l.digest !== digest && l.names?.includes(name));
+  if (other && !confirm(`${name} is layer ${other.digest.slice(0, 12)}… now. Move the name to ${digest.slice(0, 12)}…?`)) return false;
+  await store.setName(name, digest);
+  return true;
+}
+
+app.addEventListener('layer-name', async ({ detail: { digest } }) => {
+  const old = listing.find((l) => l.digest === digest)?.names?.[0] ?? '';
+  const name = prompt(`What to call layer ${digest.slice(0, 12)}…, here and on the command line.${old ? ' Leave it empty to remove the name.' : ''}`, old)?.trim();
+  if (name === undefined || name === old) return;
+  try {
+    if (name && !await giveName(name, digest)) return;
+    if (old) await store.removeName(old);
+    setStatus(name ? `layer ${digest.slice(0, 12)}… is now ${name}` : `layer ${digest.slice(0, 12)}… has no name now`);
+  } catch (e) {
+    setStatus(`could not name the layer: ${e.message}`, true);
+  }
+  await refreshKnown();
 });
 
 app.addEventListener('refresh-known', refreshKnown);
@@ -579,7 +602,7 @@ for (const id of ['cores', 'ram', 'disk', 'load']) {
 let made = null;     // the last one, for the "use it" button
 let building = null; // AbortController while a layer is being made
 app.addEventListener('layer-cancel', () => building?.abort());
-app.addEventListener('layer-create', async ({ detail: { on, items, commands, cores, ramMib, spaceMib } }) => {
+app.addEventListener('layer-create', async ({ detail: { on, name, items, commands, cores, ramMib, spaceMib } }) => {
   if (building) return;
   building = new AbortController();
   maker.notice = null;
@@ -597,9 +620,11 @@ app.addEventListener('layer-create', async ({ detail: { on, items, commands, cor
     await store.upload(layer, { signal: building.signal, progress: (done, total) => { maker.progress = { done, total }; } });
     if ((await store.get(layer.digest, { fresh: true })).status !== 'ok') throw new Error('the saved layer did not verify when read back');
     made = layer.digest;
+    // The layer is safe by now: a name that cannot be used is no reason to say otherwise.
+    const unnamed = name ? await giveName(name, made).then((ok) => (ok ? '' : ' It has no name.'), (e) => ` It has no name: ${e.message}.`) : '';
     await refreshKnown();
     maker.done(made);
-    maker.notice = { kind: 'info', text: `Saved layer ${made.slice(0, 12)}…${layer.params.length ? `. It asks for ${layer.params.join(', ')} at boot` : ''}.`, action: { event: 'layer-made-use', label: 'Select it in Machine' } };
+    maker.notice = { kind: 'info', text: `Saved layer ${made.slice(0, 12)}…${layer.params.length ? `. It asks for ${layer.params.join(', ')} at boot` : ''}.${unnamed}`, action: { event: 'layer-made-use', label: 'Select it in Machine' } };
   } catch (e) {
     maker.notice = { kind: 'error', text: `Not saved: ${building.signal.aborted ? 'cancelled' : e.message}` };
   } finally {

@@ -50,6 +50,11 @@ impl Params {
         self.0.keys().map(|k| k.as_str())
     }
 
+    /// Those of them that are among `names`.
+    pub fn only(&self, names: &[String]) -> Params {
+        Params(self.0.iter().filter(|(k, _)| names.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.0.contains_key(name)
     }
