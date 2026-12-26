@@ -1,17 +1,16 @@
-// <subimago-catalog>: what the server has to offer, and managing it. Layers in the store, their files, and
-// the kernels and bases.
+// <subimago-layers>: what the server has, and managing it. Layers in its store, their files, and the kernels.
 //
 // It manages the store and knows nothing about the machine being set up; only `booted`, the digests a running
 // machine is reading from, matters here, because those cannot be deleted.
 //
-// Set from outside:  store (the store listing), unused ({blobs, bytes, recent} no layer refers to), bases, kernels, booted, notice, fetchBlob,
+// Set from outside:  layers (the listing of the store), unused ({blobs, bytes, recent} no layer refers to), bases, kernels, booted, notice, fetchBlob,
 //                    kept (the layers this browser has a copy of, see local.js), caching ({done, total} while one is made)
 // Events (bubbling): layer-delete {digest}, layer-name {digest}, refresh-known, prune, cache-add {digest}, cache-remove {digest}, cache-cancel, cache-clear
 
 import { parseManifest, mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode, dependencyTree, keptBytes } from '../sdk/index.js';
 import { Panel, h, nest, needs, named, colorOf, short } from './ui.js';
 
-class CatalogPanel extends Panel {
+class LayersPanel extends Panel {
   #tab = 'layers';
   #path = '';
   #source = null; // the stack being browsed: { stack: [base … layer], at: the layer looked at, merged }
@@ -29,7 +28,7 @@ class CatalogPanel extends Panel {
   #view_ = null; // cache: { key, map, index }
   fetchBlob = async () => { throw new Error('no fetchBlob'); };
 
-  set store(v) { this.#store = v ?? []; this.update(); }
+  set layers(v) { this.#store = v ?? []; this.update(); }
   set unused(v) { this.#unused = v; this.update(); }
   set bases(v) { this.#bases = v ?? []; this.update(); }
   set kernels(v) { this.#kernels = v ?? []; this.update(); }
@@ -82,11 +81,11 @@ class CatalogPanel extends Panel {
   }
 
   header() {
-    const tabs = [['layers', 'Layers'], ['images', 'Images']]; // browsing is reached from a layer
+    const tabs = [['layers', 'Layers'], ['kernels', 'Kernels']]; // browsing is reached from a layer
     return h('nav', { role: 'tablist' }, tabs.map(([id, label]) => h('button', { role: 'tab', 'aria-selected': String((this.#tab === 'browse' ? 'layers' : this.#tab) === id), onclick: () => { this.#tab = id; this.update(); if (id === 'layers') this.emit('refresh-known'); } }, label)));
   }
 
-  body() { return { layers: () => this.#renderLayers(), browse: () => this.#renderBrowse(), images: () => this.#renderImages() }[this.#tab](); }
+  body() { return { layers: () => this.#renderLayers(), browse: () => this.#renderBrowse(), kernels: () => this.#renderKernels() }[this.#tab](); }
 
   // ---- Layers ----
 
@@ -122,7 +121,7 @@ class CatalogPanel extends Panel {
     const group = (title, list) => list.length > 0 && [h('h4', {}, title), nest(list, children, card)];
     return [
       this.#renderKept(),
-      this.#store.length ? null : h('div', { class: 'dim' }, 'No layers in the store.'),
+      this.#store.length ? null : h('div', { class: 'dim' }, 'No layers in the store. Run `make layer`.'),
       group('Bases and what was built on them', bases),
       group('No recorded dependency', loose),
       group('Built on something the store no longer has', orphans),
@@ -155,16 +154,13 @@ class CatalogPanel extends Panel {
     ];
   }
 
-  // ---- Images ----
+  // ---- Kernels ----
 
-  #renderImages() {
+  #renderKernels() {
     return [
       h('h4', {}, 'Kernels'),
       this.#kernels.length ? this.#kernels.map((k) => h('div', { class: 'card', style: '--c:#30363d' }, h('b', { class: 'mono' }, k.name), h('div', { class: 'dim' }, fmtBytes(k.bytes))))
         : h('div', { class: 'dim' }, 'No kernel. Run `make linux`.'),
-      h('h4', {}, 'Base layers'),
-      this.#bases.length ? this.#bases.map((b) => h('div', { class: 'card base', style: '--c:#1f6feb' }, h('b', {}, b.name), h('div', { class: 'mono', title: b.digest }, short(b.digest) + '…')))
-        : h('div', { class: 'dim' }, 'No base layer. Run `make layer`.'),
       h('div', { class: 'dim', style: 'margin-top:.5rem' }, 'These are built on the server.'),
     ];
   }
@@ -255,4 +251,4 @@ class CatalogPanel extends Panel {
   }
 }
 
-customElements.define('subimago-catalog', CatalogPanel);
+customElements.define('subimago-layers', LayersPanel);

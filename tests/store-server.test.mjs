@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, unlinkSync, utimesSync } from 'node:fs';
+import { mkdirSync, existsSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, unlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -198,19 +198,20 @@ test('/layers says what each layer was built on, and a layer others depend on ca
   }
 });
 
-test('/catalog offers the images and bases the server has, and nothing else', async () => {
-  const images = mkdtempSync(`${tmpdir()}/subimago-images-`);
-  for (const n of ['Image', 'Image-test', 'initramfs.cpio.gz', 'initramfs-9p.cpio.gz', 'build.log', 'rootfs.tar.gz']) writeFileSync(`${images}/${n}`, 'x');
-  writeFileSync(`${images}/base.digest`, `${sha('a base')}\n`);
+test('/bootable offers the kernels and bases the server has, and nothing else', async () => {
+  const kernels = mkdtempSync(`${tmpdir()}/subimago-kernels-`);
+  for (const n of ['Image', 'Image-test', 'initramfs.cpio.gz', 'initramfs-9p.cpio.gz', 'build.log', 'rootfs.tar.gz']) writeFileSync(`${kernels}/${n}`, 'x');
+  mkdirSync(`${kernels}/store/names`, { recursive: true });
+  writeFileSync(`${kernels}/store/names/alpine.digest`, `${sha('a base')}\n`);
   const port = 20000 + Math.floor(Math.random() * 20000);
-  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: dir, SUBIMAGO_IMAGES: images }, stdio: 'ignore' });
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: `${kernels}/store`, SUBIMAGO_KERNELS: kernels }, stdio: 'ignore' });
   const url = `http://127.0.0.1:${port}`;
   try {
     for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
-    const c = await (await fetch(`${url}/catalog`)).json();
+    const c = await (await fetch(`${url}/bootable`)).json();
     assert.deepEqual(c.kernels.map((k) => k.id), ['Image', 'Image-test']);
     assert.equal(c.initramfs.url, 'guest/initramfs-9p.cpio.gz', 'only the one that mounts layers');
-    assert.ok(!JSON.stringify(c).includes('initramfs.cpio.gz'), 'the standalone image is not offered');
+    assert.ok(!JSON.stringify(c).includes('initramfs.cpio.gz'), 'the standalone initramfs is not offered');
     assert.deepEqual(c.bases.map((b) => [b.id, b.digest]), [['alpine', sha('a base')]]);
     assert.equal(await (await fetch(`${url}/${c.kernels[0].url}`)).text(), 'x');
   } finally {
@@ -219,15 +220,16 @@ test('/catalog offers the images and bases the server has, and nothing else', as
 });
 
 test('layers have names, which move, and go with the layer', async () => {
-  const [images, store] = ['images', 'names'].map((n) => mkdtempSync(`${tmpdir()}/subimago-${n}-`));
+  const store = mkdtempSync(`${tmpdir()}/subimago-names-`), dir = `${store}/names`;
+  mkdirSync(dir);
   const add = (data) => { writeFileSync(`${store}/${sha(data)}`, data); return sha(data); };
   const layer = (f) => add(`subimago-layer 1\nbuilt_on -\nsealed 0\nD ${f} 755 0 0 0\n`);
   const [root_, a, b] = ['root', 'a', 'b'].map(layer), blob = add('no layer');
-  writeFileSync(`${images}/base.digest`, `${root_}\n`);
-  writeFileSync(`${images}/python.digest`, `${b}\n`); // as the command line leaves it
-  writeFileSync(`${images}/Bad Name.digest`, `${b}\n`);
+  writeFileSync(`${dir}/alpine.digest`, `${root_}\n`);
+  writeFileSync(`${dir}/python.digest`, `${b}\n`); // as the command line leaves it
+  writeFileSync(`${dir}/Bad Name.digest`, `${b}\n`);
   const port = 20000 + Math.floor(Math.random() * 20000);
-  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store, SUBIMAGO_IMAGES: images }, stdio: 'ignore' });
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store }, stdio: 'ignore' });
   const url = `http://127.0.0.1:${port}`;
   const name = (n, digest, headers = {}) => fetch(`${url}/names/${n}`, digest ? { method: 'PUT', body: JSON.stringify({ digest }), headers } : { method: 'DELETE', headers }).then((r) => r.status);
   const names = async () => Object.fromEntries((await (await fetch(`${url}/layers`)).json()).map((l) => [l.digest, l.names]));
@@ -235,15 +237,15 @@ test('layers have names, which move, and go with the layer', async () => {
     for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
     assert.deepEqual(await names(), { [root_]: [], [a]: [], [b]: ['python'] });
     assert.equal(await name('tools', a), 200);
-    assert.equal(readFileSync(`${images}/tools.digest`, 'utf8'), `${a}\n`);
+    assert.equal(readFileSync(`${dir}/tools.digest`, 'utf8'), `${a}\n`);
     assert.equal(await name('python', a), 200);
     assert.deepEqual(await names(), { [root_]: [], [a]: ['python', 'tools'], [b]: [] });
-    for (const bad of ['base', 'demo', 'alpine', 'hello', 'Tools', 'beef', '9x', '..%2Fx', 'a%0A', 'a/b', '']) assert.equal(await name(bad, a), 400, JSON.stringify(bad));
+    for (const bad of ['alpine', 'hello', 'Tools', 'beef', '9x', '..%2Fx', 'a%0A', 'a/b', '']) assert.equal(await name(bad, a), 400, JSON.stringify(bad));
     assert.deepEqual([await name('x', blob), await name('x', sha('absent')), await name('x', 'junk')], [404, 404, 400]);
     assert.deepEqual([await name('tools', b, { Origin: 'http://evil.example' }), await name('tools', null, { Origin: 'http://evil.example' })], [403, 403]);
-    assert.deepEqual([await name('tools'), await name('tools'), await name('base')], [200, 404, 400]);
+    assert.deepEqual([await name('tools'), await name('tools'), await name('alpine')], [200, 404, 400]);
     assert.equal((await fetch(`${url}/layers/${a}`, { method: 'DELETE' })).status, 200);
-    assert.deepEqual(readdirSync(images).sort(), ['Bad Name.digest', 'base.digest'], 'its name went with it');
+    assert.deepEqual(readdirSync(dir).sort(), ['Bad Name.digest', 'alpine.digest'], 'its name went with it');
   } finally {
     p.kill();
   }

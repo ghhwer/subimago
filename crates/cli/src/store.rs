@@ -1,8 +1,7 @@
 //! The layers in a directory: what is there, by what name, and removing it. The rules for removing are those of
 //! `scripts/serve.py`, whose store this may be.
 //!
-//! A name is a file `NAME.digest` next to the images. `base.digest` and `demo.digest` are the bases, known as `alpine` and
-//! `hello`.
+//! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `make layer` names.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -11,7 +10,7 @@ use subimago_machine::vfs::{layer::stack_id, sha256::sha256 as sha256_of};
 use subimago_machine::vfs::{hex, parse_hex, Digest, DirStore, Limits, Manifest};
 
 const MAGIC: &[u8] = b"subimago-layer 1\n";
-const BASES: [(&str, &str); 2] = [("alpine", "base"), ("hello", "demo")];
+const BASES: [&str; 2] = ["alpine", "hello"];
 /// Unused data younger than this may belong to a layer that is being saved.
 const RECENT: Duration = Duration::from_secs(600);
 
@@ -44,7 +43,6 @@ pub struct Freed {
 }
 
 pub struct Layers {
-    pub images: PathBuf,
     pub store: DirStore,
     /// By digest.
     pub all: BTreeMap<Digest, Layer>,
@@ -56,13 +54,13 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Layers {
-    pub fn open(images: PathBuf, store: PathBuf) -> Result<Self, String> {
+    pub fn open(store: PathBuf) -> Result<Self, String> {
         let mut names = BTreeMap::new();
-        for e in std::fs::read_dir(&images).into_iter().flatten().flatten() {
+        for e in std::fs::read_dir(store.join("names")).into_iter().flatten().flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
             let Some(stem) = file.strip_suffix(".digest") else { continue };
             let Some(d) = std::fs::read_to_string(e.path()).ok().and_then(|t| parse_hex(t.trim())) else { continue };
-            names.insert(BASES.iter().find(|b| b.1 == stem).map_or(stem, |b| b.0).to_string(), d);
+            names.insert(stem.to_string(), d);
         }
         let mut all = BTreeMap::new();
         let dir = std::fs::read_dir(&store).map_err(|e| format!("the store {}: {e}", store.display()))?;
@@ -75,7 +73,7 @@ impl Layers {
             let saved = e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
             all.insert(digest, Layer { digest, manifest, saved, chain: None });
         }
-        let mut layers = Self { images, store: DirStore(store), all, names };
+        let mut layers = Self { store: DirStore(store), all, names };
         layers.add_chains();
         Ok(layers)
     }
@@ -102,7 +100,7 @@ impl Layers {
     }
 
     fn bases(&self) -> HashSet<Digest> {
-        BASES.iter().filter_map(|b| self.names.get(b.0).copied()).collect()
+        BASES.iter().filter_map(|b| self.names.get(*b).copied()).collect()
     }
     pub fn is_base(&self, d: &Digest) -> bool {
         self.bases().contains(d)
@@ -147,8 +145,8 @@ impl Layers {
     /// Give a layer a name, which another may have had.
     pub fn set_name(&mut self, name: &str, d: &Digest) -> Result<(), String> {
         check_name(name)?;
-        let file = self.images.join(format!("{name}.digest"));
-        std::fs::write(&file, hex(d) + "\n").map_err(|e| format!("{}: {e}", file.display()))?;
+        let file = self.name_file(name);
+        std::fs::create_dir_all(self.store.0.join("names")).and_then(|_| std::fs::write(&file, hex(d) + "\n")).map_err(|e| format!("{}: {e}", file.display()))?;
         self.names.insert(name.into(), *d);
         Ok(())
     }
@@ -156,7 +154,7 @@ impl Layers {
     pub fn remove_name(&mut self, name: &str) -> Result<(), String> {
         check_name(name)?;
         self.names.remove(name).ok_or_else(|| format!("no layer is called {name}"))?;
-        let file = self.images.join(format!("{name}.digest"));
+        let file = self.name_file(name);
         std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))
     }
 
@@ -168,6 +166,10 @@ impl Layers {
     /// Everything the layers refer to, and they themselves.
     fn used(&self) -> HashSet<Digest> {
         self.all.values().flat_map(|l| l.chunks().into_keys()).chain(self.all.keys().copied()).collect()
+    }
+
+    fn name_file(&self, name: &str) -> PathBuf {
+        self.store.0.join("names").join(format!("{name}.digest"))
     }
 
     fn blob(&self, d: &Digest) -> PathBuf {
@@ -191,7 +193,7 @@ impl Layers {
         std::fs::remove_file(self.blob(d)).or_else(|e| if gone(&e) { Ok(()) } else { Err(format!("{}: {e}", self.blob(d).display())) })?;
         let layer = self.all.remove(d).ok_or("no such layer")?;
         for n in self.names_of(d).into_iter().map(String::from).collect::<Vec<_>>() {
-            let _ = std::fs::remove_file(self.images.join(format!("{n}.digest")));
+            let _ = std::fs::remove_file(self.name_file(&n));
             self.names.remove(&n);
         }
         if !self.intact() {
@@ -256,7 +258,7 @@ impl Layers {
 
 /// Before a long build, so that a bad name does not show at its end.
 pub fn check_name(name: &str) -> Result<(), String> {
-    if BASES.iter().any(|b| name == b.0 || name == b.1) {
+    if BASES.contains(&name) {
         return Err(format!("{name} is the name of a base"));
     }
     if !valid_name(name) || name.len() >= 4 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -294,17 +296,17 @@ mod tests {
     fn sample(test: &str) -> (Temp, Layers, [Digest; 4]) {
         let dir = std::env::temp_dir().join(format!("subimago-cli-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("store")).unwrap();
-        let s = DirStore(dir.join("store"));
+        std::fs::create_dir_all(dir.join("names")).unwrap();
+        let s = DirStore(dir.clone());
         let layer = |files: &[(&str, &str)], on| put_layer(&s, files.iter().map(|(p, d)| file_entry(&s, p, d.as_bytes(), 0o644)).collect(), on);
         let base = layer(&[("a", "shared")], None);
         let one = layer(&[("b", "shared"), ("c", "only one")], Some(stack_id(&base, &[])));
         let two = layer(&[("d", "only two")], Some(stack_id(&base, &[one])));
         let loose = layer(&[("e", "only loose")], None);
-        for (n, d) in [("base", base), ("one", one)] {
-            std::fs::write(dir.join(format!("{n}.digest")), hex(&d)).unwrap();
+        for (n, d) in [("alpine", base), ("one", one)] {
+            std::fs::write(dir.join(format!("names/{n}.digest")), hex(&d)).unwrap();
         }
-        let l = Layers::open(dir.clone(), dir.join("store")).unwrap();
+        let l = Layers::open(dir.clone()).unwrap();
         (Temp(dir), l, [base, one, two, loose])
     }
     fn age(path: PathBuf) {
@@ -325,11 +327,11 @@ mod tests {
         assert_eq!(stack(&l, &two), [base, one, two]);
         assert_eq!(stack(&l, &base), [base]);
         assert_eq!(stack(&l, &loose), [base, loose], "goes on the default base");
-        for bad in ["alpine", "base", "Two", "a/b", "..", "beef", ""] {
+        for bad in ["alpine", "hello", "Two", "a/b", "..", "beef", ""] {
             assert!(l.set_name(bad, &two).is_err(), "{bad:?}");
         }
         l.set_name("two", &two).unwrap();
-        assert_eq!(Layers::open(l.images.clone(), l.store.0.clone()).unwrap().find("two").unwrap().digest, two);
+        assert_eq!(Layers::open(l.store.0.clone()).unwrap().find("two").unwrap().digest, two);
         l.remove_name("two").unwrap();
         assert!(l.find("two").is_err() && l.remove_name("two").is_err() && l.remove_name("alpine").is_err());
         assert_eq!((l.own_bytes(&l.all[&one]), l.all[&one].bytes()), (8, 14));
@@ -344,7 +346,7 @@ mod tests {
         assert_eq!(l.remove(&two).unwrap(), Some(Freed { blobs: 1, bytes: 8, recent: 0 }));
         assert_eq!(l.remove(&one).unwrap(), Some(Freed { blobs: 1, bytes: 8, recent: 0 }));
         assert!(has(&l, "shared") && has(&l, "only loose") && !has(&l, "only one"));
-        assert!(!l.images.join("one.digest").exists(), "its name went with it");
+        assert!(!l.name_file("one").exists(), "its name went with it");
         assert!(l.find("one").is_err());
     }
 
@@ -369,7 +371,7 @@ mod tests {
         let mut text = std::fs::read(l.blob(&one)).unwrap();
         text.push(b' ');
         std::fs::write(l.blob(&one), text).unwrap();
-        let mut l = Layers::open(l.images.clone(), l.store.0.clone()).unwrap();
+        let mut l = Layers::open(l.store.0.clone()).unwrap();
         assert!(l.all[&one].manifest.is_none() && l.stack(&l.all[&one]).is_err());
         assert!(l.stack(&l.all[&two]).is_err(), "made on the damaged one");
         assert!(l.prune(true).is_err());

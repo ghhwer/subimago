@@ -66,7 +66,7 @@ class StackPanel extends Panel {
     const top = this.#stack.at(-1)?.digest;
     const inStack = (d) => this.#stack.some((l) => l.digest === d);
     const { roots, children } = dependencyTree(this.#known);
-    // A base, or a layer that was committed on something, is a state to boot: picking it brings what is under it.
+    // A base, or a layer that was committed on something, can be booted: picking it brings what is under it.
     // A layer that records no dependency goes on top of whatever is picked.
     const card = (k) => this.#card(k.digest, k.base || k.builtOn
       ? (top === k.digest ? h('span', { class: 'chip ok' }, 'selected') : !k.corrupt && this.#button('select', 'layer-use', k.digest, 'boot this, with everything it was built on'))
@@ -80,8 +80,8 @@ class StackPanel extends Panel {
     const bad = this.#stack.find((l) => !l.usable);
     const misfit = this.#stack.find((l) => l.builtOn === false);
     return [
-      bad ? h('div', { class: 'notice error' }, `Layer ${this.#stack.indexOf(bad)} (${short(bad.digest)}) is ${bad.status}. Nothing above it can be used: select another state.`)
-        : misfit ? h('div', { class: 'notice error' }, `Layer ${this.#stack.indexOf(misfit)} (${short(misfit.digest)}) was built on a different stack. Select another state.`)
+      bad ? h('div', { class: 'notice error' }, `Layer ${this.#stack.indexOf(bad)} (${short(bad.digest)}) is ${bad.status}. Nothing above it can be used: select another layer.`)
+        : misfit ? h('div', { class: 'notice error' }, `Layer ${this.#stack.indexOf(misfit)} (${short(misfit.digest)}) was built on a different stack. Select another layer.`)
           : this.#stack.length ? null : h('div', { class: 'dim' }, 'No base layer found. Run `make layer`.'),
       group('Choose what to boot', nest(bases, children, card)),
       group('Extra layers', nest(loose, children, card)),

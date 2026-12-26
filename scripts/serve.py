@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Dev server for the web UI: serves web/ and the SDK it uses, plus the locally built guest images.
+"""Dev server for the web UI: serves web/ and the SDK it uses, plus the locally built kernel and layers.
 
   /            -> web/
   /sdk/*       -> sdk/
   /guest/*     -> image/cache/linux/      (Image from `make linux`;
-                                 store/, *.digest, initramfs-9p.cpio.gz from `make layer`)
+                                 store/, initramfs-9p.cpio.gz from `make layer`)
 
   /blob/<sha256>  GET/HEAD/PUT  the dev layer store (docs/STORAGE.md): a directory of blobs named by
                   digest. PUT recomputes the digest and refuses a mismatch; the server never
@@ -13,7 +13,7 @@
                   little endian) and its bytes. All of them match their digests, or none is stored
   /blobs/get      POST          JSON list of digests -> those blobs in the same form, without the ones the store
                   lacks or that would make the reply larger than 64 MiB
-  /catalog        GET           what can be booted: kernels, base layers, and the initramfs that mounts
+  /bootable       GET           what can be booted: kernels, base layers, and the initramfs that mounts
                   them. The page offers exactly these and builds none of the list itself
   /layers         GET           convenience listing of the manifests in the store (verified against
                   their names; corrupt ones are flagged, not hidden). `chain` is the stack a
@@ -22,7 +22,7 @@
   /layers/<sha256>  DELETE      remove one layer: its manifest and the chunks no other layer uses. Base
                   layers are protected, and so is a layer others were built on.
   /names/<name>   PUT, DELETE   call a layer by a name, which another may have had until now (the body is JSON,
-                  {"digest": ...}), or no longer. A name is the file <name>.digest next to the images, which
+                  {"digest": ...}), or no longer. A name is the file names/<name>.digest in the store, which
                   `subimago` on the command line reads and writes too
   /unused         GET, DELETE   blobs no layer refers to, as left by an upload that did not finish: count them,
                   or remove them. What was uploaded or asked about (/have) lately is kept, since the
@@ -34,22 +34,23 @@
                   404 without a relay
 
 The store is image/cache/linux/store, or $SUBIMAGO_STORE. The protected bases are the digests in
-image/cache/linux/{base,demo}.digest, or in the files listed in $SUBIMAGO_BASE (":"-separated).
-Images are read from image/cache/linux, or $SUBIMAGO_IMAGES.
+names/{alpine,hello}.digest there, or in the files listed in $SUBIMAGO_BASE (":"-separated).
+The kernel and its initramfs are read from image/cache/linux, or $SUBIMAGO_KERNELS.
 
 Usage: serve.py [port]    (binds 127.0.0.1 only)
 """
 import hashlib, http.client, http.server, json, os, re, sys, threading, time, urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-IMAGES = os.environ.get("SUBIMAGO_IMAGES") or os.path.join(ROOT, "image/cache/linux")
-MOUNTS = {"/guest/": IMAGES, "/sdk/": os.path.join(ROOT, "sdk")}
+KERNELS = os.environ.get("SUBIMAGO_KERNELS") or os.path.join(ROOT, "image/cache/linux")
+MOUNTS = {"/guest/": KERNELS, "/sdk/": os.path.join(ROOT, "sdk")}
 STORE = os.environ.get("SUBIMAGO_STORE") or os.path.join(ROOT, "image/cache/linux/store")
+NAMES = os.path.join(STORE, "names")
 MAX_BLOB = 64 << 20
 HEX = re.compile(r"^[0-9a-f]{64}$")
 MAGIC = b"subimago-layer 1\n"
 BASE_FILES = (os.environ["SUBIMAGO_BASE"].split(os.pathsep) if os.environ.get("SUBIMAGO_BASE")
-              else [os.path.join(IMAGES, n) for n in ("base.digest", "demo.digest")])
+              else [os.path.join(NAMES, n) for n in ("alpine.digest", "hello.digest")])
 CHUNK_REF = re.compile(rb"([0-9a-f]{64}):[0-9]+")
 _listing_cache = {}
 _store_lock = threading.Lock()  # a delete must not interleave with another delete or a write
@@ -61,7 +62,7 @@ _asked = {}  # digest -> when /have last said it is here: an upload in progress 
 NAME = re.compile(r"^(?![0-9a-f]{4,}$)[a-z][a-z0-9._-]{0,63}\Z")
 KERNEL = re.compile(r"^Image(-[A-Za-z0-9._+-]+)?$")
 BOOT_INITRAMFS = "initramfs-9p.cpio.gz"  # mounts the layers; the only one the page boots
-BASE_NAMES = {"base.digest": ("alpine", "Alpine: full userland"), "demo.digest": ("hello", "Hello: busybox only")}
+BASE_TITLES = {"alpine": "Alpine: full userland", "hello": "Hello: busybox only"}
 
 
 def bases():
@@ -75,27 +76,26 @@ def bases():
             continue
         if HEX.match(d):
             stem = os.path.basename(path).split(".")[0]
-            ident, name = BASE_NAMES.get(os.path.basename(path), (stem, stem))
-            out.append({"id": ident, "name": name, "digest": d})
+            out.append({"id": stem, "name": BASE_TITLES.get(stem, stem), "digest": d})
     return out
 
 
 def reserved_names():
-    return {n for stem, (ident, _) in BASE_NAMES.items() for n in (stem.split(".")[0], ident)} | {os.path.basename(p).split(".")[0] for p in BASE_FILES}
+    return set(BASE_TITLES) | {os.path.basename(p).split(".")[0] for p in BASE_FILES}
 
 
 def names():
     """{name: digest}, without the bases."""
     out, reserved = {}, reserved_names()
     try:
-        files = sorted(os.listdir(IMAGES))
+        files = sorted(os.listdir(NAMES))
     except OSError:
         return out
     for file in files:
         name = file[:-len(".digest")]
         if file.endswith(".digest") and NAME.match(name) and name not in reserved:
             try:
-                with open(os.path.join(IMAGES, file)) as f:
+                with open(os.path.join(NAMES, file)) as f:
                     d = f.read(100).strip()
             except (OSError, UnicodeDecodeError):
                 continue
@@ -108,7 +108,7 @@ def set_name(name, digest):
     """Returns (status, reply). `digest` None: forget the name."""
     if not NAME.match(name) or name in reserved_names():
         return 400, {"error": "a name is a letter, then lower-case letters, digits, '.', '_' and '-'; not that of a base, nor like the start of a digest"}
-    path = os.path.join(IMAGES, name + ".digest")
+    path = os.path.join(NAMES, name + ".digest")
     if digest is None:
         if name not in names():
             return 404, {"error": "no such name"}
@@ -116,6 +116,7 @@ def set_name(name, digest):
         return 200, {"name": name}
     if not any(l["digest"] == digest and not l["corrupt"] for l in list_layers()):
         return 404, {"error": "no such layer"}
+    os.makedirs(NAMES, exist_ok=True)
     with open(path + ".tmp", "w") as f:
         f.write(digest + "\n")
     os.replace(path + ".tmp", path)
@@ -127,20 +128,20 @@ def base_digests():
     return {b["digest"] for b in bases()}
 
 
-def catalog():
+def bootable():
     """Kernels are found by name: Image or Image-x. The initramfs is not a choice, it only mounts
     the layers. (initramfs.cpio.gz, a userland of its own, is for tests and `make boot`.)"""
     try:
-        names = sorted(os.listdir(IMAGES))
+        names = sorted(os.listdir(KERNELS))
     except FileNotFoundError:
         names = []
 
-    def image(n):
-        return {"id": n, "name": n, "url": "guest/" + n, "bytes": os.path.getsize(os.path.join(IMAGES, n))}
+    def entry(n):
+        return {"id": n, "name": n, "url": "guest/" + n, "bytes": os.path.getsize(os.path.join(KERNELS, n))}
 
     return {
-        "kernels": [image(n) for n in names if KERNEL.match(n)],
-        "initramfs": image(BOOT_INITRAMFS) if BOOT_INITRAMFS in names else None,
+        "kernels": [entry(n) for n in names if KERNEL.match(n)],
+        "initramfs": entry(BOOT_INITRAMFS) if BOOT_INITRAMFS in names else None,
         "bases": bases(),
     }
 
@@ -176,7 +177,7 @@ def delete_layer(digest):
         return 409, {"error": "another layer uses this blob as file data"}
     os.remove(os.path.join(STORE, digest))
     for name in [n for n, d in names().items() if d == digest]:
-        os.remove(os.path.join(IMAGES, name + ".digest"))
+        os.remove(os.path.join(NAMES, name + ".digest"))
     # Only sweep when every remaining reference can be trusted: a damaged manifest may have lost some.
     sweep = all(hashlib.sha256(data).hexdigest() == d for d, data in manifests.items()) and bases <= set(manifests)
     count = freed = 0
@@ -359,8 +360,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._serve_blob(False)
         if p.startswith("/relay/"):
             return self._relay()
-        if p == "/catalog":
-            return self._json(200, catalog())
+        if p == "/bootable":
+            return self._json(200, bootable())
         if p == "/layers":
             return self._json(200, list_layers())
         if p == "/unused":
@@ -525,7 +526,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         path = getattr(self, "path", "")
-        if path.startswith("/relay/") or path == "/catalog" or getattr(self, "command", "") == "HEAD":
+        if path.startswith("/relay/") or path == "/bootable" or getattr(self, "command", "") == "HEAD":
             return  # a networked guest makes several requests a second, and the page keeps checking health
         sys.stderr.write("%s\n" % (fmt % args))
 

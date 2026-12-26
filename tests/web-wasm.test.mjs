@@ -13,7 +13,7 @@ const prog = (n) => {
   const p = `${root}image/cache/baremetal/${n}.bin`;
   return existsSync(p) ? readFileSync(p) : null;
 };
-const linuxDir = process.env.IMAGES ? `${process.env.IMAGES}/` : `${root}image/cache/linux/`;
+const linuxDir = process.env.GUEST ? `${process.env.GUEST}/` : `${root}image/cache/linux/`;
 const text = (b) => new TextDecoder().decode(b);
 
 function runToEnd(sm, maxSlices = 1000) {
@@ -112,7 +112,7 @@ test('Linux boots to a shell and answers typed commands (needs `make linux`)', {
 
 // ---- layered guest filesystem over virtio-9p, through the same wasm/JS wrapper ----
 // Needs `make linux` and `make layer`; skips otherwise. Boots a full kernel (~20 s).
-const layered = existsSync(`${linuxDir}base.digest`) && existsSync(`${linuxDir}Image`) && existsSync(`${linuxDir}initramfs-9p.cpio.gz`);
+const layered = existsSync(`${linuxDir}store/names/alpine.digest`) && existsSync(`${linuxDir}Image`) && existsSync(`${linuxDir}initramfs-9p.cpio.gz`);
 
 function loadStack(sm, digests) {
   const need = [...digests];
@@ -132,7 +132,7 @@ function loadStack(sm, digests) {
 
 function bootLayered(layers, script, spaceMib) {
   return async () => {
-    const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
+    const base = readFileSync(`${linuxDir}store/names/alpine.digest`, 'utf8').trim();
     const sm = (await Subimago.load(wasm)).create({ ramMib: 256, firmware: true, fastForward: true });
     loadStack(sm, [base, ...layers]);
     sm.attachFs(base, layers, {}, null, spaceMib);
@@ -173,7 +173,7 @@ test('layered root boots over 9p, a commit captures only the change, and the new
   const blobs = new Map(sm.storeDigests().map((d) => [d, sm.getBlob(d)]));
   const sm2 = (await Subimago.load(wasm)).create({ ramMib: 256, firmware: true, fastForward: true });
   for (const b of blobs.values()) sm2.putBlob(b);
-  const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
+  const base = readFileSync(`${linuxDir}store/names/alpine.digest`, 'utf8').trim();
   sm2.attachFs(base, [layer]);
   sm2.bootLinux(readFileSync(`${linuxDir}Image`), readFileSync(`${linuxDir}initramfs-9p.cpio.gz`), 'console=ttyS0 panic=-1 rdinit=/init');
   let out = '';
@@ -214,7 +214,7 @@ test('the guest caches what it reads, writes in large pieces at once, and is tol
 
 test('a hostile store cannot slip in a different blob', async (t) => {
   if (!layered) return t.skip('run `make linux` then `make layer`');
-  const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
+  const base = readFileSync(`${linuxDir}store/names/alpine.digest`, 'utf8').trim();
   const sm = (await Subimago.load(wasm)).create({ ramMib: 16, firmware: true });
   sm.putBlob(Buffer.from('not the manifest'));
   assert.throws(() => sm.attachFs(base, []), /not in store|verification|blob/);
@@ -222,7 +222,7 @@ test('a hostile store cannot slip in a different blob', async (t) => {
 
 test('layer data streams lazily: boot needs only the chunks the guest touches', async (t) => {
   if (!layered) return t.skip('run `make linux` then `make layer`');
-  const base = readFileSync(`${linuxDir}base.digest`, 'utf8').trim();
+  const base = readFileSync(`${linuxDir}store/names/alpine.digest`, 'utf8').trim();
   const sm = (await Subimago.load(wasm)).create({ ramMib: 256, firmware: true, fastForward: true });
   sm.putBlob(readFileSync(`${linuxDir}store/${base}`)); // only the manifest up front
   sm.attachFs(base, []);

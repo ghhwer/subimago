@@ -30,7 +30,7 @@ use subimago_machine::{Machine, MachineConfig, Stop};
 
 /// Linux's limit for one argument, less what is put around a command.
 const MAX_COMMAND: usize = 128 * 1024 - 100;
-/// An image with an agent has it running before its shell shows a prompt.
+/// An initramfs with an agent has it running before its shell shows a prompt.
 const AGENT_WAIT: Duration = Duration::from_secs(5);
 /// Commands that took less than this together are sooner run again than saved.
 const WORTH_SAVING: Duration = Duration::from_secs(3);
@@ -325,7 +325,7 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
                 }
                 while let Some((kind, data)) = records.next()? {
                     match kind {
-                        agent::HELLO if data != [agent::VERSION] => return Err("the guest image does not go with this program: run `make linux layer`".into()),
+                        agent::HELLO if data != [agent::VERSION] => return Err("the kernel and its initramfs do not go with this program: run `make linux layer`".into()),
                         agent::STDOUT | agent::STDERR => drop(std::io::stderr().write_all(&data)),
                         agent::EXIT if data.len() == 5 => {
                             self.send(proto::RESET, b"");
@@ -338,7 +338,7 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
             }
             // The shell asks the terminal where the cursor is.
             if !self.met && self.console.windows(4).any(|w| w == b"\x1b[6n") && shell_up.get_or_insert_with(Instant::now).elapsed() > AGENT_WAIT {
-                return Err("this guest image cannot run commands for the host: run `make linux layer`".into());
+                return Err("the initramfs has no agent to run commands for the host: run `make linux layer`".into());
             }
             if Instant::now() > deadline {
                 return Err("timed out".into());
@@ -350,8 +350,8 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
 
 pub struct Options {
     pub recipe: PathBuf,
-    /// Where `make linux layer` put the kernel, initramfs and base digests.
-    pub images: PathBuf,
+    /// Where `make linux layer` put the kernel and its initramfs.
+    pub kernels: PathBuf,
     pub store: PathBuf,
     /// Values for the templates of the layers the recipe starts from.
     pub params: vfs::Params,
@@ -402,7 +402,7 @@ pub fn build(o: &Options) -> Result<Built, String> {
     let [memory, disk, cores, timeout] = [settings.memory, settings.disk, settings.cores, settings.timeout].map(|v| v.expect("has a default"));
     let step_timeout = Duration::from_secs(timeout);
 
-    let layers = Layers::open(o.images.clone(), o.store.clone())?;
+    let layers = Layers::open(o.store.clone())?;
     let stack = starts_from(&layers, &recipe).map_err(|e| format!("{}: FROM: {e}", o.recipe.display()))?;
     let (base, on_top) = stack.split_first().expect("has a base");
 
@@ -471,8 +471,8 @@ pub fn build(o: &Options) -> Result<Built, String> {
         let mut seed = [0u8; 64];
         std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)).map_err(|e| format!("no entropy: {e}"))?;
         m.seed_rng(&seed);
-        let initrd = read(o.images.join("initramfs-9p.cpio.gz"))?;
-        m.boot_linux(&read(o.images.join("Image"))?, Some(&initrd), &cmdline)?;
+        let initrd = read(o.kernels.join("initramfs-9p.cpio.gz"))?;
+        m.boot_linux(&read(o.kernels.join("Image"))?, Some(&initrd), &cmdline)?;
 
         m.start_cores(); // before there are threads: they are forks
 

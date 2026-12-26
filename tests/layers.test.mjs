@@ -75,8 +75,8 @@ test('formatting helpers', () => {
 
 test('the real base layer parses and merges to the same entry count the builder reported', (t) => {
   const dir = `${root}image/cache/linux/`;
-  if (!existsSync(`${dir}base.digest`)) return t.skip('run `make layer`');
-  const p = parseManifest(readFileSync(`${dir}store/${readFileSync(`${dir}base.digest`, 'utf8').trim()}`, 'utf8'));
+  if (!existsSync(`${dir}store/names/alpine.digest`)) return t.skip('run `make layer`');
+  const p = parseManifest(readFileSync(`${dir}store/${readFileSync(`${dir}store/names/alpine.digest`, 'utf8').trim()}`, 'utf8'));
   const map = mergeStack([p]);
   assert.equal(map.size, p.entries.length, 'no path lost or invented by merging a single layer');
   const idx = buildIndex(map);

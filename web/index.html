@@ -49,7 +49,7 @@
   #left subimago-stack { flex: 1; }
   #again { margin: .6rem; }
   #again[hidden], #left[hidden] { display: none; }
-  subimago-catalog { flex: 1; --content: 60rem; }
+  subimago-layers { flex: 1; --content: 60rem; }
   nav#tabs { display: flex; gap: .2rem; }
   nav#tabs button { background: none; color: var(--dim); border-radius: 0; border-bottom: 2px solid transparent; }
   nav#tabs button[aria-selected=true] { color: var(--fg); border-bottom-color: var(--accent); }
@@ -94,7 +94,7 @@
   <h1>Subimago <small>ARM64 Linux in WebAssembly</small></h1>
   <nav id="tabs" role="tablist">
     <button id="tab-machine" role="tab" aria-selected="true">Machine</button>
-    <button id="tab-catalog" role="tab" aria-selected="false">Catalog</button>
+    <button id="tab-layers" role="tab" aria-selected="false">Layers</button>
     <button id="tab-secrets" role="tab" aria-selected="false">Secrets</button>
   </nav>
   <button id="stop" class="secondary" disabled>Stop</button>
@@ -102,7 +102,7 @@
   <details id="health">
     <summary class="chip" id="healthsummary" role="status">checking services</summary>
     <ul>
-      <li>catalog <span id="catalogstate" class="chip">checking</span></li>
+      <li title="lists the kernels and bases to boot">kernels and bases <span id="bootablestate" class="chip">checking</span></li>
       <li title="serves the file system to the machine as it reads">layer store <span id="storestate" class="chip">checking</span></li>
       <li title="gives the machine its network">relay <span id="relaystate" class="chip">network off</span></li>
     </ul>
@@ -114,7 +114,7 @@
     <div id="view-machine" class="view active">
       <div id="stage">
         <div id="setup" class="screen active">
-          <subimago-stack id="layers"></subimago-stack>
+          <subimago-stack id="picker"></subimago-stack>
           <div id="bootbar">
             <div id="params" hidden></div>
             <button id="boot">Boot Linux</button>
@@ -154,8 +154,8 @@
         <button id="changestoggle" title="What a commit would save" aria-controls="changes" aria-pressed="false" disabled>Changes</button>
       </div>
     </div>
-    <div id="view-catalog" class="view">
-      <subimago-catalog id="catalog"></subimago-catalog>
+    <div id="view-layers" class="view">
+      <subimago-layers id="layers"></subimago-layers>
     </div>
     <div id="view-secrets" class="view">
       <subimago-secrets id="secrets"></subimago-secrets>

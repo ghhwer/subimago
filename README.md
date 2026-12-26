@@ -58,7 +58,7 @@ make serve       # http://127.0.0.1:8000, with networking
 `make serve` builds whatever is missing (the first time it downloads about 200 MB and takes
 10+ minutes), then runs the page and a network relay together until Ctrl-C. There is one
 address to visit: the web server forwards `/relay/` to the relay. On the **Machine** view,
-select what to boot (the Alpine userland, a busybox-only hello, or a state saved on one of them), then press
+select what to boot (the Alpine userland, a busybox-only hello, or a layer made on one of them), then press
 **Boot Linux**. The page finds the relay by itself and shows **services ok**. Clear the **relay**
 field under **Boot options** to boot a guest with no network.
 
@@ -67,7 +67,7 @@ what runs in it. **Console**, on the right, goes back to the serial console, whi
 powers the machine off. The environment variable `PORT` changes the
 page's port, and `RELAY_ARGS` passes options to the relay (see [networking](#networking)).
 
-Everything the page offers to boot comes from the server (`GET /catalog`): kernels (`Image*` in
+Everything the page offers to boot comes from the server (`GET /bootable`): kernels (`Image*` in
 `image/cache/linux/`) and base layers. The page always boots them through
 `initramfs-9p.cpio.gz`, which only mounts the layers.
 
@@ -106,15 +106,15 @@ subimago layer list                        # the layers on this computer
 ```
 
 A layer goes by its name, its digest or the first characters of that. The page shows the
-same names, and can give them in the **Catalog**: they are `NAME.digest` files next to the guest images,
+same names, and can give them in its **Layers** view: they are `names/NAME.digest` files in the store,
 which the server and the command line share. `subimago help` lists every option.
 
 Settings you would repeat go in `subimago.toml`, in the project's directory or any above it, or in
 `~/.config/subimago/config.toml` for all projects:
 
 ```toml
-images = "image/cache/linux"   # guest images; relative to this file
-store = "/srv/layers"          # the folder with the layers; `store` in `images` if left out
+kernels = "image/cache/linux"  # the folder with the kernel and its initramfs; relative to this file
+store = "/srv/layers"          # the folder with the layers; `store` in `kernels` if left out
 
 [build]                        # what a recipe's BUILD line does not say
 memory = 1024
@@ -122,7 +122,7 @@ cores = 4
 ```
 
 `subimago config set build.cores 4` writes them (`--user` for all projects) and `subimago config show` tells where each comes
-from. Options win over the environment (`SUBIMAGO_IMAGES`, `SUBIMAGO_STORE`), which wins over the files.
+from. Options win over the environment (`SUBIMAGO_KERNELS`, `SUBIMAGO_STORE`), which wins over the files.
 
 A project with several layers lists their recipes there too:
 
@@ -165,29 +165,29 @@ page URL (`--net-allow-private` in the terminal). See [docs/RELAY.md](docs/RELAY
 UDP and `ping` are on by default. The person running the relay can turn them off:
 `make serve RELAY_ARGS="--allow-udp false"`. The performance panel shows what goes through the relay.
 
-A guest image built before networking existed needs `make linux layer` again.
+An Alpine base built before networking existed needs `make linux layer` again.
 
 ### The SDK
 
-`sdk/index.js` is what the page is built on. It needs a server for the layers and guest images, such as `make serve`:
+`sdk/index.js` is what the page is built on. It needs a server for the layers and the kernel, such as `make serve`:
 
 ```js
-import { Machine, Store } from '/sdk/index.js';
+import { Machine, LayerServer } from '/sdk/index.js';
 
-const store = new Store('/'), catalog = await store.catalog();
+const server = new LayerServer('/'), { bases, kernels, initramfs } = await server.bootable();
 const machine = await Machine.boot({
-  store, stack: await store.inspect([catalog.bases[0].digest]), kernel: catalog.kernels[0].url, initramfs: catalog.initramfs.url,
+  server, stack: await server.inspect([bases[0].digest]), kernel: kernels[0].url, initramfs: initramfs.url,
 });
 await machine.writeFile('/root/data.txt', 'b\na\n');
 const { stdout, stderr, exitCode } = await machine.exec('sort data.txt', { timeoutMs: 10_000 });
 
-const server = machine.spawn(['sh', '-c', 'while sleep 1; do date; done']); // stdout and stderr as they come
+const clock = machine.spawn(['sh', '-c', 'while sleep 1; do date; done']); // stdout and stderr as they come
 const terminal = machine.terminal({ cols: 80, rows: 24 });                 // for xterm.js; there can be several
 machine.stop();
 ```
 
 Commands run as root in root's home folder unless told otherwise, and may be asked for right after `boot()`. The comments in
-`sdk/machine.js` describe every call. A guest image built before this existed needs `make linux layer` again; until then
+`sdk/machine.js` describe every call. An initramfs built before this existed needs `make linux layer` again; until then
 its console still works. See [docs/DESIGN.md](docs/DESIGN.md#commands-terminals-and-files).
 
 ### Building layers from a recipe
@@ -219,7 +219,7 @@ The layer goes into the page's store unless you choose another, so it appears on
 view under its base. A recipe has networking unless you pass `--no-net`. Two layers built separately
 on `alpine` cannot be stacked on each other; to get both, begin the second recipe with `FROM` and the first one's name.
 
-The page does not build layers: press **Refresh list** in its **Catalog** to see a new one. An app can, with `buildLayer` and
+The page does not build layers: press **Refresh list** in its **Layers** view to see a new one. An app can, with `buildLayer` and
 `runCommands` of the SDK.
 
 ### Layers that need a key
@@ -274,7 +274,7 @@ count. For full coverage run `make programs linux layer` first, and
 | `crates/relay` | network relay service |
 | `sdk/` | the JavaScript SDK: machines in a Worker, the layer store client, the emulator's wrapper and wasm modules |
 | `web/` | the page, which is built on the SDK |
-| `scripts/` | guest image builds and the dev server |
+| `scripts/` | kernel, initramfs and base layer builds, and the dev server |
 | `tests/` | bare-metal programs and Node tests |
 
 ## Design goals
@@ -308,5 +308,5 @@ for inclusion in this project by you, as defined in the Apache-2.0 license, shal
 be dual licensed as above, without any additional terms or conditions.
 
 The vendored [xterm.js](web/vendor/xterm) is MIT licensed by its own authors. The
-guest images you build contain third-party software, such as the Linux kernel and
+kernels and base layers you build contain third-party software, such as the Linux kernel and
 BusyBox (both GPL-2.0), which keeps its own licenses.

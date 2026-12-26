@@ -16,7 +16,7 @@ const CHUNK = 32 * 1024;
 const GRANT_AT = 64 * 1024;       // tell the guest of read data in steps of this
 const UNREAD = 16 << 20;          // output nobody reads is kept up to this; then the command has to wait
 const MAX_OUTPUT = 16 << 20;
-const AGENT_WAIT_MS = 5000;       // an image with an agent has it running before its shell
+const AGENT_WAIT_MS = 5000;       // an initramfs with an agent has it running before its shell
 const SIGNALS = { HUP: 1, INT: 2, QUIT: 3, ILL: 4, TRAP: 5, ABRT: 6, BUS: 7, FPE: 8, KILL: 9, USR1: 10, SEGV: 11, USR2: 12, PIPE: 13, ALRM: 14, TERM: 15, CONT: 18, STOP: 19, TSTP: 20 };
 
 const enc = new TextEncoder();
@@ -78,7 +78,7 @@ class Stream {
 
   #record(kind, payload) {
     if (!this.#greeted) {
-      if (kind !== HELLO || payload[0] !== VERSION) this.close(failure('the guest image does not go with this version of the SDK: build it again (make linux layer)'));
+      if (kind !== HELLO || payload[0] !== VERSION) this.close(failure('the kernel and its initramfs do not go with this version of the SDK: build them again (make linux layer)'));
       this.#greeted = true;
     } else if (kind === TAKEN && payload.length === 4) {
       this.#onTheWay = Math.max(0, this.#onTheWay - view(payload).getUint32(0));
@@ -321,7 +321,7 @@ export class Guest {
   }
 
   #expect(s) {
-    s.timer = setTimeout(() => { if (!s.opened) s.close(failure('this guest image cannot run commands for the host: build it again (make linux layer)')); }, AGENT_WAIT_MS);
+    s.timer = setTimeout(() => { if (!s.opened) s.close(failure('the initramfs has no agent to run commands for the host: build it again (make linux layer)')); }, AGENT_WAIT_MS);
   }
 
   /** The machine is gone. */

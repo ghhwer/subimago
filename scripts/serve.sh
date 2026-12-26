@@ -14,15 +14,15 @@ L=image/cache/linux
 MAKE="${MAKE:-make}"
 
 if [ ! -s $L/Image ] || [ ! -s $L/initramfs.cpio.gz ]; then
-  echo "== no guest image yet: building it (this happens once)"
+  echo "== no kernel yet: building it (this happens once)"
   $MAKE linux
 fi
-if [ ! -s $L/base.digest ] || [ ! -s $L/demo.digest ] || [ ! -s $L/initramfs-9p.cpio.gz ]; then
+if [ ! -s $L/store/names/alpine.digest ] || [ ! -s $L/store/names/hello.digest ] || [ ! -s $L/initramfs-9p.cpio.gz ]; then
   $MAKE layer
 fi
-[ -x $L/rootfs/sbin/subimago-net ] || echo "note: this guest image predates networking; run 'make linux layer' to get it (committed layers are kept)"
+[ -x $L/rootfs/sbin/subimago-net ] || echo "note: this Alpine base predates networking; run 'make linux layer' to get it (committed layers are kept)"
 
-[ -e $L/initrd9p/bin/subimago-agent ] || echo "note: this guest image cannot open terminals for the page; run 'make linux layer' to get them (committed layers are kept)"
+[ -e $L/initrd9p/bin/subimago-agent ] || echo "note: this initramfs cannot open terminals for the page; run 'make linux layer' to get them (committed layers are kept)"
 
 $MAKE web
 cargo build --release -p subimago-relay

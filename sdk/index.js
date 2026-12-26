@@ -2,7 +2,7 @@
 // page in web/ uses nothing else (tests/sdk.test.mjs checks that).
 
 export { Machine } from './machine.js';
-export { Store, checkLayer, paramsOf } from './store.js';
+export { LayerServer, checkLayer, paramsOf } from './layer-server.js';
 export { hasMemory64 } from './emulator.js';
 
 // Looking at layers, and which go together.

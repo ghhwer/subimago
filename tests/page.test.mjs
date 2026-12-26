@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { fakeAgent } from './fake-agent.mjs';
@@ -29,12 +29,12 @@ try { ({ JSDOM } = await import('jsdom')); } catch { /* optional */ }
 let storage = false; // IndexedDB, which jsdom lacks. Without it the page keeps nothing, and the rest must work the same
 try { await import('fake-indexeddb/auto'); storage = true; } catch { /* optional */ }
 const fetched = []; // every URL the page asked for
-const ready = JSDOM && existsSync(`${linux}base.digest`) && existsSync(`${root}sdk/subimago.wasm`);
+const ready = JSDOM && existsSync(`${linux}store/names/alpine.digest`) && existsSync(`${root}sdk/subimago.wasm`);
 
-let server, storeDir, base, panel, catalog, $, workers;
-const rows = () => [...catalog.shadowRoot.querySelectorAll('tr.item')].map((r) => r.querySelector('td.name').textContent);
+let server, storeDir, base, panel, listing, $, workers;
+const rows = () => [...listing.shadowRoot.querySelectorAll('tr.item')].map((r) => r.querySelector('td.name').textContent);
 const click = (el) => el.dispatchEvent(new panel.ownerDocument.defaultView.MouseEvent('click', { bubbles: true }));
-const tab = (name) => click([...catalog.shadowRoot.querySelectorAll('nav button')].find((b) => b.textContent === name));
+const tab = (name) => click([...listing.shadowRoot.querySelectorAll('nav button')].find((b) => b.textContent === name));
 const active = (id) => $(id).classList.contains('active');
 const cards = () => [...panel.shadowRoot.querySelectorAll('.card.in-stack')];
 const card = (el, d) => el.shadowRoot.querySelector(`.card[data-digest="${d}"]`);
@@ -48,13 +48,12 @@ before(async () => {
   if (!ready) return;
   storeDir = mkdtempSync(`${tmpdir()}/subimago-page-`);
   cpSync(`${linux}store`, storeDir, { recursive: true });
-  const images = mkdtempSync(`${tmpdir()}/subimago-page-images-`); // the names of layers are kept there
-  for (const n of ['Image', 'initramfs-9p.cpio.gz', 'base.digest', 'demo.digest']) if (existsSync(linux + n)) symlinkSync(linux + n, `${images}/${n}`);
+  for (const f of readdirSync(`${storeDir}/names`)) if (!['alpine.digest', 'hello.digest'].includes(f)) rmSync(`${storeDir}/names/${f}`); // yours are not the tests'
   const free = createServer().listen(0, '127.0.0.1');
   await once(free, 'listening');
   const { port } = free.address();
   await new Promise((r) => free.close(r));
-  server = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: storeDir, SUBIMAGO_IMAGES: images }, stdio: 'ignore' });
+  server = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: storeDir }, stdio: 'ignore' });
   base = `http://127.0.0.1:${port}`;
   await wait(() => fetch(`${base}/layers`).then((r) => r.ok, () => false), 'server');
 
@@ -76,8 +75,8 @@ before(async () => {
   globalThis.setInterval = () => 0; // the page re-checks the relay forever, which would keep node running
   $ = (id) => w.document.getElementById(id);
   await import('../web/main.js');
-  panel = $('layers'); // the stack being put together; its events are what the tests send
-  catalog = $('catalog');
+  panel = $('picker'); // the stack being put together; its events are what the tests send
+  listing = $('layers');
 });
 
 after(async () => {
@@ -130,35 +129,35 @@ test('the stack is validated and shown before anything boots', async (t) => {
 
 test('browse: directories, search, and a verified file preview', async (t) => {
   if (!ready) return t.skip();
-  click($('tab-catalog'));
+  click($('tab-layers'));
   tab('Layers');
-  await wait(() => card(catalog, panel.stack[0].digest), 'listed');
-  click(button(card(catalog, panel.stack[0].digest), 'browse stack'));
+  await wait(() => card(listing, panel.stack[0].digest), 'listed');
+  click(button(card(listing, panel.stack[0].digest), 'browse stack'));
   await wait(() => rows().includes('bin'), 'root listing');
   assert.ok(rows().indexOf('bin') < rows().indexOf('init') || !rows().includes('init'), 'directories sort first');
-  click([...catalog.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent === 'etc'));
+  click([...listing.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent === 'etc'));
   await wait(() => rows().includes('alpine-release'), 'etc listing');
-  click([...catalog.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent === 'alpine-release'));
-  await wait(() => /^\d+\.\d+/.test(catalog.shadowRoot.querySelector('pre')?.textContent ?? ''), 'preview text');
-  assert.match(catalog.shadowRoot.textContent, /from layer 0/);
-  const q = catalog.shadowRoot.querySelector('input[placeholder="find a path…"]');
+  click([...listing.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent === 'alpine-release'));
+  await wait(() => /^\d+\.\d+/.test(listing.shadowRoot.querySelector('pre')?.textContent ?? ''), 'preview text');
+  assert.match(listing.shadowRoot.textContent, /from layer 0/);
+  const q = listing.shadowRoot.querySelector('input[placeholder="find a path…"]');
   q.value = 'busybox';
-  q.dispatchEvent(new (catalog.ownerDocument.defaultView.Event)('input'));
+  q.dispatchEvent(new (listing.ownerDocument.defaultView.Event)('input'));
   assert.ok(rows().some((r) => r === 'bin/busybox'), `search finds full paths: ${rows().slice(0, 5)}`);
 });
 
-test('data no layer uses is shown in the catalog and cleaned up on request', async (t) => {
+test('data no layer uses is shown in the Layers view and cleaned up on request', async (t) => {
   if (!ready) return t.skip();
   const d = sha('left behind');
   writeFileSync(`${storeDir}/${d}`, 'left behind');
   utimesSync(`${storeDir}/${d}`, 1e9, 1e9);
-  click($('tab-catalog'));
+  click($('tab-layers'));
   tab('Layers');
-  const prune = await wait(() => catalog.shadowRoot.querySelector('#prune'), 'the offer to clean up');
-  assert.match(catalog.shadowRoot.textContent, /blobs \(.*\) belong to no layer/);
+  const prune = await wait(() => listing.shadowRoot.querySelector('#prune'), 'the offer to clean up');
+  assert.match(listing.shadowRoot.textContent, /blobs \(.*\) belong to no layer/);
   click(prune);
   await wait(() => !existsSync(`${storeDir}/${d}`), 'removed');
-  await wait(() => !catalog.shadowRoot.querySelector('#prune'), 'nothing left to offer');
+  await wait(() => !listing.shadowRoot.querySelector('#prune'), 'nothing left to offer');
   assert.ok(panel.stack.every((l) => l.usable));
 });
 
@@ -224,49 +223,49 @@ test('"browse this layer" shows the layer\'s own diff, including files under unl
   const l = await put(manifest('W etc/motd', 'D opt/zzsub 755 0 0 0', 'F opt/zzsub/f 644 0 0 0 0 -'));
   add(l);
   await settled(3);
-  click($('tab-catalog'));
+  click($('tab-layers'));
   tab('Layers');
-  await wait(() => card(catalog, l), 'listed in the catalog');
-  assert.equal(button(card(catalog, l), 'use'), undefined, 'the catalog does not set up machines');
-  assert.doesNotMatch(catalog.shadowRoot.querySelector('section').textContent, /in stack|running|selected/);
-  click(button(card(catalog, l), 'browse stack'));
-  assert.equal(catalog.shadowRoot.querySelector('#merged').disabled, true, 'nothing recorded under it to merge');
+  await wait(() => card(listing, l), 'listed in the Layers view');
+  assert.equal(button(card(listing, l), 'use'), undefined, 'the Layers view does not set up machines');
+  assert.doesNotMatch(listing.shadowRoot.querySelector('section').textContent, /in stack|running|selected/);
+  click(button(card(listing, l), 'browse stack'));
+  assert.equal(listing.shadowRoot.querySelector('#merged').disabled, true, 'nothing recorded under it to merge');
   const names = () => rows().map((r) => r.replace(/ \((context|deleted)\)$/, ''));
-  await wait(() => names().includes('opt'), () => 'diff root listing: rows=' + JSON.stringify(rows()) + ' stack=' + JSON.stringify(panel.stack.map((x) => [x.status, x.detail])) + ' text=' + catalog.shadowRoot.textContent.replace(/\s+/g, ' ').slice(-200));
+  await wait(() => names().includes('opt'), () => 'diff root listing: rows=' + JSON.stringify(rows()) + ' stack=' + JSON.stringify(panel.stack.map((x) => [x.status, x.detail])) + ' text=' + listing.shadowRoot.textContent.replace(/\s+/g, ' ').slice(-200));
   assert.deepEqual(names().sort(), ['etc', 'opt'], 'only what this layer touches, not the whole base');
-  click([...catalog.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('etc')));
-  await wait(() => /motd/.test(catalog.shadowRoot.textContent) && /deleted/.test(catalog.shadowRoot.textContent), 'whiteout listed');
-  click([...catalog.shadowRoot.querySelectorAll('.crumbs span')][0]);
-  click([...catalog.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('opt')));
+  click([...listing.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('etc')));
+  await wait(() => /motd/.test(listing.shadowRoot.textContent) && /deleted/.test(listing.shadowRoot.textContent), 'whiteout listed');
+  click([...listing.shadowRoot.querySelectorAll('.crumbs span')][0]);
+  click([...listing.shadowRoot.querySelectorAll('tr.item')].find((r) => r.querySelector('td.name').textContent.startsWith('opt')));
   await wait(() => rows().some((r) => r.startsWith('zzsub')), 'file under an unlisted parent');
   panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: l }, bubbles: true }));
   await settled(2);
   click($('tab-machine'));
 });
 
-test('the catalog deletes unused layers and protects the base', async (t) => {
+test('the Layers view deletes unused layers and protects the base', async (t) => {
   if (!ready) return t.skip();
   const a = await put(manifest('D zz-a 755 0 0 0'));
   const b = await put(manifest('D zz-b 755 0 0 0'));
   add(a);
   await settled(3);
   tab('Layers');
-  const del = (d) => button(card(catalog, d), 'delete');
-  await wait(() => card(catalog, b), 'store listing');
+  const del = (d) => button(card(listing, d), 'delete');
+  await wait(() => card(listing, b), 'store listing');
   const baseDigest = panel.stack[0].digest;
-  assert.match(card(catalog, baseDigest).textContent, /base · protected/);
+  assert.match(card(listing, baseDigest).textContent, /base · protected/);
   assert.equal(del(baseDigest), undefined, 'no delete button on the base');
-  assert.equal(del(a).disabled, false, 'what is picked for the next machine does not tie the catalog down');
+  assert.equal(del(a).disabled, false, 'what is picked for the next machine does not tie the Layers view down');
   click(del(b));
-  await wait(() => !existsSync(`${storeDir}/${b}`) && !card(catalog, b), 'deleted');
+  await wait(() => !existsSync(`${storeDir}/${b}`) && !card(listing, b), 'deleted');
   panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: a }, bubbles: true }));
   await settled(2);
 });
 
 test('a base is picked from the tree, and no base goes on top of another', async (t) => {
-  if (!ready || !existsSync(`${linux}demo.digest`)) return t.skip('needs `make layer`');
+  if (!ready || !existsSync(`${linux}store/names/hello.digest`)) return t.skip('needs `make layer`');
   const alpine = panel.stack.map((l) => l.digest);
-  const hello = readFileSync(`${linux}demo.digest`, 'utf8').trim();
+  const hello = readFileSync(`${linux}store/names/hello.digest`, 'utf8').trim();
   click(button(card(panel, hello), 'select'));
   await wait(() => panel.stack[0]?.digest === hello, 'hello base');
   assert.deepEqual([panel.stack.length, panel.stack[0].usable], [1, true]);
@@ -278,7 +277,7 @@ test('a base is picked from the tree, and no base goes on top of another', async
   for (const d of alpine.slice(1)) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
 });
 
-test('one health indicator, and saved states that bring their dependencies with them', async (t) => {
+test('one health indicator, and layers that bring their dependencies with them', async (t) => {
   if (!ready) return t.skip();
   await wait(() => $('healthsummary').textContent === 'services ok', () => $('healthsummary').textContent);
   $('relay').value = 'http://127.0.0.1:1';
@@ -303,17 +302,17 @@ test('one health indicator, and saved states that bring their dependencies with 
   assert.ok(state(a).nextElementSibling.contains(state(b)), 'b is nested under a');
   assert.equal(state(root).parentElement.className, 'content', 'the tree sits in one column, so only nesting indents it');
   tab('Layers');
-  assert.deepEqual([...catalog.shadowRoot.querySelectorAll('nav button[aria-selected=true]')].map((x) => x.textContent), ['Layers'], 'the current tab is marked');
+  assert.deepEqual([...listing.shadowRoot.querySelectorAll('nav button[aria-selected=true]')].map((x) => x.textContent), ['Layers'], 'the current tab is marked');
   click([...state(b).querySelectorAll('button')].find((x) => x.textContent === 'select'));
   await wait(() => panel.stack.length === 3 && panel.stack.every((l) => l.usable && l.builtOn !== false), 'the whole chain');
   assert.deepEqual(panel.stack.map((l) => l.digest), [root, a, b]);
   assert.equal((await fetch(`${base}/layers/${a}`, { method: 'DELETE' })).status, 409);
-  click($('tab-catalog'));
+  click($('tab-layers'));
   tab('Layers');
-  await wait(() => card(catalog, b), 'listed');
-  click(button(card(catalog, b), 'browse stack'));
-  const q = (sel) => catalog.shadowRoot.querySelector(sel);
-  const change = (el) => el.dispatchEvent(new (catalog.ownerDocument.defaultView.Event)('change'));
+  await wait(() => card(listing, b), 'listed');
+  click(button(card(listing, b), 'browse stack'));
+  const q = (sel) => listing.shadowRoot.querySelector(sel);
+  const change = (el) => el.dispatchEvent(new (listing.ownerDocument.defaultView.Event)('change'));
   const names = () => rows().map((r) => r.replace(/ \((context|deleted)\)$/, ''));
   assert.equal(q('#level').options.length, 3, 'only the layers of this stack');
   await wait(() => names().includes('zz-second') && names().includes('zz-first') && names().includes('bin'), 'merged');
@@ -340,18 +339,18 @@ test('layers are given names, which every view shows', async (t) => {
   assert.ok((await fetch(`${base}/names/first`, { method: 'PUT', body: JSON.stringify({ digest: first }) })).ok); // as the command line would
   const called = async () => new Map((await (await fetch(`${base}/layers`)).json()).flatMap((l) => l.names.map((n) => [n, l.digest])));
   const of = (p, d) => card(p, d)?.querySelector('b.name')?.textContent;
-  click($('tab-catalog'));
-  click(button(catalog.shadowRoot, 'Layers')); // it may be browsing
-  assert.match(catalog.shadowRoot.querySelector('#how').textContent, /subimago build/);
-  click(button(catalog.shadowRoot, 'Refresh list'));
-  await wait(() => card(catalog, second), 'both in the catalog');
-  assert.deepEqual([of(catalog, first), of(panel, first), of(catalog, second)], ['first', 'first', undefined]);
+  click($('tab-layers'));
+  click(button(listing.shadowRoot, 'Layers')); // it may be browsing
+  assert.match(listing.shadowRoot.querySelector('#how').textContent, /subimago build/);
+  click(button(listing.shadowRoot, 'Refresh list'));
+  await wait(() => card(listing, second), 'both in the Layers view');
+  assert.deepEqual([of(listing, first), of(panel, first), of(listing, second)], ['first', 'first', undefined]);
 
-  const ask = async (digest, label, answer) => { globalThis.prompt = (text, old) => { ask.old = old; return answer; }; $('status').textContent = ''; click(button(card(catalog, digest), label)); };
+  const ask = async (digest, label, answer) => { globalThis.prompt = (text, old) => { ask.old = old; return answer; }; $('status').textContent = ''; click(button(card(listing, digest), label)); };
   await ask(second, 'name', ' second ');
-  await wait(() => of(catalog, second) === 'second', 'named');
+  await wait(() => of(listing, second) === 'second', 'named');
   await ask(second, 'rename', 'tools');
-  await wait(() => of(catalog, second) === 'tools', 'renamed');
+  await wait(() => of(listing, second) === 'tools', 'renamed');
   assert.equal(ask.old, 'second');
   assert.deepEqual([(await called()).has('second'), (await called()).get('tools')], [false, second]);
   const yes = globalThis.confirm;
@@ -361,13 +360,13 @@ test('layers are given names, which every view shows', async (t) => {
   assert.equal((await called()).get('first'), first, 'a name is not taken from another layer unasked');
   globalThis.confirm = yes;
   await ask(second, 'rename', 'first');
-  await wait(() => of(catalog, second) === 'first' && !of(catalog, first), 'moved');
+  await wait(() => of(listing, second) === 'first' && !of(listing, first), 'moved');
   assert.deepEqual([...(await called()).keys()], ['first']);
   await ask(second, 'rename', '');
-  await wait(() => !of(catalog, second), 'removed');
-  await ask(second, 'name', 'base');
+  await wait(() => !of(listing, second), 'removed');
+  await ask(second, 'name', 'alpine');
   await wait(() => /could not name the layer: a name is/.test($('status').textContent), () => $('status').textContent);
-  for (const d of [second, first]) { click(button(card(catalog, d), 'delete')); await wait(() => !card(catalog, d), 'deleted'); }
+  for (const d of [second, first]) { click(button(card(listing, d), 'delete')); await wait(() => !card(listing, d), 'deleted'); }
   assert.equal((await called()).size, 0);
 });
 
@@ -473,13 +472,13 @@ test('a cached layer is read from this browser, and a damaged copy is not used',
   const one = await make(`F zz-a 644 0 0 0 12 ${alone}:12`, `F zz-b 644 0 0 0 14 ${shared}:14`);
   const two = await make(`F zz-b 644 0 0 0 14 ${shared}:14`);
 
-  click($('tab-catalog'));
+  click($('tab-layers'));
   tab('Layers');
-  await wait(() => card(catalog, one), 'listed');
-  click(button(card(catalog, one), 'cache'));
-  await wait(() => button(card(catalog, one), 'uncache') && !button(catalog.shadowRoot, 'Cancel'), () => $('status').textContent, 60000);
-  assert.match(card(catalog, root).textContent, /cached/, 'with what it was built on');
-  assert.match(catalog.shadowRoot.querySelector('#kept').textContent, /2 layers, .*MiB/);
+  await wait(() => card(listing, one), 'listed');
+  click(button(card(listing, one), 'cache'));
+  await wait(() => button(card(listing, one), 'uncache') && !button(listing.shadowRoot, 'Cancel'), () => $('status').textContent, 60000);
+  assert.match(card(listing, root).textContent, /cached/, 'with what it was built on');
+  assert.match(listing.shadowRoot.querySelector('#kept').textContent, /2 layers, .*MiB/);
   assert.match(card(panel, one).textContent, /cached/);
   const kept = await keptLayers();
   assert.ok(kept.every((l) => l.complete));
@@ -488,7 +487,7 @@ test('a cached layer is read from this browser, and a damaged copy is not used',
   for (const d of all) assert.equal(sha(copies.get(d)), d);
   assert.equal(copies.get(alone).buffer.byteLength, 12, 'without the rest of the reply it came in');
 
-  const asks = async (digest) => { fetched.length = 0; const bytes = await catalog.fetchBlob(digest); assert.equal(sha(bytes), digest); return fetched.includes(`blob/${digest}`); };
+  const asks = async (digest) => { fetched.length = 0; const bytes = await listing.fetchBlob(digest); assert.equal(sha(bytes), digest); return fetched.includes(`blob/${digest}`); };
   assert.equal(await asks(alone), false);
   const db = await new Promise((r) => { const o = indexedDB.open('subimago'); o.onsuccess = () => r(o.result); });
   await new Promise((r) => { const tx = db.transaction('blobs', 'readwrite'); tx.objectStore('blobs').put(new Uint8Array(12), alone); tx.oncomplete = r; });
@@ -501,10 +500,10 @@ test('a cached layer is read from this browser, and a damaged copy is not used',
   await dropLayers([one]);
   const left = await keptBlobs([one, alone, shared, two]);
   assert.deepEqual([...left.keys()].sort(), [shared, two].sort(), 'what another cached layer uses stays');
-  click($('tab-catalog'));
-  await wait(() => button(card(catalog, one), 'cache'), 'the catalog says so');
-  click(button(catalog.shadowRoot, 'Clear cache'));
-  await wait(() => !catalog.shadowRoot.querySelector('#kept'), 'cleared');
+  click($('tab-layers'));
+  await wait(() => button(card(listing, one), 'cache'), 'the Layers view says so');
+  click(button(listing.shadowRoot, 'Clear cache'));
+  await wait(() => !listing.shadowRoot.querySelector('#kept'), 'cleared');
   assert.equal((await keptBlobs(all)).size, 0);
   click($('tab-machine'));
 });
@@ -527,7 +526,7 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.equal(start.fs.base, panel.stack[0].digest);
   assert.deepEqual(start.fs.layers, [panel.stack[1].digest]);
   assert.equal(start.fs.blobs.length, 2, 'manifests only: data streams later');
-  assert.equal(start.fs.storeUrl, `${base}/`, 'absolute: the worker is not where the page is');
+  assert.equal(start.fs.serverUrl, `${base}/`, 'absolute: the worker is not where the page is');
   assert.deepEqual([start.ramMib, start.cores, start.fs.spaceMib], [512, 1, 1024], 'as set below, and one core');
   assert.equal(localStorage.getItem('subimago.ram'), '512', 'remembered');
   assert.equal(new Set(start.fs.ahead.map((c) => c.digest)).size, start.fs.ahead.length);

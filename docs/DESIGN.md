@@ -212,7 +212,7 @@ because some software only comes as ARM binaries.
 
 ## Open questions
 
-- Guest image: decided. Kernel built from a pinned 6.12 LTS tarball with a small configuration
+- What the guest runs: decided. Kernel built from a pinned 6.12 LTS tarball with a small configuration
   (`scripts/kernel.config`, no modules); userland is Alpine's minirootfs (musl + busybox).
 - Relay deployment: who runs it for users of a hosted page? Self-hosted
   only for now.

@@ -1,4 +1,4 @@
-// Moving layers to and from the store. A request costs a round trip however little it carries, and a layer is
+// Moving layers to and from a server. A request costs a round trip however little it carries, and a layer is
 // mostly small files, so blobs travel many to a request (/blobs and /blobs/get in scripts/serve.py).
 
 const BATCH = 2 << 20; // bytes in a request: small enough that progress moves
@@ -18,13 +18,13 @@ export function packBlobs(blobs) {
   return out;
 }
 
-/** The blobs' bytes, in order. Whoever uses them checks the digests: these are only what the store claims. */
+/** The blobs' bytes, in order. Whoever uses them checks the digests: these are only what the server claims. */
 export function unpackBlobs(body) {
   const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
   const out = [];
   for (let at = 0; at < body.length; ) {
     const n = view.getUint32(at + 32, true);
-    if (at + 36 + n > body.length) throw new Error('the store sent a malformed reply');
+    if (at + 36 + n > body.length) throw new Error('the server sent a malformed reply');
     out.push(body.subarray(at + 36, at + 36 + n));
     at += 36 + n;
   }
@@ -45,7 +45,7 @@ export function batches(blobs, limit = BATCH, size = (b) => b.bytes.length) {
 
 async function send(url, method, body, signal) {
   const r = await fetch(url, { method, body, signal });
-  if (!r.ok) throw Object.assign(new Error(`the store answered ${r.status} ${await r.text().then((t) => /Message: ([^<]*)/.exec(t)?.[1] ?? '', () => '')}`.trim()), { status: r.status });
+  if (!r.ok) throw Object.assign(new Error(`the server answered ${r.status} ${await r.text().then((t) => /Message: ([^<]*)/.exec(t)?.[1] ?? '', () => '')}`.trim()), { status: r.status });
 }
 
 /** Run `work` on every item, `n` at a time. The first failure stops the rest. */
@@ -61,19 +61,19 @@ export async function each(items, n, work) {
 }
 
 /**
- * Upload the layer `digest`, whose manifest is one of `blobs`. `missing(digests)` says which the store lacks;
- * `progress(done, total)` is called with bytes. What arrived stays, so trying again sends only the rest. `url`: where the store is.
+ * Upload the layer `digest`, whose manifest is one of `blobs`. `missing(digests)` says which the server lacks;
+ * `progress(done, total)` is called with bytes. What arrived stays, so trying again sends only the rest. `url`: where the server is.
  */
 export async function uploadLayer({ url = '', digest, blobs, missing, progress = () => {}, signal }) {
   const chunks = blobs.filter((b) => b.digest !== digest), manifest = blobs.find((b) => b.digest === digest);
   let done = 0, total = 0;
-  // Asked again afterwards: the store may have dropped, as unused, something it had at first.
+  // Asked again afterwards: the server may have dropped, as unused, something it had at first.
   for (let round = 0; ; round++) {
     const need = await missing(chunks.map((b) => b.digest));
     signal?.throwIfAborted();
     const rest = chunks.filter((b) => need.has(b.digest));
     if (!rest.length) break;
-    if (round === 3) throw new Error('the store does not keep what it is sent');
+    if (round === 3) throw new Error('the server does not keep what it is sent');
     total += rest.reduce((n, b) => n + b.bytes.length, 0);
     progress(done, total);
     const sent = (list) => { done += list.reduce((n, b) => n + b.bytes.length, 0); progress(done, total); };
@@ -81,18 +81,18 @@ export async function uploadLayer({ url = '', digest, blobs, missing, progress =
       await each(batches(rest), AT_ONCE, async (list) => { await send(`${url}blobs`, 'POST', packBlobs(list), signal); sent(list); });
     } catch (e) {
       if (e.status !== 404) throw e;
-      // A store that only takes one blob at a time.
+      // A server that only takes one blob at a time.
       await each(rest, 6, async (b) => { await send(`${url}blob/${b.digest}`, 'PUT', b.bytes, signal); sent([b]); });
     }
   }
-  // The manifest last: the store never holds a layer whose data is not there yet.
+  // The manifest last: the server never holds a layer whose data is not there yet.
   await send(`${url}blob/${digest}`, 'PUT', manifest.bytes, signal);
 }
 
-/** Blobs by digest, many to a request: their bytes, without those the store left out. Not verified. */
+/** Blobs by digest, many to a request: their bytes, without those the server left out. Not verified. */
 export async function getBlobs(url, digests, signal) {
   const r = await fetch(url, { method: 'POST', body: JSON.stringify(digests), signal });
-  if (!r.ok) throw Object.assign(new Error(`the store answered ${r.status}`), { status: r.status });
+  if (!r.ok) throw Object.assign(new Error(`the server answered ${r.status}`), { status: r.status });
   return unpackBlobs(new Uint8Array(await r.arrayBuffer()));
 }
 

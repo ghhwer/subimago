@@ -1,6 +1,6 @@
 // What this browser keeps for the user, in IndexedDB: copies of layers, and secrets. Used by the page's thread and the machine's worker.
 //
-// A copy of a layer saves downloads and is never trusted more than the store: whoever reads a blob checks its
+// A copy of a layer saves downloads and is never trusted more than the server: whoever reads a blob checks its
 // digest. Reading works without IndexedDB (nothing is there then); only writing reports that it is missing.
 
 import { sha256hex, parseManifest } from './layers.js';
@@ -58,14 +58,14 @@ export async function keptBlobs(digests) {
 
 /**
  * Keep every layer of `stack`. `progress(done, total)` is called with bytes. What arrived stays when this is
- * interrupted, so trying again downloads only the rest. `url`: where the store is.
+ * interrupted, so trying again downloads only the rest. `url`: where the server is.
  */
 export async function keepLayers(stack, { url = '', progress = () => {}, signal } = {}) {
   const fetchOne = async (digest) => {
     const r = await fetch(`${url}blob/${digest}`, { signal });
-    if (!r.ok) throw new Error(`the store answered ${r.status} for ${digest.slice(0, 12)}…`);
+    if (!r.ok) throw new Error(`the server answered ${r.status} for ${digest.slice(0, 12)}…`);
     const bytes = new Uint8Array(await r.arrayBuffer());
-    if ((await sha256hex(bytes)) !== digest) throw new Error(`${digest.slice(0, 12)}… is damaged in the store`);
+    if ((await sha256hex(bytes)) !== digest) throw new Error(`${digest.slice(0, 12)}… is damaged on the server`);
     return bytes;
   };
   const whole = new Set((await keptLayers()).filter((l) => l.complete).map((l) => l.digest));
@@ -92,7 +92,7 @@ export async function keepLayers(stack, { url = '', progress = () => {}, signal 
     const got = new Map();
     const many = await getBlobs(`${url}blobs/get`, list.map((c) => c.digest), signal).catch((e) => { if (e.status !== 404) throw e; return []; });
     for (const bytes of many) got.set(await sha256hex(bytes), bytes);
-    // What it left out or damaged, or all of it from a store that only gives one blob at a time.
+    // What it left out or damaged, or all of it from a server that only gives one blob at a time.
     for (const { digest } of list) if (!got.has(digest)) got.set(digest, await fetchOne(digest));
     await transact(['blobs'], 'readwrite', (tx) => {
       for (const { digest } of list) tx.objectStore('blobs').put(got.get(digest).slice(), digest); // a view would bring its whole reply along

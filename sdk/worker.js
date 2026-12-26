@@ -2,7 +2,7 @@
 //
 // Started by Machine (machine.js), which speaks this protocol. URLs in it are absolute: here, a relative one would not mean what it does in the page.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory: cores run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, storeUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory: cores run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, serverUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
 // worker -> main: {type:'output', data} | {type:'guest', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'commit-failed', message} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './emulator.js';
 import { NetBridge } from './net.js';
@@ -16,7 +16,7 @@ let jit = null; // what the JIT has installed so far: { installed, bytes, instal
 let slice = SLICE;
 let net = null; // the guest's way out, when a relay was configured
 let baseline = new Set(); // blobs the store held at boot, plus every chunk fetched since: a commit never sends these back
-let storeUrl = '';
+let serverUrl = '';
 let fetchedBytes = 0;
 let wake = null;
 let early = []; // frames for the guest from before there is a machine; null once there is
@@ -130,7 +130,7 @@ async function loadAhead(chunks) {
     fetches.chunks++;
     fetches.ahead++;
   };
-  await downloadAhead({ url: `${storeUrl}blobs/get`, chunks, wanted: (d) => !baseline.has(d), store });
+  await downloadAhead({ url: `${serverUrl}blobs/get`, chunks, wanted: (d) => !baseline.has(d), store });
 }
 
 async function loop() {
@@ -145,7 +145,7 @@ async function loop() {
     if (r === 'exit') { status('exited', true); return postMessage({ type: 'exit', code: sm.exitCode }); }
     if (r === 'reboot') { status('reboot', true); return postMessage({ type: 'exit', code: 0, reboot: true }); }
     if (r === 'fetch') {
-      // The guest touched file data we have not downloaded: stream just those chunks from the layer store.
+      // The guest touched file data we have not downloaded: stream just those chunks from the server.
       // The module re-hashes what arrives, so a wrong or tampered blob never satisfies the request.
       status('fetching', true);
       enter('fetch');
@@ -155,7 +155,7 @@ async function loop() {
         if (baseline.has(d)) return;
         try {
           const began = performance.now();
-          const res = await fetch(`${storeUrl}blob/${d}`);
+          const res = await fetch(`${serverUrl}blob/${d}`);
           if (!res.ok) throw new Error(String(res.status));
           const bytes = new Uint8Array(await res.arrayBuffer());
           if (sm.putBlob(bytes) !== d) throw new Error('digest mismatch');
@@ -226,8 +226,8 @@ onmessage = async (e) => {
         for (const b of m.fs.blobs) sm.putBlob(new Uint8Array(b));
         sm.attachFs(m.fs.base, m.fs.layers, m.fs.params, m.fs.draft, m.fs.spaceMib);
         baseline = new Set(sm.storeDigests());
-        if (m.fs.storeUrl) {
-          storeUrl = m.fs.storeUrl;
+        if (m.fs.serverUrl) {
+          serverUrl = m.fs.serverUrl;
           sm.setLazy(true);
           if (m.fs.ahead) loadAhead(m.fs.ahead).catch((e) => console.warn('not loading ahead:', e));
         }
