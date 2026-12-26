@@ -1,5 +1,5 @@
 // Drives the real page code (web/main.js + its panels) against the real dev store server, in jsdom.
-// Optional: needs `npm i jsdom` somewhere resolvable and `make layer`; skips otherwise. The worker and xterm
+// Optional: needs `npm i jsdom fake-indexeddb` somewhere resolvable and `make layer`; skips otherwise. The worker and xterm
 // are stubbed; everything else (wasm validator, fetch, hashing, DOM) is real.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,6 +23,9 @@ const wait = async (pred, what, ms = 8000) => {
 
 let JSDOM = null;
 try { ({ JSDOM } = await import('jsdom')); } catch { /* optional */ }
+let storage = false; // IndexedDB, which jsdom lacks. Without it the page keeps nothing, and the rest must work the same
+try { await import('fake-indexeddb/auto'); storage = true; } catch { /* optional */ }
+const fetched = []; // every URL the page asked for
 const ready = JSDOM && existsSync(`${linux}base.digest`) && existsSync(`${root}web/subimago.wasm`);
 
 let server, storeDir, base, panel, catalog, $, workers;
@@ -53,7 +56,7 @@ before(async () => {
   Object.assign(globalThis, { document: w.document, customElements: w.customElements, HTMLElement: w.HTMLElement, CustomEvent: w.CustomEvent, localStorage: w.localStorage, location: w.location, requestAnimationFrame: (f) => setTimeout(f, 0) });
   Object.defineProperty(globalThis, 'navigator', { value: w.navigator, configurable: true });
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (u, o) => realFetch(new URL(u, `${base}/`), o);
+  globalThis.fetch = (u, o) => { fetched.push(String(u)); return realFetch(new URL(u, `${base}/`), o); };
   workers = [];
   globalThis.Worker = class { constructor() { this.sent = []; workers.push(this); } postMessage(m) { this.sent.push(m); } terminate() {} };
   globalThis.Terminal = class { loadAddon() {} open() {} reset() {} write() {} writeln() {} onData() {} focus() {} };
@@ -362,6 +365,107 @@ test('a layer with a key is made in the page, asks for it before boot, and gives
   await settled(1);
   assert.equal($('params').hidden, true);
   for (const d of saved) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
+});
+
+test('a saved secret fills in by name, without being shown', async (t) => {
+  if (!ready || !storage) return t.skip('needs jsdom, fake-indexeddb and `make layer`');
+  const Ev = panel.ownerDocument.defaultView.Event;
+  const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
+  const secrets = $('secrets'), q = (sel) => secrets.shadowRoot.querySelector(sel);
+  const root = panel.stack[0].digest, before = panel.stack.slice(1).map((l) => l.digest);
+  const text = 'token={{subimago:PAGE_TOKEN}}\n';
+  const chunk = await put(text);
+  const on = sha(`subimago-stack 1\n${root}\n`);
+  const layer = await put(`subimago-layer 1\nbuilt_on ${on}\nsealed 0\nP PAGE_TOKEN\nT zz-token 600 0 0 0 ${text.length} ${chunk}:${text.length}\n`);
+
+  click($('tab-secrets'));
+  assert.ok(active('view-secrets'));
+  const add = (name, value) => { type(q('[data-field=name]'), name); type(q('[data-field=value]'), value); q('[data-field=name]').form.dispatchEvent(new Ev('submit', { cancelable: true })); };
+  add('not a name', 'x');
+  await wait(() => /not saved: a name is/.test($('status').textContent), () => $('status').textContent);
+  add('PAGE_TOKEN', 'saved-value');
+  await wait(() => q('[data-secret=PAGE_TOKEN]'), 'listed');
+  assert.ok(!secrets.shadowRoot.innerHTML.includes('saved-value'));
+
+  click($('tab-machine'));
+  panel.dispatchEvent(new CustomEvent('layer-use', { detail: { digest: layer }, bubbles: true }));
+  const field = () => $('params').querySelector('[data-param=PAGE_TOKEN]');
+  await wait(field, 'the stack asks for it');
+  assert.deepEqual([field().value, field().placeholder], ['', 'saved']);
+  const boot = async () => {
+    workers.length = 0;
+    click($('boot'));
+    await wait(() => workers.length === 1, () => $('status').textContent, 30000);
+    const { params } = workers[0].sent[0].fs;
+    click($('stop'));
+    return params;
+  };
+  assert.deepEqual(await boot(), { PAGE_TOKEN: 'saved-value' });
+  type(field(), 'only-now');
+  assert.deepEqual(await boot(), { PAGE_TOKEN: 'only-now' }, 'a typed value goes first');
+  type(field(), '');
+  assert.deepEqual(await boot(), { PAGE_TOKEN: 'saved-value' }, 'and does not replace the saved one');
+  type(field(), 'newer');
+  click(button($('params'), 'Save'));
+  await wait(() => field().placeholder === 'saved' && !field().value, 'saved from the boot bar');
+  assert.deepEqual(await boot(), { PAGE_TOKEN: 'newer' });
+
+  click($('tab-secrets'));
+  click(button(q('[data-secret=PAGE_TOKEN]'), 'delete'));
+  await wait(() => !q('[data-secret=PAGE_TOKEN]') && field().placeholder === '', 'forgotten');
+  click($('tab-machine'));
+  workers.length = 0;
+  click($('boot'));
+  await wait(() => /enter a value for PAGE_TOKEN/.test($('status').textContent), () => $('status').textContent);
+  click(button(card(panel, root), 'select'));
+  await settled(1);
+  for (const d of before) { panel.dispatchEvent(new CustomEvent('layer-add', { detail: { digest: d }, bubbles: true })); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
+});
+
+test('a cached layer is read from this browser, and a damaged copy is not used', async (t) => {
+  if (!ready || !storage) return t.skip('needs jsdom, fake-indexeddb and `make layer`');
+  const { keptLayers, keptBlobs, keepLayers, dropLayers } = await import('../web/local.js');
+  const root = panel.stack[0].digest;
+  const shared = await put('in both layers'), alone = await put('in one layer');
+  const on = sha(`subimago-stack 1\n${root}\n`);
+  const make = (...lines) => put(`subimago-layer 1\nbuilt_on ${on}\nsealed 0\n${lines.join('\n')}\n`);
+  const one = await make(`F zz-a 644 0 0 0 12 ${alone}:12`, `F zz-b 644 0 0 0 14 ${shared}:14`);
+  const two = await make(`F zz-b 644 0 0 0 14 ${shared}:14`);
+
+  click($('tab-catalog'));
+  tab('Layers');
+  await wait(() => card(catalog, one), 'listed');
+  click(button(card(catalog, one), 'cache'));
+  await wait(() => button(card(catalog, one), 'uncache') && !button(catalog.shadowRoot, 'Cancel'), () => $('status').textContent, 60000);
+  assert.match(card(catalog, root).textContent, /cached/, 'with what it was built on');
+  assert.match(catalog.shadowRoot.querySelector('#kept').textContent, /2 layers, .*MiB/);
+  assert.match(card(panel, one).textContent, /cached/);
+  const kept = await keptLayers();
+  assert.ok(kept.every((l) => l.complete));
+  const all = kept.flatMap((l) => l.refs.map(([d]) => d));
+  const copies = await keptBlobs(all);
+  for (const d of all) assert.equal(sha(copies.get(d)), d);
+  assert.equal(copies.get(alone).buffer.byteLength, 12, 'without the rest of the reply it came in');
+
+  const asks = async (digest) => { fetched.length = 0; const bytes = await catalog.fetchBlob(digest); assert.equal(sha(bytes), digest); return fetched.includes(`blob/${digest}`); };
+  assert.equal(await asks(alone), false);
+  const db = await new Promise((r) => { const o = indexedDB.open('subimago'); o.onsuccess = () => r(o.result); });
+  await new Promise((r) => { const tx = db.transaction('blobs', 'readwrite'); tx.objectStore('blobs').put(new Uint8Array(12), alone); tx.oncomplete = r; });
+  db.close();
+  assert.equal(await asks(alone), true, 'the store has a good one');
+
+  await keepLayers([root, two]);
+  await assert.rejects(keepLayers([root, one, await make(`F zz-c 644 0 0 0 9 ${sha('not there')}:9`)]), /404/);
+  assert.deepEqual((await keptLayers()).filter((l) => !l.complete).length, 1, 'only the one that failed is partial');
+  await dropLayers([one]);
+  const left = await keptBlobs([one, alone, shared, two]);
+  assert.deepEqual([...left.keys()].sort(), [shared, two].sort(), 'what another cached layer uses stays');
+  click($('tab-catalog'));
+  await wait(() => button(card(catalog, one), 'cache'), 'the catalog says so');
+  click(button(catalog.shadowRoot, 'Clear cache'));
+  await wait(() => !catalog.shadowRoot.querySelector('#kept'), 'cleared');
+  assert.equal((await keptBlobs(all)).size, 0);
+  click($('tab-machine'));
 });
 
 test('commands run in a machine of their own, and files, commands and templates make one layer', async (t) => {

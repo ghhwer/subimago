@@ -52,7 +52,7 @@ web-threads: ## Build target/wasm-mt/.../subimago_web.wasm, the wasm module for 
 serve: ## The web UI at http://127.0.0.1:8000 with networking: build what is missing, then run the page and a relay
 	scripts/serve.sh
 
-test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), layer explorer, store server; page test needs `npm i --no-save jsdom`, layered-root tests need `make layer`
+test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), layer explorer, store server; page test needs `npm i --no-save jsdom fake-indexeddb`, layered-root tests need `make layer`
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
 	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
 	@if $(WASM64); then WASM_TARGET=wasm64-unknown-unknown $(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs; else echo "note: skipped the wasm64 tests (needs the rust-src component)"; fi

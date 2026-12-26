@@ -175,7 +175,7 @@ make test
 
 Tests that need something you haven't built are skipped, not failed, so read the skip
 count. For full coverage run `make programs linux layer` first, and
-`npm i --no-save jsdom` for the page tests.
+`npm i --no-save jsdom fake-indexeddb` for the page tests.
 
 ## Layout
 

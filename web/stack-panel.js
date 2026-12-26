@@ -3,7 +3,7 @@
 // is running.
 //
 // Set from outside:  stack (bottom→top, index 0 is the base), bases ([{ id, name, digest }]), known (the
-//                    store listing), notice
+//                    store listing), kept (digests of the layers this browser has a copy of), notice
 // Events (bubbling): layer-use {digest}, layer-add {digest}, layer-remove {digest}, verify-data,
 //                    refresh-known, retry-upload
 
@@ -14,11 +14,13 @@ class StackPanel extends Panel {
   #stack = [];
   #bases = [];
   #known = [];
+  #kept = new Set();
 
   set stack(v) { this.#stack = v ?? []; this.update(); }
   get stack() { return this.#stack; }
   set bases(v) { this.#bases = v ?? []; this.update(); }
   set known(v) { this.#known = v ?? []; this.update(); }
+  set kept(v) { this.#kept = v ?? new Set(); this.update(); }
 
   body() {
     return this.hasAttribute('readonly') ? this.#renderRunning() : this.#renderPicker();
@@ -44,6 +46,7 @@ class StackPanel extends Panel {
         needs(k?.params),
         !isBase && l?.role === 'session' && h('span', { class: 'chip' }, 'committed'),
         at >= 0 && h('span', { class: 'chip ok' }, `in stack: ${at}`),
+        this.#kept.has(digest) && h('span', { class: 'chip', title: 'this browser has a copy, so booting does not download it' }, 'cached'),
         l && !l.usable && h('span', { class: 'chip err' }, l.status),
         !l && k?.corrupt && h('span', { class: 'chip err' }, 'corrupt'),
         l?.builtOn === false && h('span', { class: 'chip err', title: 'it was committed on a different stack than the one below it here' }, 'incompatible'),

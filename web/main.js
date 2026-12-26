@@ -2,9 +2,11 @@ import { Subimago, hasMemory64 } from './machine.js';
 import { parseManifest, applyDataChecks, fmtBytes, sha256hex, compatibleStack, mergeStack, buildLayer, joinLayers, stackId } from './layers.js';
 import { parseCommands, runCommands } from './recipe.js';
 import { uploadLayer } from './transfer.js';
+import { keptLayers, keptDigests, keptBlobs, keepLayers, dropLayers, savedSecrets, saveSecret, deleteSecret, secretFromFile } from './local.js';
 import './stack-panel.js';
 import './catalog-panel.js';
 import './builder-panel.js';
+import './secrets-panel.js';
 import './changes-panel.js';
 import './telemetry-panel.js';
 
@@ -14,9 +16,9 @@ const fit = new FitAddon.FitAddon();
 term.loadAddon(fit);
 term.open($('term'));
 fit.fit();
-// Three views: the machine (set up before boot, a console after), the catalog, and making a layer.
+// The views: the machine (set up before boot, a console after), the catalog, making a layer, and secrets.
 function showView(name) {
-  for (const v of ['machine', 'catalog', 'builder']) {
+  for (const v of ['machine', 'catalog', 'builder', 'secrets']) {
     $(`view-${v}`).classList.toggle('active', v === name);
     $(`tab-${v}`).setAttribute('aria-selected', String(v === name));
   }
@@ -26,14 +28,15 @@ function showScreen(name) {
   if (name === 'console') { fit.fit(); term.focus(); }
 }
 $('tab-machine').onclick = () => showView('machine');
-$('tab-catalog').onclick = () => showView('catalog');
+$('tab-catalog').onclick = () => { refreshKept(); showView('catalog'); };
+$('tab-secrets').onclick = () => { loadSecrets(); showView('secrets'); };
 $('tab-builder').onclick = () => { maker.suggested = [baseDigest, ...extra].at(-1); refreshKnown(); showView('builder'); };
 addEventListener('resize', () => fit.fit());
 // Its room also changes without the window: the strip below wraps as chips are added. (Hidden, it has no size to fit.)
 if (globalThis.ResizeObserver) new ResizeObserver(() => { if ($('termwrap').clientHeight) fit.fit(); }).observe($('termwrap'));
 
 const app = document.querySelector('main'); // every panel's events end up here
-const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes'), maker = $('maker');
+const builder = $('layers'), runningView = $('running'), catalogView = $('catalog'), changesView = $('changes'), maker = $('maker'), secretsView = $('secrets');
 const HEX = /^[0-9a-f]{64}$/;
 const enc = new TextEncoder();
 const STORE = 'blob/'; // the dev layer store (scripts/serve.py), see docs/STORAGE.md
@@ -343,8 +346,11 @@ function selectBase(id) {
   renderBases();
 }
 
-/** Fetch a blob from the store and check its hash here too: a damaged or swapped blob is reported, never used. */
-async function fetchVerified(digest) {
+/** Get a blob and check its hash: a damaged or swapped one is reported, never used. A good copy in this browser
+ *  saves the download, unless the question is what the store has. */
+async function fetchVerified(digest, { store = false } = {}) {
+  const copy = store ? null : (await keptBlobs([digest])).get(digest);
+  if (copy && (await sha256hex(copy)) === digest) return { status: 'ok', bytes: copy };
   let res;
   try { res = await fetch(STORE + digest); } catch { return { status: 'missing' }; }
   if (!res.ok) return { status: 'missing' };
@@ -369,7 +375,7 @@ async function doRefresh() {
   const digests = [baseDigest, ...extra];
   // Another stack may be picked while this waits; what was fetched is then not for it.
   const changed = () => digests.join() !== [baseDigest, ...extra].join();
-  const got = await Promise.all(digests.map(fetchVerified));
+  const got = await Promise.all(digests.map((d) => fetchVerified(d)));
   util ??= await Subimago.load(await wasmBytes());
   if (changed()) return doRefresh();
   got.forEach((g) => g.bytes && util.putBlob(g.bytes));
@@ -383,7 +389,8 @@ async function doRefresh() {
   let notice = null;
   if (report.layers.every((l) => l.usable)) {
     try {
-      const gone = await missingChunks(report.chunks);
+      const kept = await keptDigests();
+      const gone = await missingChunks(report.chunks.filter((d) => !kept.has(d)));
       for (const [d, s] of dataBad) if (s === 'missing') dataBad.delete(d); // presence is re-checked every time
       for (const d of gone) dataBad.set(d, 'missing');
     } catch (e) { notice = { kind: 'error', text: `Could not check that the data is in the store (${e.message}).` }; }
@@ -395,39 +402,116 @@ async function doRefresh() {
   renderPanel(notice);
 }
 
-// ---- values for the stack's templates ----
+// ---- secrets: the values for the stack's templates ----
 //
-// They stay in this page's memory and go to the worker at boot: never to the server, nor to localStorage.
+// Typed ones stay in this page's memory; those the user saves are kept in this browser (local.js) and fill in by
+// name. Both go to the worker at boot, and never to the server.
 
-const values = new Map(); // name -> string, or bytes from a file
-let asked = '';           // the names on screen, so that typing is not disturbed by a refresh
-const neededParams = () => [...new Set((info?.parsed ?? []).flatMap((p) => p?.params ?? []))].sort();
+const typed = new Map(); // name -> string, or bytes from a file. Goes before a saved one
+let saved = new Map();   // the same, from this browser
+let asked = '';          // what is on screen, so that typing is not disturbed by a refresh
+const paramsOf = (manifests) => [...new Set(manifests.flatMap((p) => p?.params ?? []))].sort();
+const neededParams = () => paramsOf(info?.parsed ?? []);
+const hasSecret = (name) => typed.has(name) || saved.has(name);
+const secretsFor = (names) => Object.fromEntries(names.map((n) => [n, typed.get(n) ?? saved.get(n)]));
+
+async function loadSecrets() {
+  saved = await savedSecrets();
+  secretsView.names = [...saved.keys()];
+  renderParams();
+}
+
+async function keepSecret(name, value) {
+  await saveSecret(name, value);
+  typed.delete(name); // the saved one is the same, or newer
+  asked = '';         // so that the field shows it, also when it replaced another
+  await loadSecrets();
+}
 
 function renderParams() {
   const names = neededParams();
-  if (names.join() === asked) return;
-  asked = names.join();
+  const now = names.map((n) => `${n} ${saved.has(n)}`).join();
+  if (now === asked) return;
+  asked = now;
   $('params').hidden = !names.length;
   const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
-  $('params').replaceChildren(el('span', { textContent: 'This stack needs:', title: 'Files in its layers are completed with these values. They stay in this page and are never sent to the server.' }), ...names.map((name) => {
-    const v = values.get(name);
-    const input = el('input', { type: 'password', autocomplete: 'off', value: typeof v === 'string' ? v : '', placeholder: v && typeof v !== 'string' ? 'from a file' : '' });
+  $('params').replaceChildren(el('span', { textContent: 'Secrets for this stack:', title: 'Files in its layers are completed with these values, and the machine can read them. They are never sent to the server.' }), ...names.map((name) => {
+    const v = typed.get(name);
+    const unset = saved.has(name) ? 'saved' : '';
+    const input = el('input', { type: 'password', autocomplete: 'off', value: typeof v === 'string' ? v : '', placeholder: v && typeof v !== 'string' ? 'from a file' : unset });
     input.dataset.param = name;
-    input.oninput = () => { if (input.value) values.set(name, input.value); else values.delete(name); input.placeholder = ''; };
+    if (unset) input.title = `the ${name} saved under Secrets is used; type here to use another value this time`;
+    const save = el('button', { type: 'button', className: 'secondary', textContent: 'Save', disabled: !v, title: `keep this value in this browser, for every stack that asks for ${name}` });
+    save.onclick = () => keepSecret(name, typed.get(name)).then(() => setStatus(`saved ${name} in this browser`), (e) => setStatus(`could not save ${name}: ${e.message}`, true));
+    input.oninput = () => { if (input.value) typed.set(name, input.value); else typed.delete(name); input.placeholder = unset; save.disabled = !input.value; };
     const file = el('input', { type: 'file', title: `read ${name} from a file (for keys of several lines)` });
     file.onchange = async () => {
       if (!file.files[0]) return;
-      let bytes = new Uint8Array(await file.files[0].arrayBuffer());
-      // Editors end a file with a newline that is not part of the value (the CLI does the same).
-      if (bytes.at(-1) === 10) bytes = bytes.slice(0, bytes.at(-2) === 13 ? -2 : -1);
+      const bytes = await secretFromFile(file.files[0]);
       if (!bytes.length) return setStatus(`the file for ${name} is empty`, true);
-      values.set(name, bytes);
+      typed.set(name, bytes);
       input.value = '';
       input.placeholder = `from ${file.files[0].name}`;
+      save.disabled = false;
     };
-    return el('label', {}, name, input, file);
+    return el('label', {}, name, input, file, save);
   }));
 }
+
+app.addEventListener('secret-save', async ({ detail: { name, value } }) => {
+  try {
+    await keepSecret(name, typeof value === 'string' ? value : await secretFromFile(value));
+    secretsView.notice = { kind: 'info', text: `Saved ${name}.` };
+  } catch (e) {
+    setStatus(`not saved: ${e.message}`, true); // a notice would redraw the form and lose what was typed
+  }
+});
+app.addEventListener('secret-delete', async ({ detail: { name } }) => {
+  if (!confirm(`Delete the secret ${name} from this browser?`)) return;
+  try {
+    await deleteSecret(name);
+    secretsView.notice = null;
+    await loadSecrets();
+  } catch (e) {
+    setStatus(`could not delete ${name}: ${e.message}`, true);
+  }
+});
+
+// ---- copies of layers in this browser ----
+
+let caching = null; // AbortController while layers are being copied
+
+async function refreshKept() {
+  const layers = await keptLayers();
+  catalogView.kept = layers;
+  builder.kept = runningView.kept = new Set(layers.filter((l) => l.complete).map((l) => l.digest));
+}
+
+app.addEventListener('cache-add', async ({ detail: { digest } }) => {
+  if (caching) return;
+  caching = new AbortController();
+  catalogView.caching = { done: 0, total: 0 };
+  try {
+    navigator.storage?.persist?.().catch(() => {}); // or the browser may drop it when space is short
+    const chain = listing.find((l) => l.digest === digest)?.chain ?? [];
+    await keepLayers([...chain, digest], { signal: caching.signal, progress: (done, total) => { catalogView.caching = { done, total }; } });
+    setStatus(`cached layer ${digest.slice(0, 12)}… in this browser`);
+  } catch (e) {
+    setStatus(caching.signal.aborted ? 'caching cancelled: what arrived is kept' : `not cached: ${e.message}`, !caching.signal.aborted);
+  }
+  caching = null;
+  await refreshKept();
+  catalogView.caching = null;
+});
+app.addEventListener('cache-cancel', () => caching?.abort());
+
+async function uncache(digests) {
+  try { await dropLayers(digests); } catch (e) { setStatus(`could not remove the copy: ${e.message}`, true); }
+  await refreshKept();
+  await refreshStack(); // data the store lacks may have been here
+}
+app.addEventListener('cache-remove', ({ detail: { digest } }) => uncache([digest]));
+app.addEventListener('cache-clear', () => { if (confirm('Remove every layer cached in this browser?\n\nThey stay in the store.')) uncache(); });
 
 function renderPanel(notice) {
   renderParams();
@@ -506,6 +590,8 @@ app.addEventListener('layer-delete', async ({ detail: { digest } }) => {
     const reply = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(reply.error ?? String(r.status));
     dataBad.clear();
+    await dropLayers([digest]).catch(() => {}); // the copy here goes too
+    await refreshKept();
     if (extra.includes(digest)) { extra = extra.filter((d) => d !== digest); saveExtra(); }
     setStatus(`deleted layer ${digest.slice(0, 12)}… (${reply.chunks} chunks freed${reply.swept ? '' : '; data kept because the store has damaged layers'})`);
   } catch (e) {
@@ -541,7 +627,7 @@ app.addEventListener('verify-data', async () => {
   const queue = [...chunks];
   await Promise.all(Array.from({ length: 8 }, async () => {
     for (let d; (d = queue.pop()); ) {
-      const r = await fetchVerified(d);
+      const r = await fetchVerified(d, { store: true });
       if (r.status === 'ok') dataBad.delete(d); else dataBad.set(d, r.status);
       if (++done % 10 === 0 || done === chunks.length) builder.notice = { kind: 'info', text: `verifying data: ${done} / ${chunks.length} chunks…` };
     }
@@ -614,7 +700,7 @@ app.addEventListener('layer-create', async ({ detail: { on, items, commands, cor
     const under = listing.find((l) => l.digest === on);
     if (!under) throw new Error('what it was to be built on is no longer in the store');
     const stack = [...(under.chain ?? []), on];
-    const got = await Promise.all(stack.map(fetchVerified));
+    const got = await Promise.all(stack.map((d) => fetchVerified(d)));
     const lost = got.findIndex((g) => !g.bytes);
     if (lost >= 0) throw new Error(`layer ${lost} under it is ${got[lost].status}`);
     const manifests = got.map((g) => parseManifest(new TextDecoder().decode(g.bytes)));
@@ -628,7 +714,7 @@ app.addEventListener('layer-create', async ({ detail: { on, items, commands, cor
     const report = util.checkStack(stack[0], [...stack.slice(1), layer.digest]);
     if (!report.ok) throw new Error(report.error ?? report.layers.find((l) => !l.usable).detail);
     await uploadLayer({ digest: layer.digest, blobs: layer.blobs, missing: missingChunks, signal: building.signal, progress: (done, total) => { maker.progress = { done, total }; } });
-    if ((await fetchVerified(layer.digest)).status !== 'ok') throw new Error('the saved layer did not verify when read back');
+    if ((await fetchVerified(layer.digest, { store: true })).status !== 'ok') throw new Error('the saved layer did not verify when read back');
     made = layer.digest;
     await refreshKnown();
     maker.done(made);
@@ -650,9 +736,11 @@ async function buildInMachine(stack, blobs, manifests, items, steps, { cores, ra
   if (templates.length) await buildLayer(templates, below, builtOn); // what is wrong with them should show before the long part
   const draft = files.length ? await buildLayer(files, below, builtOn) : null;
   // The layers under it may have templates of their own, and those are part of the machine.
-  const needed = [...new Set(manifests.flatMap((m) => m.params))].sort();
-  const missing = needed.filter((n) => !values.has(n));
-  if (missing.length) throw new Error(`what it is built on needs ${missing.join(', ')}: select that in Machine and enter it there first`);
+  await loadSecrets();
+  const needed = paramsOf(manifests);
+  const missing = needed.filter((n) => !hasSecret(n));
+  if (missing.length) throw new Error(`what it is built on needs ${missing.join(', ')}: save it under Secrets first`);
+  if (needed.length) maker.log(`secrets given to this machine: ${needed.join(', ')}`);
   const data = await templateData(manifests);
   const { wasm, threads, kernel, initrd, net, cmdline } = await machineParts(cores, ramMib);
   if (cores > 1 && !threads) maker.log(`note: the ${cores} cores take turns here, which is no faster than one`);
@@ -660,7 +748,7 @@ async function buildInMachine(stack, blobs, manifests, items, steps, { cores, ra
   const run = await runCommands({
     start: {
       type: 'start', wasm, kernel, initrd, net, cmdline: `${cmdline} quiet`, ramMib, cores, threads, nojit: new URLSearchParams(location.search).has('nojit'),
-      fs: { base: stack[0], layers: stack.slice(1), blobs: [...blobs, ...data, ...(draft?.blobs ?? []).map((b) => b.bytes)], params: Object.fromEntries(needed.map((n) => [n, values.get(n)])), draft: draft?.digest, spaceMib, ahead: toLoadAhead(manifests), storeUrl: STORE },
+      fs: { base: stack[0], layers: stack.slice(1), blobs: [...blobs, ...data, ...(draft?.blobs ?? []).map((b) => b.bytes)], params: secretsFor(needed), draft: draft?.digest, spaceMib, ahead: toLoadAhead(manifests), storeUrl: STORE },
     },
     transfer: [wasm, kernel, initrd], commands: steps, log: (line) => maker.log(line), signal,
   });
@@ -757,7 +845,7 @@ async function machineParts(cores, ramMib) {
 /** The data of the templates in these manifests. */
 async function templateData(manifests) {
   const digests = [...new Set(manifests.flatMap((p) => p.entries.filter((e) => e.template).flatMap((e) => e.chunks.map((c) => c.digest))))];
-  const data = await Promise.all(digests.map(fetchVerified));
+  const data = await Promise.all(digests.map((d) => fetchVerified(d)));
   if (data.some((d) => !d.bytes)) throw new Error('the data of a template is missing or damaged');
   return data.map((d) => d.bytes);
 }
@@ -775,16 +863,16 @@ $('boot').onclick = async () => {
     }
     const misfit = info.report.layers.find((l) => l.builtOn === false);
     if (misfit) return setStatus(`layer ${misfit.index} was built on a different stack: pick a saved state, or remove it`, true);
+    await loadSecrets(); // another tab may have changed them
     const needed = neededParams();
-    const missing = needed.filter((n) => !values.has(n));
+    const missing = needed.filter((n) => !hasSecret(n));
     if (missing.length) {
       $('params').querySelector(`[data-param="${missing[0]}"]`)?.focus();
       return setStatus(`enter a value for ${missing.join(', ')}`, true);
     }
     // Templates are completed when the disk is attached, so unlike other files their data has to be there by then.
     const data = await templateData(info.parsed);
-    const params = Object.fromEntries(needed.map((n) => [n, values.get(n)]));
-    const fs = { base: baseDigest, layers: extra, blobs: [...info.manifests, ...data], params, spaceMib: +$('disk').value, ahead: toLoadAhead(info.parsed), storeUrl: STORE };
+    const fs = { base: baseDigest, layers: extra, blobs: [...info.manifests, ...data], params: secretsFor(needed), spaceMib: +$('disk').value, ahead: toLoadAhead(info.parsed), storeUrl: STORE };
     known = [];
     const cores = +$('cores').value, ramMib = +$('ram').value;
     const { wasm, threads, kernel, initrd, net, cmdline } = await machineParts(cores, ramMib);
@@ -819,8 +907,10 @@ term.onData((s) => {
   } catch (e) {
     setStatus(`the server has no catalog (${e.message})`, true);
   }
+  await loadSecrets();
   await refreshStack();
   refreshKnown();
+  refreshKept();
   checkServices();
   fit.fit();
 })();

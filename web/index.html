@@ -44,7 +44,8 @@
   #params { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; }
   #params[hidden] { display: none; }
   #params input[type=password] { width: 16rem; }
-  subimago-builder { flex: 1; --content: 60rem; }
+  subimago-builder, subimago-secrets { flex: 1; --content: 60rem; }
+  #params button { padding: .2rem .5rem; }
   #bootbar details { flex: 1; min-width: 0; }
   #bootbar details > div { display: flex; flex-wrap: wrap; gap: .6rem 1rem; padding-top: .6rem; }
   select { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; font: 12px ui-monospace, monospace; }
@@ -82,6 +83,7 @@
     <button id="tab-machine" role="tab" aria-selected="true">Machine</button>
     <button id="tab-catalog" role="tab" aria-selected="false">Catalog</button>
     <button id="tab-builder" role="tab" aria-selected="false">New layer</button>
+    <button id="tab-secrets" role="tab" aria-selected="false">Secrets</button>
   </nav>
   <button id="stop" class="secondary" disabled>Stop</button>
   <button id="commit" class="secondary" disabled title="Save what the guest changed on disk as a new layer">Commit layer</button>
@@ -142,6 +144,9 @@
     </div>
     <div id="view-builder" class="view">
       <subimago-builder id="maker"></subimago-builder>
+    </div>
+    <div id="view-secrets" class="view">
+      <subimago-secrets id="secrets"></subimago-secrets>
     </div>
   </div>
 </main>
