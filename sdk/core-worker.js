@@ -1,5 +1,5 @@
 // One core of a machine whose cores run at once: started by cores.js, ends when its parent Worker does.
-import { TAIL_CALLS } from './machine.js';
+import { TAIL_CALLS } from './emulator.js';
 
 onmessage = async ({ data: { module, memory, h, stack, tls, jit } }) => {
   const x = (await WebAssembly.instantiate(module, { env: { memory } })).exports;

@@ -5,7 +5,9 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 
 const root = new URL('..', import.meta.url).pathname;
@@ -26,7 +28,7 @@ try { ({ JSDOM } = await import('jsdom')); } catch { /* optional */ }
 let storage = false; // IndexedDB, which jsdom lacks. Without it the page keeps nothing, and the rest must work the same
 try { await import('fake-indexeddb/auto'); storage = true; } catch { /* optional */ }
 const fetched = []; // every URL the page asked for
-const ready = JSDOM && existsSync(`${linux}base.digest`) && existsSync(`${root}web/subimago.wasm`);
+const ready = JSDOM && existsSync(`${linux}base.digest`) && existsSync(`${root}sdk/subimago.wasm`);
 
 let server, storeDir, base, panel, catalog, $, workers;
 const rows = () => [...catalog.shadowRoot.querySelectorAll('tr.item')].map((r) => r.querySelector('td.name').textContent);
@@ -45,7 +47,10 @@ before(async () => {
   if (!ready) return;
   storeDir = mkdtempSync(`${tmpdir()}/subimago-page-`);
   cpSync(`${linux}store`, storeDir, { recursive: true });
-  const port = 20000 + Math.floor(Math.random() * 20000);
+  const free = createServer().listen(0, '127.0.0.1');
+  await once(free, 'listening');
+  const { port } = free.address();
+  await new Promise((r) => free.close(r));
   server = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: storeDir }, stdio: 'ignore' });
   base = `http://127.0.0.1:${port}`;
   await wait(() => fetch(`${base}/layers`).then((r) => r.ok, () => false), 'server');
@@ -56,7 +61,9 @@ before(async () => {
   Object.assign(globalThis, { document: w.document, customElements: w.customElements, HTMLElement: w.HTMLElement, CustomEvent: w.CustomEvent, localStorage: w.localStorage, location: w.location, requestAnimationFrame: (f) => setTimeout(f, 0) });
   Object.defineProperty(globalThis, 'navigator', { value: w.navigator, configurable: true });
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (u, o) => { fetched.push(String(u)); return realFetch(new URL(u, `${base}/`), o); };
+  // The SDK finds its wasm next to itself, which is on disk here and under /sdk/ in a browser.
+  const served = (u) => new URL(String(u).replace(new URL('../sdk/', import.meta.url).href, `${base}/sdk/`), `${base}/`);
+  globalThis.fetch = (u, o) => { fetched.push(String(u)); return realFetch(served(u), o); };
   workers = [];
   globalThis.Worker = class { constructor() { this.sent = []; workers.push(this); } postMessage(m) { this.sent.push(m); } terminate() {} };
   globalThis.Terminal = class { loadAddon() {} open() {} reset() {} write() {} writeln() {} onData() {} focus() {} };
@@ -70,10 +77,17 @@ before(async () => {
   catalog = $('catalog');
 });
 
-after(() => server?.kill());
+after(async () => {
+  if (server && server.exitCode === null) {
+    const ended = once(server, 'exit');
+    server.kill();
+    await ended;
+  }
+  if (storeDir) rmSync(storeDir, { recursive: true }); // a copy of the whole store
+});
 
 test('the page says whether there is a relay', async (t) => {
-  if (!ready) return t.skip('needs jsdom, `make layer` and a built web/subimago.wasm');
+  if (!ready) return t.skip('needs jsdom, `make layer` and a built sdk/subimago.wasm');
   const state = () => $('relaystate').textContent;
   await wait(() => state() === 'network off', () => `no relay behind this server: ${state()}`);
   const set = (url) => { $('relay').value = url; $('relay').onchange(); };
@@ -84,7 +98,7 @@ test('the page says whether there is a relay', async (t) => {
 });
 
 test('the performance sidebar shows what goes through the relay', async (t) => {
-  if (!ready) return t.skip('needs jsdom, `make layer` and a built web/subimago.wasm');
+  if (!ready) return t.skip('needs jsdom, `make layer` and a built sdk/subimago.wasm');
   const machine = $('machine');
   const names = ['jitEntries', 'jitInstr', 'decodes', 'flushes', 'tlbMisses', 'exceptions', 'interrupts', 'blocksLive', 'blocksCompiled', 'blockCacheBytes', 'p9Requests', 'p9ReadBytes', 'p9WriteBytes', 'p9Waits', 'storeBlobs', 'storeBytes'];
   const sample = (at, received, net = true) => ({ at, instret: at, wasmBytes: 1 << 20, ram: null, jit: null, time: { run: at, compile: 0, fetch: 0, idle: 0, other: 0 }, stats: Object.fromEntries(names.map((k) => [k, 0])), fetches: { chunks: 0, bytes: 0, ms: 0, recent: [] },
@@ -102,7 +116,7 @@ test('the performance sidebar shows what goes through the relay', async (t) => {
 });
 
 test('the stack is validated and shown before anything boots', async (t) => {
-  if (!ready) return t.skip('needs jsdom, `make layer` and a built web/subimago.wasm');
+  if (!ready) return t.skip('needs jsdom, `make layer` and a built sdk/subimago.wasm');
   await settled(1);
   const [b] = panel.stack;
   assert.deepEqual([b.role, b.usable, b.status], ['base', true, 'ok']);
@@ -424,7 +438,7 @@ test('a saved secret fills in by name, without being shown', async (t) => {
 
 test('a cached layer is read from this browser, and a damaged copy is not used', async (t) => {
   if (!ready || !storage) return t.skip('needs jsdom, fake-indexeddb and `make layer`');
-  const { keptLayers, keptBlobs, keepLayers, dropLayers } = await import('../web/local.js');
+  const { keptLayers, keptBlobs, keepLayers, dropLayers } = await import('../sdk/local.js');
   const root = panel.stack[0].digest;
   const shared = await put('in both layers'), alone = await put('in one layer');
   const on = sha(`subimago-stack 1\n${root}\n`);
@@ -550,7 +564,7 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.equal(start.fs.base, panel.stack[0].digest);
   assert.deepEqual(start.fs.layers, [panel.stack[1].digest]);
   assert.equal(start.fs.blobs.length, 2, 'manifests only: data streams later');
-  assert.equal(start.fs.storeUrl, 'blob/');
+  assert.equal(start.fs.storeUrl, `${base}/`, 'absolute: the worker is not where the page is');
   assert.deepEqual([start.ramMib, start.cores, start.fs.spaceMib], [512, 1, 1024], 'as set below, and one core');
   assert.equal(localStorage.getItem('subimago.ram'), '512', 'remembered');
   assert.equal(new Set(start.fs.ahead.map((c) => c.digest)).size, start.fs.ahead.length);

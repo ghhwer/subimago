@@ -1,9 +1,9 @@
 /target
 /image/build
 /image/cache
-web/subimago.wasm
-web/subimago64.wasm
-web/subimago-mt.wasm
+sdk/subimago.wasm
+sdk/subimago64.wasm
+sdk/subimago-mt.wasm
 node_modules
 package-lock.json
 recipes/*.tgz

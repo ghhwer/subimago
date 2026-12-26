@@ -6,7 +6,7 @@ import net from 'node:net';
 import dgram from 'node:dgram';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { RelayClient, readAll } from '../web/relay-client.js';
+import { RelayClient, readAll } from '../sdk/relay-client.js';
 
 const BIN = new URL('../target/debug/subimago-relay', import.meta.url).pathname;
 const procs = [];

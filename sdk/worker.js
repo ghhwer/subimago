@@ -1,8 +1,10 @@
 // Runs the machine off the main thread, in slices, so the page stays responsive.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory: cores run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
+// Started by Machine (machine.js), which speaks this protocol. URLs in it are absolute: here, a relative one would not mean what it does in the page.
+//
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory: cores run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, storeUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data}
 // worker -> main: {type:'output', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'commit-failed', message} | {type:'error', message}
-import { Subimago, TICKS_PER_MS } from './machine.js';
+import { Subimago, TICKS_PER_MS } from './emulator.js';
 import { NetBridge } from './net.js';
 import { loadShared, startCores } from './cores.js';
 import { batches, downloadAhead } from './transfer.js';
@@ -125,7 +127,7 @@ async function loadAhead(chunks) {
     fetches.chunks++;
     fetches.ahead++;
   };
-  await downloadAhead({ url: 'blobs/get', chunks, wanted: (d) => !baseline.has(d), store });
+  await downloadAhead({ url: `${storeUrl}blobs/get`, chunks, wanted: (d) => !baseline.has(d), store });
 }
 
 async function loop() {
@@ -150,7 +152,7 @@ async function loop() {
         if (baseline.has(d)) return;
         try {
           const began = performance.now();
-          const res = await fetch(storeUrl + d);
+          const res = await fetch(`${storeUrl}blob/${d}`);
           if (!res.ok) throw new Error(String(res.status));
           const bytes = new Uint8Array(await res.arrayBuffer());
           if (sm.putBlob(bytes) !== d) throw new Error('digest mismatch');
@@ -202,8 +204,8 @@ onmessage = async (e) => {
       const cores = m.cores ?? 1;
       sm = (shared?.sm ?? await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, firmware: true, fastForward: false, cores });
       if (shared) slice = SLICE * cores; // counted over all of them
-      // Compile hot blocks to wasm (see crates/core/src/jit.rs). `?nojit` on the page URL turns it off.
-      let jitWhy = m.nojit ? 'off (?nojit)' : null;
+      // Compile hot blocks to wasm (see crates/core/src/jit.rs). `nojit` turns it off.
+      let jitWhy = m.nojit ? 'off' : null;
       if (!m.nojit) {
         // With threads each core compiles for itself.
         try { if (shared) jit = { installed: 0, bytes: 0, installMs: 0 }; else if (sm.enableJit()) jit = sm.jit; } catch (e) { console.warn('JIT unavailable:', e); jitWhy = `unavailable: ${e.message ?? e}`; }

@@ -3,11 +3,11 @@
 //   node scripts/bench.mjs [--build NAME=FILE.wasm[@IMAGES]]... [--only SUBSTRING[,SUBSTRING]] [--runs N] [--threshold HITS] [--region BLOCKS] [--nojit] [--stats]
 //
 // Give several --build options to compare them: runs alternate between the builds, and the table
-// shows each case's median seconds. Without one it measures web/subimago.wasm (`make web`).
+// shows each case's median seconds. Without one it measures sdk/subimago.wasm (`make web`).
 // IMAGES is the directory with that build's kernel and layers; image/cache/linux if left out.
 // Needs `make linux layer`, plus the layers from recipes/ (`make bench` builds those).
 import { existsSync, readFileSync } from 'node:fs';
-import { Subimago } from '../web/machine.js';
+import { Subimago } from '../sdk/emulator.js';
 
 const root = new URL('..', import.meta.url).pathname;
 
@@ -56,7 +56,7 @@ while (args.length) {
   else if (a === '--stats') showStats = true;
   else throw new Error(`unknown option ${a}`);
 }
-if (!builds.length) builds.push({ name: 'web', file: `${root}web/subimago.wasm`, images: `${root}image/cache/linux/` });
+if (!builds.length) builds.push({ name: 'web', file: `${root}sdk/subimago.wasm`, images: `${root}image/cache/linux/` });
 
 const read = (p) => readFileSync(p);
 const digestFile = (images, name) => `${images}${name === 'alpine' ? 'base' : name === 'pykernels' ? 'python' : name}.digest`;

@@ -8,8 +8,7 @@
 //                    kept (the layers this browser has a copy of, see local.js), caching ({done, total} while one is made)
 // Events (bubbling): layer-delete {digest}, refresh-known, prune, cache-add {digest}, cache-remove {digest}, cache-cancel, cache-clear
 
-import { parseManifest, mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode, dependencyTree } from './layers.js';
-import { keptBytes } from './local.js';
+import { parseManifest, mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode, dependencyTree, keptBytes } from '../sdk/index.js';
 import { Panel, h, nest, needs, colorOf, short } from './ui.js';
 
 class CatalogPanel extends Panel {

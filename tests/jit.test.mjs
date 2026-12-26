@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { Subimago } from '../web/machine.js';
+import { Subimago } from '../sdk/emulator.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const L = `${root}image/cache/linux/`;

@@ -2,7 +2,7 @@
 
 A sandboxed page can't open sockets, but it can `fetch()`. The relay turns
 HTTP requests into TCP streams. Reference server: `crates/relay`. Reference
-client: `web/relay-client.js`. In production the server is a service you point
+client: `sdk/relay-client.js`. In production the server is a service you point
 the page at; the dev instance is just `cargo run -p subimago-relay`.
 
 For local use, `make serve` puts the relay behind the dev web server, which forwards
@@ -63,7 +63,7 @@ bytes when the exchange carrying them returns.
 ## The gateway speaks it too
 
 The in-wasm gateway has no sockets. It emits these frames to its host and takes them
-back (`web/net.js` maps them onto the relay client; `crates/cli/src/net.rs` onto native
+back (`sdk/net.js` maps them onto the relay client; `crates/cli/src/net.rs` onto native
 sockets). There `WINDOW` also flows towards the gateway, as the host's acknowledgement
 of bytes written.
 

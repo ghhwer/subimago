@@ -191,7 +191,8 @@ count. For full coverage run `make programs linux layer` first, and
 | `crates/cli` | native runner and layer builder |
 | `crates/net` | the guest's gateway (DHCP, DNS, TCP) and the relay wire format |
 | `crates/relay` | network relay service |
-| `web/` | the page, its Worker and the JavaScript wrapper |
+| `sdk/` | the JavaScript SDK: machines in a Worker, the layer store client, the emulator's wrapper and wasm modules |
+| `web/` | the page, which is built on the SDK |
 | `scripts/` | guest image builds and the dev server |
 | `tests/` | bare-metal programs and Node tests |
 

@@ -109,7 +109,7 @@ interprets decoded blocks and enters compiled code where there is some.
 - **32- and 64-bit builds.** The same source builds for `wasm32` and `wasm64` (memory64, a tier-3 Rust target: `make web` needs
   the `rust-src` component and skips it with a note otherwise). The wasm64 build lets guest RAM reach 2 GiB and more; it pays
   for explicit bounds checks. Every integer crossing the JS boundary is 64-bit in both builds, so JS sees one ABI (BigInt);
-  `web/machine.js` adapts it to numbers. Firefox copies the whole of a 64-bit memory whenever it grows, so that build's allocator
+  `sdk/emulator.js` adapts it to numbers. Firefox copies the whole of a 64-bit memory whenever it grows, so that build's allocator
   (`crates/web/src/grow.rs`) grows it 128 MiB at a time.
 
 Guest workloads are measured with `make bench` (`scripts/bench.mjs`). Node 25, wasm32, seconds:

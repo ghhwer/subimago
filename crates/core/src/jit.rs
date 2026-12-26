@@ -3,7 +3,7 @@
 //! WebAssembly cannot patch its own code, so the emulator never executes generated code itself. It
 //! *writes* a small wasm module for a hot region into an outbox; the host (JS) compiles it between
 //! `run()` slices and stores the function in the emulator's exported function table. From then on
-//! the dispatcher calls it through a function pointer (web/machine.js).
+//! the dispatcher calls it through a function pointer (sdk/emulator.js).
 //!
 //! A region is the hot block plus what its direct branches lead to on the same page, turned into
 //! structured control flow over the dominator tree: loops are wasm loops, forward branches wasm

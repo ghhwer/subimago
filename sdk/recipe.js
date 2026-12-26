@@ -34,26 +34,23 @@ export const plain = (line) => line.replace(/\x1b8/g, '\r') // apk goes back to 
   .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[7=>]/g, '').split('\r').filter(Boolean).at(-1) ?? '';
 
 /**
- * Boot `start` (the worker's start message) and run `commands` in order; the first that fails ends it.
+ * Run `commands` in order in a `machine` that was just booted, and stop it; the first that fails ends it.
  * `log(line)` gets what happens. Returns the committed layer, { digest, blobs }; digest is null if nothing changed.
  */
-export async function runCommands({ start, transfer = [], commands, log, signal }) {
-  const worker = new Worker('worker.js', { type: 'module' });
+export async function runCommands(machine, commands, { log = () => {}, signal } = {}) {
   const dec = new TextDecoder();
   let text = '', wake = null, failure = null, committed = null;
   const poke = () => { wake?.(); wake = null; };
   const fail = (message) => { failure ??= new Error(message); poke(); };
-  worker.onerror = (e) => fail(e.message || 'the worker failed');
-  worker.onmessage = ({ data: m }) => {
-    if (m.type === 'output') { text += dec.decode(m.data, { stream: true }); poke(); }
-    else if (m.type === 'commit') { committed = m; poke(); }
-    else if (m.type === 'commit-failed' || m.type === 'error') fail(m.message);
-    else if (m.type === 'exit') fail(m.reboot ? 'the machine rebooted' : `the machine powered off (status ${m.code})`);
-  };
+  machine.on('output', (m) => { text += dec.decode(m.data, { stream: true }); poke(); });
+  machine.on('commit', (m) => { committed = m; poke(); });
+  machine.on('commit-failed', (m) => fail(m.message));
+  machine.on('error', (m) => fail(m.message));
+  machine.on('exit', (m) => fail(m.reboot ? 'the machine rebooted' : `the machine powered off (status ${m.code})`));
   const cancel = () => fail('cancelled');
   signal?.addEventListener('abort', cancel);
   if (signal?.aborted) cancel();
-  /** Wait until `ready()` returns something, looking again whenever the worker says anything. */
+  /** Wait until `ready()` returns something, looking again whenever the machine says anything. */
   const until = async (ready) => {
     for (;;) {
       if (failure) throw failure;
@@ -63,8 +60,7 @@ export async function runCommands({ start, transfer = [], commands, log, signal 
     }
   };
   const command = async (input, echo) => {
-    const data = enc.encode(`${input}\necho "${DONE}$?"\n`);
-    worker.postMessage({ type: 'input', data }, [data.buffer]);
+    machine.write(`${input}\necho "${DONE}$?"\n`);
     return until(() => {
       for (let end; (end = text.indexOf('\n')) >= 0; ) {
         const line = text.slice(0, end);
@@ -79,7 +75,6 @@ export async function runCommands({ start, transfer = [], commands, log, signal 
   };
   try {
     log('booting a machine to build in…');
-    worker.postMessage(start, transfer);
     await until(() => (text.includes('\x1b[6n') ? true : undefined)); // the shell asks where the cursor is: a prompt
     text = '';
     await command('stty -echo; PS1=; PS2=', false); // so that the console carries only what the commands print
@@ -91,11 +86,11 @@ export async function runCommands({ start, transfer = [], commands, log, signal 
     // The guest caches writes: flush before reading its changes.
     if (await command('sync', false) !== 0) throw new Error('sync failed');
     log('saving what changed…');
-    worker.postMessage({ type: 'commit', known: [] });
+    machine.commit().catch(() => {}); // the listeners above hear how it went
     const { digest, blobs } = await until(() => committed ?? undefined);
     return { digest, blobs };
   } finally {
     signal?.removeEventListener('abort', cancel);
-    worker.terminate();
+    machine.stop();
   }
 }

@@ -62,9 +62,9 @@ export async function each(items, n, work) {
 
 /**
  * Upload the layer `digest`, whose manifest is one of `blobs`. `missing(digests)` says which the store lacks;
- * `progress(done, total)` is called with bytes. What arrived stays, so trying again sends only the rest.
+ * `progress(done, total)` is called with bytes. What arrived stays, so trying again sends only the rest. `url`: where the store is.
  */
-export async function uploadLayer({ digest, blobs, missing, progress = () => {}, signal }) {
+export async function uploadLayer({ url = '', digest, blobs, missing, progress = () => {}, signal }) {
   const chunks = blobs.filter((b) => b.digest !== digest), manifest = blobs.find((b) => b.digest === digest);
   let done = 0, total = 0;
   // Asked again afterwards: the store may have dropped, as unused, something it had at first.
@@ -78,15 +78,15 @@ export async function uploadLayer({ digest, blobs, missing, progress = () => {},
     progress(done, total);
     const sent = (list) => { done += list.reduce((n, b) => n + b.bytes.length, 0); progress(done, total); };
     try {
-      await each(batches(rest), AT_ONCE, async (list) => { await send('blobs', 'POST', packBlobs(list), signal); sent(list); });
+      await each(batches(rest), AT_ONCE, async (list) => { await send(`${url}blobs`, 'POST', packBlobs(list), signal); sent(list); });
     } catch (e) {
       if (e.status !== 404) throw e;
       // A store that only takes one blob at a time.
-      await each(rest, 6, async (b) => { await send(`blob/${b.digest}`, 'PUT', b.bytes, signal); sent([b]); });
+      await each(rest, 6, async (b) => { await send(`${url}blob/${b.digest}`, 'PUT', b.bytes, signal); sent([b]); });
     }
   }
   // The manifest last: the store never holds a layer whose data is not there yet.
-  await send(`blob/${digest}`, 'PUT', manifest.bytes, signal);
+  await send(`${url}blob/${digest}`, 'PUT', manifest.bytes, signal);
 }
 
 /** Blobs by digest, many to a request: their bytes, without those the store left out. Not verified. */
