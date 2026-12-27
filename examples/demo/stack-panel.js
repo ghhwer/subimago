@@ -5,9 +5,9 @@
 // Set from outside:  stack (bottom→top, index 0 is the base), bases ([{ id, name, digest }]), known (the
 //                    store listing), kept (digests of the layers this browser has a copy of), notice
 // Events (bubbling): layer-use {digest}, layer-add {digest}, layer-remove {digest}, verify-data,
-//                    refresh-known, retry-upload
+//                    refresh-known
 
-import { fmtBytes, dependencyTree } from '../sdk/index.js';
+import { fmtBytes, dependencyTree } from '../../sdk/index.js';
 import { Panel, h, nest, needs, named, colorOf, short } from './ui.js';
 
 class StackPanel extends Panel {
@@ -44,17 +44,16 @@ class StackPanel extends Panel {
         isBase && h('span', { class: 'chip lock' }, '🔒 base · protected'),
         base ? h('b', {}, base.name) : named(k),
         needs(k?.params),
-        !isBase && l?.role === 'session' && h('span', { class: 'chip' }, 'committed'),
         at >= 0 && h('span', { class: 'chip ok' }, `in stack: ${at}`),
         this.#kept.has(digest) && h('span', { class: 'chip', title: 'this browser has a copy, so booting does not download it' }, 'cached'),
         l && !l.usable && h('span', { class: 'chip err' }, l.status),
         !l && k?.corrupt && h('span', { class: 'chip err' }, 'corrupt'),
-        l?.builtOn === false && h('span', { class: 'chip err', title: 'it was committed on a different stack than the one below it here' }, 'incompatible'),
+        l?.builtOn === false && h('span', { class: 'chip err', title: 'it was made on a different stack than the one below it here' }, 'incompatible'),
         h('span', { class: 'grow' }),
         action),
       h('div', { class: 'mono', title: digest }, short(digest) + '…'),
       h('div', { class: 'dim' }, k ? `${k.entries} entries` : l?.entries ? `${l.entries} entries` : '',
-        l?.bytes ? ` · ${fmtBytes(l.bytes)}` : '', k?.mtime ? ` · saved ${new Date(k.mtime * 1000).toLocaleString()}` : '', l?.pending ? ' · not uploaded' : ''),
+        l?.bytes ? ` · ${fmtBytes(l.bytes)}` : '', k?.mtime ? ` · saved ${new Date(k.mtime * 1000).toLocaleString()}` : ''),
       l && !l.usable && h('div', { class: 'err' }, l.detail || l.status));
   }
 
@@ -66,7 +65,7 @@ class StackPanel extends Panel {
     const top = this.#stack.at(-1)?.digest;
     const inStack = (d) => this.#stack.some((l) => l.digest === d);
     const { roots, children } = dependencyTree(this.#known);
-    // A base, or a layer that was committed on something, can be booted: picking it brings what is under it.
+    // A base, or a layer that was made on something, can be booted: picking it brings what is under it.
     // A layer that records no dependency goes on top of whatever is picked.
     const card = (k) => this.#card(k.digest, k.base || k.builtOn
       ? (top === k.digest ? h('span', { class: 'chip ok' }, 'selected') : !k.corrupt && this.#button('select', 'layer-use', k.digest, 'boot this, with everything it was built on'))
@@ -82,7 +81,7 @@ class StackPanel extends Panel {
     return [
       bad ? h('div', { class: 'notice error' }, `Layer ${this.#stack.indexOf(bad)} (${short(bad.digest)}) is ${bad.status}. Nothing above it can be used: select another layer.`)
         : misfit ? h('div', { class: 'notice error' }, `Layer ${this.#stack.indexOf(misfit)} (${short(misfit.digest)}) was built on a different stack. Select another layer.`)
-          : this.#stack.length ? null : h('div', { class: 'dim' }, 'No base layer found. Run `make layer`.'),
+          : this.#stack.length ? null : h('div', { class: 'dim' }, 'The server has no base layer: `subimago setup` gets them.'),
       group('Choose what to boot', nest(bases, children, card)),
       group('Extra layers', nest(loose, children, card)),
       group('In the stack, but not in the store', unlisted.map((l) => this.#card(l.digest, this.#button('remove', 'layer-remove', l.digest, 'take it off the stack')))),

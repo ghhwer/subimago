@@ -40,8 +40,7 @@ flowchart BT
 
 Here `tools` has Python too, and `node` stands on its own.
 
-**What a machine changes is gone when it stops**, unless you save it as a new layer (`subimago run --commit`, or *Commit layer* in the
-page). Layers themselves are never written to, so any number of machines can use the same one.
+**What a machine changes is gone when it stops**, unless you save it as a new layer (`subimago run --commit`). Layers themselves are never written to, so any number of machines can use the same one.
 
 **A layer can need a value**, such as a key. Whoever runs the layer gives it, and it is never in the layer: see
 [layers that need a key](../README.md#layers-that-need-a-key).

@@ -1,4 +1,4 @@
-// Drives the real page code (web/main.js + its panels) against the real dev store server, in jsdom.
+// Drives the demo app (examples/demo) against the real subimago-server, in jsdom.
 // Optional: needs `npm i jsdom fake-indexeddb` somewhere resolvable and `make layer`; skips otherwise. The worker and xterm
 // are stubbed; everything else (wasm validator, fetch, hashing, DOM) is real.
 import { test, before, after } from 'node:test';
@@ -6,10 +6,10 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fakeAgent } from './fake-agent.mjs';
+import { startServer } from './start-server.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
 const linux = `${root}image/cache/linux/`;
@@ -31,7 +31,7 @@ try { await import('fake-indexeddb/auto'); storage = true; } catch { /* optional
 const fetched = []; // every URL the page asked for
 const ready = JSDOM && existsSync(`${linux}store/names/alpine.digest`) && existsSync(`${root}sdk/subimago.wasm`);
 
-let server, storeDir, base, panel, listing, $, workers;
+let server, demo, storeDir, base, page, panel, listing, $, workers;
 const rows = () => [...listing.shadowRoot.querySelectorAll('tr.item')].map((r) => r.querySelector('td.name').textContent);
 const click = (el) => el.dispatchEvent(new panel.ownerDocument.defaultView.MouseEvent('click', { bubbles: true }));
 const tab = (name) => click([...listing.shadowRoot.querySelectorAll('nav button')].find((b) => b.textContent === name));
@@ -39,7 +39,7 @@ const active = (id) => $(id).classList.contains('active');
 const cards = () => [...panel.shadowRoot.querySelectorAll('.card.in-stack')];
 const card = (el, d) => el.shadowRoot.querySelector(`.card[data-digest="${d}"]`);
 const button = (el, label) => [...el.querySelectorAll('button')].find((b) => b.textContent === label);
-const put = (data) => fetch(`${base}/blob/${sha(data)}`, { method: 'PUT', body: data }).then((r) => assert.ok(r.ok, String(r.status))).then(() => sha(data));
+const put = async (data) => { writeFileSync(`${storeDir}/${sha(data)}`, data); return sha(data); };
 const manifest = (...lines) => `subimago-layer 1\nbuilt_on -\nsealed 0\n${lines.join('\n')}\n`;
 const add = (d) => panel.dispatchEvent(new CustomEvent('layer-add', { detail: { digest: d }, bubbles: true }));
 const settled = (n) => wait(() => panel.stack.length === n, `${n} layers`);
@@ -49,22 +49,20 @@ before(async () => {
   storeDir = mkdtempSync(`${tmpdir()}/subimago-page-`);
   cpSync(`${linux}store`, storeDir, { recursive: true });
   for (const f of readdirSync(`${storeDir}/names`)) if (!['alpine.digest', 'hello.digest'].includes(f)) rmSync(`${storeDir}/names/${f}`); // yours are not the tests'
-  const free = createServer().listen(0, '127.0.0.1');
-  await once(free, 'listening');
-  const { port } = free.address();
-  await new Promise((r) => free.close(r));
-  server = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: storeDir }, stdio: 'ignore' });
-  base = `http://127.0.0.1:${port}`;
-  await wait(() => fetch(`${base}/layers`).then((r) => r.ok, () => false), 'server');
+  server = await startServer('--kernels', linux, '--store', storeDir, '--token', 't0k');
+  base = server.url;
+  // The app comes from another address than the layers.
+  demo = spawn('python3', ['-I', `${root}examples/demo/serve.py`, '0', `${base}/`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  page = await new Promise((resolve) => demo.stdout.on('data', (d) => resolve(/(http:\/\/\S+)\//.exec(d)[1])));
 
-  const html = readFileSync(`${root}web/index.html`, 'utf8');
-  const dom = new JSDOM(html, { url: `${base}/`, pretendToBeVisual: true });
+  const html = readFileSync(`${root}examples/demo/index.html`, 'utf8');
+  const dom = new JSDOM(html, { url: `${page}/`, pretendToBeVisual: true });
   const w = dom.window;
   Object.assign(globalThis, { document: w.document, customElements: w.customElements, HTMLElement: w.HTMLElement, CustomEvent: w.CustomEvent, localStorage: w.localStorage, location: w.location, requestAnimationFrame: (f) => setTimeout(f, 0) });
   Object.defineProperty(globalThis, 'navigator', { value: w.navigator, configurable: true });
   const realFetch = globalThis.fetch;
   // The SDK finds its wasm next to itself, which is on disk here and under /sdk/ in a browser.
-  const served = (u) => new URL(String(u).replace(new URL('../sdk/', import.meta.url).href, `${base}/sdk/`), `${base}/`);
+  const served = (u) => new URL(String(u).replace(new URL('../sdk/', import.meta.url).href, `${page}/sdk/`), `${page}/`);
   globalThis.fetch = (u, o) => { fetched.push(String(u)); return realFetch(served(u), o); };
   workers = [];
   globalThis.Worker = class { constructor() { this.sent = []; workers.push(this); } postMessage(m) { this.sent.push(m); } terminate() {} };
@@ -72,31 +70,31 @@ before(async () => {
   globalThis.FitAddon = { FitAddon: class { fit() {} } };
   globalThis.addEventListener = () => {};
   globalThis.confirm = () => true;
-  globalThis.setInterval = () => 0; // the page re-checks the relay forever, which would keep node running
+  globalThis.setInterval = () => 0; // the page re-checks the server forever, which would keep node running
   $ = (id) => w.document.getElementById(id);
-  await import('../web/main.js');
+  await import('../examples/demo/main.js');
   panel = $('picker'); // the stack being put together; its events are what the tests send
   listing = $('layers');
 });
 
 after(async () => {
-  if (server && server.exitCode === null) {
-    const ended = once(server, 'exit');
-    server.kill();
-    await ended;
-  }
+  await server?.stop();
+  if (demo) { const ended = once(demo, 'exit'); demo.kill(); await ended; }
   if (storeDir) rmSync(storeDir, { recursive: true }); // a copy of the whole store
 });
 
-test('the page says whether there is a relay', async (t) => {
+test('the network is on unless the user turns it off, and the page says whether there is one', async (t) => {
   if (!ready) return t.skip('needs jsdom, `make layer` and a built sdk/subimago.wasm');
-  const state = () => $('relaystate').textContent;
-  await wait(() => state() === 'network off', () => `no relay behind this server: ${state()}`);
-  const set = (url) => { $('relay').value = url; $('relay').onchange(); };
-  set('http://127.0.0.1:1');
-  await wait(() => state() === 'relay unreachable', () => state());
-  set('');
-  await wait(() => state() === 'network off', () => state());
+  const says = (text) => wait(() => $('networkstate').textContent === text, () => `${text}, not ${$('networkstate').textContent}`);
+  assert.equal($('network').checked, true);
+  await says('token refused'); // the server wants one
+  const turn = (on) => { $('network').checked = on; $('network').onchange(); };
+  turn(false);
+  await says('off');
+  assert.equal(localStorage.getItem('subimago.network'), 'off', 'remembered');
+  $('token').value = 't0k';
+  turn(true);
+  await says('up');
 });
 
 test('the performance sidebar shows what goes through the relay', async (t) => {
@@ -113,7 +111,7 @@ test('the performance sidebar shows what goes through the relay', async (t) => {
   machine.reset();
   machine.push(sample(0, 0, false));
   machine.push(sample(500, 0, false));
-  assert.match(text(), /booted without a relay/);
+  assert.match(text(), /booted without one/);
   machine.reset();
 });
 
@@ -146,21 +144,6 @@ test('browse: directories, search, and a verified file preview', async (t) => {
   assert.ok(rows().some((r) => r === 'bin/busybox'), `search finds full paths: ${rows().slice(0, 5)}`);
 });
 
-test('data no layer uses is shown in the Layers view and cleaned up on request', async (t) => {
-  if (!ready) return t.skip();
-  const d = sha('left behind');
-  writeFileSync(`${storeDir}/${d}`, 'left behind');
-  utimesSync(`${storeDir}/${d}`, 1e9, 1e9);
-  click($('tab-layers'));
-  tab('Layers');
-  const prune = await wait(() => listing.shadowRoot.querySelector('#prune'), 'the offer to clean up');
-  assert.match(listing.shadowRoot.textContent, /blobs \(.*\) belong to no layer/);
-  click(prune);
-  await wait(() => !existsSync(`${storeDir}/${d}`), 'removed');
-  await wait(() => !listing.shadowRoot.querySelector('#prune'), 'nothing left to offer');
-  assert.ok(panel.stack.every((l) => l.usable));
-});
-
 test('picking another stack while one is being checked never mixes the two up', async (t) => {
   if (!ready) return t.skip();
   await settled(1);
@@ -172,7 +155,7 @@ test('picking another stack while one is being checked never mixes the two up', 
   remove();
   await settled(1);
   const fast = globalThis.fetch, seen = new Set();
-  globalThis.fetch = async (u, o) => { if (String(u).startsWith('blob/')) await new Promise((r) => setTimeout(r, 300)); return fast(u, o); };
+  globalThis.fetch = async (u, o) => { if (String(u).startsWith(`${base}/blob/`)) await new Promise((r) => setTimeout(r, 300)); return fast(u, o); };
   let watch = setTimeout(function look() { panel.stack.forEach((x) => seen.add(x.status)); watch = setTimeout(look, 2); }, 0);
   try {
     remove(); // not in it, but the stack is checked again
@@ -243,25 +226,6 @@ test('"browse this layer" shows the layer\'s own diff, including files under unl
   click($('tab-machine'));
 });
 
-test('the Layers view deletes unused layers and protects the base', async (t) => {
-  if (!ready) return t.skip();
-  const a = await put(manifest('D zz-a 755 0 0 0'));
-  const b = await put(manifest('D zz-b 755 0 0 0'));
-  add(a);
-  await settled(3);
-  tab('Layers');
-  const del = (d) => button(card(listing, d), 'delete');
-  await wait(() => card(listing, b), 'store listing');
-  const baseDigest = panel.stack[0].digest;
-  assert.match(card(listing, baseDigest).textContent, /base · protected/);
-  assert.equal(del(baseDigest), undefined, 'no delete button on the base');
-  assert.equal(del(a).disabled, false, 'what is picked for the next machine does not tie the Layers view down');
-  click(del(b));
-  await wait(() => !existsSync(`${storeDir}/${b}`) && !card(listing, b), 'deleted');
-  panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: a }, bubbles: true }));
-  await settled(2);
-});
-
 test('a base is picked from the tree, and no base goes on top of another', async (t) => {
   if (!ready || !existsSync(`${linux}store/names/hello.digest`)) return t.skip('needs `make layer`');
   const alpine = panel.stack.map((l) => l.digest);
@@ -271,7 +235,6 @@ test('a base is picked from the tree, and no base goes on top of another', async
   assert.deepEqual([panel.stack.length, panel.stack[0].usable], [1, true]);
   add(alpine[0]);
   await wait(() => /pick it as the base/.test($('status').textContent), 'a base does not go on top of another');
-  assert.equal((await fetch(`${base}/layers/${hello}`, { method: 'DELETE' })).status, 403);
   click(button(card(panel, alpine[0]), 'select'));
   await wait(() => panel.stack[0]?.digest === alpine[0], 'back to alpine');
   for (const d of alpine.slice(1)) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
@@ -279,13 +242,14 @@ test('a base is picked from the tree, and no base goes on top of another', async
 
 test('one health indicator, and layers that bring their dependencies with them', async (t) => {
   if (!ready) return t.skip();
-  await wait(() => $('healthsummary').textContent === 'services ok', () => $('healthsummary').textContent);
-  $('relay').value = 'http://127.0.0.1:1';
-  $('relay').onchange();
-  await wait(() => $('healthsummary').textContent === 'degraded: relay', () => $('healthsummary').textContent);
-  $('relay').value = '';
-  $('relay').onchange();
-  await wait(() => $('healthsummary').textContent === 'services ok', 'healthy again');
+  const summary = (text) => wait(() => $('healthsummary').textContent === text, () => $('healthsummary').textContent);
+  await summary('services ok');
+  $('token').value = 'wrong';
+  $('token').onchange();
+  await summary('degraded: network');
+  $('token').value = 't0k';
+  $('token').onchange();
+  await summary('services ok');
 
   const root = panel.stack[0].digest, saved = panel.stack.slice(1).map((l) => l.digest);
   const clear = async () => { for (const l of panel.stack.slice(1).reverse()) panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: l.digest }, bubbles: true })); await settled(1); };
@@ -306,7 +270,6 @@ test('one health indicator, and layers that bring their dependencies with them',
   click([...state(b).querySelectorAll('button')].find((x) => x.textContent === 'select'));
   await wait(() => panel.stack.length === 3 && panel.stack.every((l) => l.usable && l.builtOn !== false), 'the whole chain');
   assert.deepEqual(panel.stack.map((l) => l.digest), [root, a, b]);
-  assert.equal((await fetch(`${base}/layers/${a}`, { method: 'DELETE' })).status, 409);
   click($('tab-layers'));
   tab('Layers');
   await wait(() => card(listing, b), 'listed');
@@ -332,42 +295,19 @@ test('one health indicator, and layers that bring their dependencies with them',
   for (const d of saved) { add(d); await wait(() => panel.stack.some((l) => l.digest === d), 'restored'); }
 });
 
-test('layers are given names, which every view shows', async (t) => {
+test('names given on the command line show in every view, and nothing here changes the server', async (t) => {
   if (!ready) return t.skip();
   const on = sha(`subimago-stack 1\n${panel.stack[0].digest}\n`);
-  const [first, second] = [await put(`subimago-layer 1\nbuilt_on ${on}\nsealed 0\nD opt/first 755 0 0 0\n`), await put(`subimago-layer 1\nbuilt_on ${on}\nsealed 0\nD opt/second 755 0 0 0\n`)];
-  assert.ok((await fetch(`${base}/names/first`, { method: 'PUT', body: JSON.stringify({ digest: first }) })).ok); // as the command line would
-  const called = async () => new Map((await (await fetch(`${base}/layers`)).json()).flatMap((l) => l.names.map((n) => [n, l.digest])));
-  const of = (p, d) => card(p, d)?.querySelector('b.name')?.textContent;
+  const made = await put(`subimago-layer 1\nbuilt_on ${on}\nsealed 0\nD opt/named 755 0 0 0\n`);
+  writeFileSync(`${storeDir}/names/first.digest`, `${made}\n`); // as the command line does
   click($('tab-layers'));
   click(button(listing.shadowRoot, 'Layers')); // it may be browsing
   assert.match(listing.shadowRoot.querySelector('#how').textContent, /subimago build/);
   click(button(listing.shadowRoot, 'Refresh list'));
-  await wait(() => card(listing, second), 'both in the Layers view');
-  assert.deepEqual([of(listing, first), of(panel, first), of(listing, second)], ['first', 'first', undefined]);
-
-  const ask = async (digest, label, answer) => { globalThis.prompt = (text, old) => { ask.old = old; return answer; }; $('status').textContent = ''; click(button(card(listing, digest), label)); };
-  await ask(second, 'name', ' second ');
-  await wait(() => of(listing, second) === 'second', 'named');
-  await ask(second, 'rename', 'tools');
-  await wait(() => of(listing, second) === 'tools', 'renamed');
-  assert.equal(ask.old, 'second');
-  assert.deepEqual([(await called()).has('second'), (await called()).get('tools')], [false, second]);
-  const yes = globalThis.confirm;
-  globalThis.confirm = () => false;
-  await ask(second, 'rename', 'first');
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal((await called()).get('first'), first, 'a name is not taken from another layer unasked');
-  globalThis.confirm = yes;
-  await ask(second, 'rename', 'first');
-  await wait(() => of(listing, second) === 'first' && !of(listing, first), 'moved');
-  assert.deepEqual([...(await called()).keys()], ['first']);
-  await ask(second, 'rename', '');
-  await wait(() => !of(listing, second), 'removed');
-  await ask(second, 'name', 'alpine');
-  await wait(() => /could not name the layer: a name is/.test($('status').textContent), () => $('status').textContent);
-  for (const d of [second, first]) { click(button(card(listing, d), 'delete')); await wait(() => !card(listing, d), 'deleted'); }
-  assert.equal((await called()).size, 0);
+  await wait(() => card(listing, made), 'listed');
+  for (const p of [listing, panel]) assert.equal(card(p, made).querySelector('b.name').textContent, 'first');
+  assert.deepEqual([...card(listing, made).querySelectorAll('button')].map((b) => b.textContent), ['copy', 'browse stack', 'cache']);
+  click($('tab-machine'));
 });
 
 test('a layer with a key asks for it before boot, and gives it to the worker only', async (t) => {
@@ -394,10 +334,6 @@ test('a layer with a key asks for it before boot, and gives it to the worker onl
   assert.deepEqual(fs.params, { API_KEY: 'sk-page-secret' });
   assert.equal(fs.blobs.length, 3, 'two manifests and the template');
   assert.ok(!JSON.stringify({ ...localStorage }).includes('sk-page-secret'), 'not remembered');
-
-  workers[0].onmessage({ data: { type: 'commit-failed', message: 'commit refused: /etc/app.conf' } });
-  assert.match($('running').shadowRoot.textContent, /commit refused/);
-  assert.deepEqual([$('stop').disabled, $('commit').disabled], [false, false], 'the machine is still running');
 
   click($('stop'));
   workers.length = 0;
@@ -487,15 +423,16 @@ test('a cached layer is read from this browser, and a damaged copy is not used',
   for (const d of all) assert.equal(sha(copies.get(d)), d);
   assert.equal(copies.get(alone).buffer.byteLength, 12, 'without the rest of the reply it came in');
 
-  const asks = async (digest) => { fetched.length = 0; const bytes = await listing.fetchBlob(digest); assert.equal(sha(bytes), digest); return fetched.includes(`blob/${digest}`); };
+  const asks = async (digest) => { fetched.length = 0; const bytes = await listing.fetchBlob(digest); assert.equal(sha(bytes), digest); return fetched.includes(`${base}/blob/${digest}`); };
   assert.equal(await asks(alone), false);
   const db = await new Promise((r) => { const o = indexedDB.open('subimago'); o.onsuccess = () => r(o.result); });
   await new Promise((r) => { const tx = db.transaction('blobs', 'readwrite'); tx.objectStore('blobs').put(new Uint8Array(12), alone); tx.oncomplete = r; });
   db.close();
   assert.equal(await asks(alone), true, 'the store has a good one');
 
-  await keepLayers([root, two]);
-  await assert.rejects(keepLayers([root, one, await make(`F zz-c 644 0 0 0 9 ${sha('not there')}:9`)]), /404/);
+  const from = { url: `${base}/` };
+  await keepLayers([root, two], from);
+  await assert.rejects(keepLayers([root, one, await make(`F zz-c 644 0 0 0 9 ${sha('not there')}:9`)], from), /404/);
   assert.deepEqual((await keptLayers()).filter((l) => !l.complete).length, 1, 'only the one that failed is partial');
   await dropLayers([one]);
   const left = await keptBlobs([one, alone, shared, two]);
@@ -516,7 +453,7 @@ test('before boot the machine is being set up, and the side panels are locked', 
   assert.equal($('machine').hidden, true);
 });
 
-test('boot passes only validated manifests; commit uploads chunks then the manifest, and the layer joins the stack', async (t) => {
+test('boot passes only validated manifests, and asks for a network', async (t) => {
   if (!ready) return t.skip();
   for (const [id, v] of [['ram', '512'], ['disk', '1024']]) { $(id).value = v; $(id).onchange(); }
   click($('boot'));
@@ -526,12 +463,12 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.equal(start.fs.base, panel.stack[0].digest);
   assert.deepEqual(start.fs.layers, [panel.stack[1].digest]);
   assert.equal(start.fs.blobs.length, 2, 'manifests only: data streams later');
-  assert.equal(start.fs.serverUrl, `${base}/`, 'absolute: the worker is not where the page is');
+  assert.equal(start.fs.serverUrl, `${base}/`);
+  assert.deepEqual(start.net, { relayUrl: `${base}/relay`, token: 't0k', allowPrivate: false }, 'this app turns the network on');
   assert.deepEqual([start.ramMib, start.cores, start.fs.spaceMib], [512, 1, 1024], 'as set below, and one core');
   assert.equal(localStorage.getItem('subimago.ram'), '512', 'remembered');
   assert.equal(new Set(start.fs.ahead.map((c) => c.digest)).size, start.fs.ahead.length);
   assert.ok(start.fs.ahead.length > 50 && start.fs.ahead.every((c) => c.len > 0), 'the layers’ data, to load ahead');
-  assert.equal($('commit').disabled, false);
   assert.ok(panel.stack.every((l) => l.running), 'both layers are marked as part of the running guest');
   assert.ok(active('console') && !active('setup'), 'the stack builder gives way to the console');
   assert.equal($('running').stack.length, 2, 'the running stack is shown beside it');
@@ -547,23 +484,13 @@ test('boot passes only validated manifests; commit uploads chunks then the manif
   assert.match(strip(), /root layered 9p/);
   assert.match(strip(), /layer data loaded ahead/);
 
-  // The worker reports a commit: one chunk, one manifest.
-  const chunk = Buffer.from('written by the guest');
-  const m = manifest(`F guest.txt 644 0 0 0 ${chunk.length} ${sha(chunk)}:${chunk.length}`);
-  const digest = sha(m);
-  workers[0].onmessage({ data: { type: 'commit', digest, blobs: [{ digest: sha(chunk), bytes: new Uint8Array(chunk) }, { digest, bytes: new Uint8Array(Buffer.from(m)) }] } });
-  await wait(() => existsSync(`${storeDir}/${digest}`), 'manifest uploaded');
-  assert.ok(existsSync(`${storeDir}/${sha(chunk)}`), 'chunk uploaded too');
-  await wait(() => panel.stack.length === 3 && panel.stack[2].usable, 'layer in stack');
-  assert.equal(panel.stack[2].role, 'session');
-  await wait(() => $('running').stack.length === 3, 'the committed layer shows in the running stack');
   assert.equal($('left').hidden, true, 'the running stack starts collapsed');
   click($('stacktoggle'));
   assert.equal($('left').hidden, false);
   assert.equal(localStorage.getItem('subimago.stackpane'), 'open');
   click($('stacktoggle'));
   assert.equal($('left').hidden, true);
-  assert.ok(JSON.parse(localStorage.getItem('subimago.layers')).includes(digest), 'remembered across reloads');
+  assert.ok(JSON.parse(localStorage.getItem('subimago.layers')).includes(panel.stack[1].digest), 'remembered across reloads');
 });
 
 test('the machine panel turns worker samples into rates, memory and disk figures', async (t) => {
@@ -624,18 +551,7 @@ test('terminals have tabs, and the page goes to the first when the guest has it'
   assert.equal(w.sent.slice(before).filter((m) => m.type === 'guest' && m.data[0] === 5).length, 1, 'closing a tab ends its programs');
 });
 
-test('a failed upload is reported with a retry, never silently dropped', async (t) => {
-  if (!ready) return t.skip();
-  const bytes = new Uint8Array(Buffer.from('payload'));
-  const lie = sha('different bytes');
-  workers[0].onmessage({ data: { type: 'commit', digest: lie, blobs: [{ digest: lie, bytes }] } });
-  await wait(() => /not uploaded/.test($('status').textContent), 'failure status');
-  assert.match(panel.shadowRoot.textContent, /Committed, but not saved/);
-  assert.ok(panel.shadowRoot.querySelector('.notice button'), 'retry button offered');
-  assert.ok(!existsSync(`${storeDir}/${lie}`), 'the server refused the mismatched blob');
-});
-
-test('the changes panel shows what a commit would capture', async (t) => {
+test('the changes panel shows what the machine changed', async (t) => {
   if (!ready) return t.skip();
   click($('changestoggle'));
   assert.equal($('changes').hidden, false);
@@ -656,9 +572,6 @@ test('stopping locks the side panels again and goes back to setting up', async (
 
 test('verify-all-data downloads and hashes every chunk, and catches a damaged one', async (t) => {
   if (!ready) return t.skip();
-  // drop the layer whose upload failed in the previous test, so the stack is healthy again
-  for (const l of panel.stack.filter((x) => x.status === 'missing')) panel.dispatchEvent(new CustomEvent('layer-remove', { detail: { digest: l.digest }, bubbles: true }));
-  await wait(() => panel.stack.every((l) => l.usable), 'healthy stack');
   const baseManifest = readFileSync(`${storeDir}/${panel.stack[0].digest}`, 'utf8');
   const victim = [...baseManifest.matchAll(/ ([0-9a-f]{64}):\d+/g)].map((m) => m[1]).find((d) => statLen(`${storeDir}/${d}`) < 10_000);
   const original = readFileSync(`${storeDir}/${victim}`);

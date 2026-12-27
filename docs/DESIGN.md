@@ -36,9 +36,7 @@ network" needs a relay somewhere. Decisions:
 3. **First transport: a `fetch()` relay** (docs/RELAY.md). One multiplexed
    HTTP endpoint carries framed TCP streams, so it works from any page, Worker
    or proxy-fronted host with no WebSocket support required. The relay is a
-   separate service the page is pointed at; for dev it's `cargo run -p
-   subimago-relay` on this machine, later it's a hosted service with the same
-   API. Alternatives stay open behind the same trait: WebSocket/Wisp for lower
+   part of `subimago-server`, which the page is pointed at. Alternatives stay open behind the same trait: WebSocket/Wisp for lower
    latency, WebTransport, or a native socket transport when the core runs
    outside a browser (tests, CLI, server-side scale-out).
 4. **Hermetic by default.** No `Transport` means no NIC, and the guest cannot
@@ -179,7 +177,7 @@ RAM at 0x4000_0000, a GICv3 at 0x0800_0000, a 16550 UART at 0x0900_0000, virtio-
 
 ## Seeing inside
 
-The page's performance sidebar (`web/telemetry-panel.js`) shows the running totals the
+The page's performance sidebar (`examples/demo/telemetry-panel.js`) shows the running totals the
 emulator keeps (`Cpu::stats`, `P9Stats`, `sm_stats`), how the worker's time
 splits between guest code, module installs, disk waits, idle and overhead, a
 map of which guest RAM pages hold data (scanned a slice at a time), and the

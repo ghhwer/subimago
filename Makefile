@@ -1,10 +1,9 @@
 .DEFAULT_GOAL := help
 CARGO ?= cargo
 NODE  ?= node
-RELAY_ARGS ?=
 
 
-.PHONY: help alias build wasm web web-threads serve test-web test-threads bench test test-rust test-relay baremetal programs linux layer boot relay check fmt clean distclean FORCE
+.PHONY: help alias build wasm web web-threads serve test-web test-threads bench test test-rust test-relay baremetal programs linux layer boot check fmt clean distclean FORCE
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z_-]+:.*## /{printf "  \033[1m%-12s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -20,8 +19,8 @@ test: test-rust test-relay test-web test-threads ## Everything: unit tests, rela
 test-rust: ## Rust unit + integration tests
 	$(CARGO) test --workspace
 
-test-relay: ## Relay end-to-end tests (real relay binary, real sockets, JS client), and Linux networking when the guest is built
-	$(CARGO) build -p subimago-relay
+test-relay: ## The server's network, end to end (real server binary, real sockets, JS client), and Linux networking when the guest is built
+	$(CARGO) build -p subimago-server
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
 	$(NODE) --test tests/relay-e2e.test.mjs
 	$(NODE) --test tests/net.test.mjs
@@ -53,12 +52,13 @@ alias: ## Build the command line and print an alias for it. For this shell only:
 	@$(CARGO) build --release -p subimago-cli >&2
 	@echo "alias subimago='$(CURDIR)/target/release/subimago'"
 
-serve: ## The web UI at http://127.0.0.1:8000 with networking: build what is missing, then run the page and a relay
-	scripts/serve.sh
+serve: ## The demo app at http://127.0.0.1:8000, with a subimago-server for its layers and network: builds what is missing first (PORT, SERVER_PORT, SERVER_ARGS)
+	examples/demo/start.sh
 
-test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), SDK, layer explorer, store server; page test needs `npm i --no-save jsdom fake-indexeddb`, layered-root tests need `make layer`
+test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), SDK, layer explorer, subimago-server; the demo's test needs `npm i --no-save jsdom fake-indexeddb`, layered-root tests need `make layer`
+	$(CARGO) build -p subimago-server
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
-	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/guest.test.mjs tests/sdk.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
+	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/guest.test.mjs tests/sdk.test.mjs tests/layers.test.mjs tests/server.test.mjs tests/page.test.mjs
 	@if $(WASM64); then WASM_TARGET=wasm64-unknown-unknown $(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs tests/guest.test.mjs; else echo "note: skipped the wasm64 tests (needs the rust-src component)"; fi
 
 test-threads: ## Linux with a Worker per core on the shared-memory wasm build (needs rust-src and `make linux`)
@@ -86,9 +86,6 @@ bench: web image/cache/linux/store/names/python.digest image/cache/linux/store/n
 boot: ## Boot the guest in this terminal (Ctrl-A x quits); run `make linux` first
 	@test -s image/cache/linux/Image -a -s image/cache/linux/initramfs.cpio.gz || { echo "no kernel yet: run 'make linux' first" >&2; exit 1; }
 	$(CARGO) run --release -p subimago-cli -- run --kernel image/cache/linux/Image --initrd image/cache/linux/initramfs.cpio.gz
-
-relay: ## Run the dev relay on 127.0.0.1:8787 (RELAY_ARGS="--allow-private" for local targets)
-	$(CARGO) run -p subimago-relay -- $(RELAY_ARGS)
 
 check: ## Fast type-check of everything, including wasm32 for the core
 	$(CARGO) check --workspace --all-targets

@@ -1,0 +1,16 @@
+[package]
+name = "subimago-server"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "What a web app needs from a server to run machines: the kernel, the layers and a network."
+
+[dependencies]
+subimago-net = { path = "../net" }
+subimago-store = { path = "../store" }
+subimago-vfs = { path = "../vfs" }
+axum = "0.8"
+rand = "0.10.5"
+serde_json = "1"
+tokio = { version = "1.54.2", features = ["process", "rt-multi-thread", "net", "macros", "sync", "time", "io-util", "fs"] }
+tower-http = { version = "0.7.1", features = ["cors"] }

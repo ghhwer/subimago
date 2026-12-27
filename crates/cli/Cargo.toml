@@ -11,4 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 subimago-machine = { path = "../machine" }
+subimago-store = { path = "../store" }
 subimago-agent = { path = "../agent" }

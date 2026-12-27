@@ -1,5 +1,11 @@
-use crate::policy::Policy;
-use crate::proto::{self, Frame};
+//! Carries the machines' connections over plain HTTP, since a page can do nothing but `fetch()`. The protocol is in docs/RELAY.md:
+//!
+//! - `POST /v1/session` -> `{"id": ...}`
+//! - `POST /v1/session/{id}/exchange?wait=ms`: the client's frames in, the server's out, with an `X-Seq` header. Waits up to `wait` ms
+//! - `DELETE /v1/session/{id}`
+//!
+//! Frame: `kind:u8, stream:u32 BE, len:u32 BE, payload`.
+
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -17,13 +23,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use subimago_net::policy::Policy;
+use subimago_net::proto::{self, Frame};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
     sync::{mpsc, Notify, Semaphore},
     task::{AbortHandle, JoinSet},
 };
-use tower_http::cors::{Any, CorsLayer};
 
 /// Queued server->client DATA above this many bytes stalls the remote reader.
 const MAX_INBOX_BYTES: usize = 1 << 20;
@@ -555,17 +562,11 @@ async fn exchange(
 }
 
 pub fn router(relay: Arc<Relay>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any)
-        .expose_headers([HeaderName::from_static("x-seq")]);
     Router::new()
         .route("/v1/health", get(|| async { "ok" }))
         .route("/v1/session", post(create))
         .route("/v1/session/{id}", delete(close))
         .route("/v1/session/{id}/exchange", post(exchange))
         .layer(DefaultBodyLimit::max(4 << 20))
-        .layer(cors)
         .with_state(relay)
 }

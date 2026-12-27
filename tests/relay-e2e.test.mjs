@@ -1,28 +1,20 @@
-// End-to-end: real relay binary, real sockets, the same JS client a page uses.
-// Run: cargo build -p subimago-relay && node --test tests/
+// The network of subimago-server end to end: the real server, real sockets, the same JS client a page uses.
+// Needs `cargo build -p subimago-server`. Who may use it is in tests/server.test.mjs.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import dgram from 'node:dgram';
-import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { RelayClient, readAll } from '../sdk/relay-client.js';
+import { startServer } from './start-server.mjs';
 
-const BIN = new URL('../target/debug/subimago-relay', import.meta.url).pathname;
-const procs = [];
+const servers = [];
 let echo, echoPort;
 
 async function startRelay(args) {
-  const probe = net.createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
-  const port = probe.address().port; probe.close(); await once(probe, 'close');
-  const p = spawn(BIN, ['--listen', `127.0.0.1:${port}`, ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
-  procs.push(p);
-  const url = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 50; i++) {
-    try { if ((await fetch(`${url}/v1/health`)).ok) return url; } catch {}
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  throw new Error('relay did not start');
+  const s = await startServer('--kernels', '/nowhere', ...args);
+  servers.push(s);
+  return `${s.url}/relay`;
 }
 
 before(async () => {
@@ -30,7 +22,7 @@ before(async () => {
   echo.listen(0, '127.0.0.1'); await once(echo, 'listening');
   echoPort = echo.address().port;
 });
-after(() => { procs.forEach((p) => p.kill()); echo.close(); });
+after(() => { servers.forEach((s) => s.stop()); echo.close(); });
 
 const rnd = (n) => { const b = new Uint8Array(n); for (let i = 0; i < n; i += 65536) crypto.getRandomValues(b.subarray(i, Math.min(n, i + 65536))); return b; };
 
@@ -87,7 +79,7 @@ test('auth: bearer token required', async () => {
 });
 
 test('CORS: a cross-origin page may read the response and X-Seq', async () => {
-  const url = await startRelay([]);
+  const url = await startRelay(['--app', 'https://example.test']);
   const pre = await fetch(`${url}/v1/session`, { method: 'OPTIONS', headers: { Origin: 'https://example.test', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'authorization,content-type' } });
   assert.ok(pre.ok);
   assert.equal(pre.headers.get('access-control-allow-origin'), '*');
