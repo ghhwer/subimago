@@ -1,4 +1,4 @@
-// Fetch-based client for subimago-relay. Zero dependencies; works in a page,
+// Client for the network of a subimago-server, over fetch. Zero dependencies; works in a page,
 // a Worker, or Node >= 18. See docs/RELAY.md for the protocol.
 
 export const OPEN = 1, DATA = 2, CLOSE = 3, ERROR = 4, RESET = 5, RESOLVE = 6, WINDOW = 7, PING = 8, UDP = 9;

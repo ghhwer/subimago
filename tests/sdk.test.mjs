@@ -12,14 +12,14 @@ const root = new URL('..', import.meta.url).pathname;
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const bytes = (s) => new TextEncoder().encode(s);
 
-test('the page uses the public API only, and the SDK knows nothing of the page', () => {
+test('the demo uses the public API only, and the SDK knows nothing of the demo', () => {
   const imports = (dir) => readdirSync(root + dir).filter((f) => f.endsWith('.js')).flatMap((f) => {
     const text = readFileSync(`${root}${dir}/${f}`, 'utf8');
     return [...text.matchAll(/(?:from|import)\s*\(?\s*['"]([^'"]+)['"]/g)].map((m) => [`${dir}/${f}`, m[1]]);
   });
-  const web = imports('web'), own = imports('sdk');
-  assert.ok(web.some(([, to]) => to === '../sdk/index.js') && own.length > 10);
-  for (const [file, to] of web) assert.ok(to === '../sdk/index.js' || /^\.\/[\w-]+\.js$/.test(to), `${file} imports ${to}`);
+  const web = imports('examples/demo'), own = imports('sdk');
+  assert.ok(web.some(([, to]) => to === '../../sdk/index.js') && own.length > 10);
+  for (const [file, to] of web) assert.ok(to === '../../sdk/index.js' || /^\.\/[\w-]+\.js$/.test(to), `${file} imports ${to}`);
   for (const [file, to] of own) assert.match(to, /^\.\/[\w-]+\.js$/, `${file} imports ${to}`);
 });
 
@@ -70,16 +70,23 @@ test('a machine is told where things are in absolute URLs, and gets only the sec
   const lines = ['P KEY', `T conf 600 0 0 0 ${text.length} ${d}:${text.length}`];
   await assert.rejects(boot({}, ...lines), /needs a value for KEY/);
   assert.equal(workers.length, 0);
-  const m = await boot({ secrets: { KEY: 'v', OTHER: 'w' }, relay: { url: '/relay' } }, ...lines);
+  const m = await boot({ secrets: { KEY: 'v', OTHER: 'w' }, network: { token: 't' } }, ...lines);
   const [w] = workers, [start] = w.sent;
   assert.match(w.url, /\/sdk\/worker\.js$/);
   assert.deepEqual(start.fs.params, { KEY: 'v' });
   assert.equal(start.fs.serverUrl, 'https://app.example/layers/');
   assert.equal(start.fs.blobs.length, 2, 'the manifest and the template');
-  assert.equal(start.net.relayUrl, 'https://app.example/relay');
+  assert.deepEqual(start.net, { relayUrl: 'https://app.example/layers/relay', token: 't', allowPrivate: false });
   assert.match(start.cmdline, / subimago\.epoch=\d+$/);
-  assert.equal(m.relay, start.net.relayUrl);
+  assert.equal(m.network, start.net.relayUrl);
   assert.deepEqual(m.build, { file: 'subimago.wasm', why: 'default', threads: false });
+});
+
+test('a machine has a network only if the app asks for one, and it may be that of another server', async () => {
+  const net = async (more) => { const m = await boot(more); return [m.network, workers.at(-1).sent[0].net]; };
+  for (const off of [{}, { network: false }, { network: null }]) assert.deepEqual(await net(off), [null, null]);
+  assert.equal((await net({ network: true }))[0], 'https://app.example/layers/relay');
+  assert.equal((await net({ network: { url: 'https://net.example/r' } }))[0], 'https://net.example/r');
 });
 
 test('a stack that does not check out is not booted', async () => {

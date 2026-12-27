@@ -1,16 +1,18 @@
-//! The layers in a directory: what is there, by what name, and removing it. The rules for removing are those of
-//! `scripts/serve.py`, whose store this may be.
+//! The layers in a directory: what is there, by what name, and removing it. The command line and `subimago-server` share this
+//! folder, and nothing else.
 //!
 //! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `subimago setup` or `make layer` names.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
-use subimago_machine::vfs::{layer::stack_id, sha256::sha256 as sha256_of};
-use subimago_machine::vfs::{hex, parse_hex, Digest, DirStore, Limits, Manifest};
+use subimago_vfs::{layer::stack_id, sha256::sha256 as sha256_of};
+use subimago_vfs::{hex, parse_hex, Digest, DirStore, Limits, Manifest};
 
+/// Next to the kernel (`Image`): the initramfs that mounts layers.
+pub const INITRAMFS: &str = "initramfs-9p.cpio.gz";
 const MAGIC: &[u8] = b"subimago-layer 1\n";
-const BASES: [&str; 2] = ["alpine", "hello"];
+pub const BASES: [&str; 2] = ["alpine", "hello"];
 /// Unused data younger than this may belong to a layer that is being saved.
 const RECENT: Duration = Duration::from_secs(600);
 
@@ -19,6 +21,8 @@ pub struct Layer {
     /// `None`: damaged.
     pub manifest: Option<Manifest>,
     pub saved: SystemTime,
+    /// Of the manifest, in bytes.
+    pub size: u64,
     /// The stack it was made on, base first, when that can be worked out.
     pub chain: Option<Vec<Digest>>,
 }
@@ -49,12 +53,21 @@ pub struct Layers {
     names: BTreeMap<String, Digest>,
 }
 
+/// What each file of a store was found to be, while its size and time stay the same, so that a server need not read them all
+/// for every request. `None`: not a manifest.
+#[derive(Default)]
+pub struct Seen(HashMap<Digest, ((SystemTime, u64), Option<Option<Manifest>>)>);
+
 fn valid_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase()) && name.len() <= 64 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
 }
 
 impl Layers {
     pub fn open(store: PathBuf) -> Result<Self, String> {
+        Self::open_seen(store, &mut Seen::default())
+    }
+
+    pub fn open_seen(store: PathBuf, seen: &mut Seen) -> Result<Self, String> {
         let mut names = BTreeMap::new();
         for e in std::fs::read_dir(store.join("names")).into_iter().flatten().flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
@@ -67,15 +80,27 @@ impl Layers {
             let hint = if e.kind() == std::io::ErrorKind::NotFound { " (`subimago setup` gets the kernel and the bases)" } else { "" };
             format!("the store {}: {e}{hint}", store.display())
         })?;
+        let mut now = HashMap::new();
         for e in dir {
             let e = e.map_err(|e| e.to_string())?;
             let Some(digest) = e.file_name().to_str().and_then(parse_hex) else { continue };
             // It may be gone by now.
-            let Ok(Some(data)) = read_manifest(&e.path()) else { continue };
-            let manifest = if sha256_of(&data) == digest { Manifest::decode(&data, &Limits::default()).ok() } else { None };
-            let saved = e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            all.insert(digest, Layer { digest, manifest, saved, chain: None });
+            let Ok(md) = e.metadata() else { continue };
+            let saved = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let state = (saved, md.len());
+            let found = match seen.0.remove(&digest).filter(|s| s.0 == state) {
+                Some((_, found)) => found,
+                None => {
+                    let Ok(data) = read_manifest(&e.path()) else { continue };
+                    data.map(|data| if sha256_of(&data) == digest { Manifest::decode(&data, &Limits::default()).ok() } else { None })
+                }
+            };
+            if let Some(manifest) = &found {
+                all.insert(digest, Layer { digest, manifest: manifest.clone(), saved, size: md.len(), chain: None });
+            }
+            now.insert(digest, (state, found));
         }
+        seen.0 = now;
         let mut layers = Self { store: DirStore(store), all, names };
         layers.add_chains();
         Ok(layers)
@@ -95,7 +120,7 @@ impl Layers {
         while let Some(stack) = stacks.pop() {
             for child in built.remove(&stack_id(&stack[0], &stack[1..])).unwrap_or_default() {
                 self.all.get_mut(&child).expect("from the list").chain = Some(stack.clone());
-                if stack.len() <= subimago_machine::vfs::tree::MAX_LAYERS {
+                if stack.len() <= subimago_vfs::tree::MAX_LAYERS {
                     stacks.push([&stack[..], &[child]].concat());
                 }
             }
@@ -286,8 +311,8 @@ fn read_manifest(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use subimago_machine::vfs::tree::{file_entry, put_layer};
-    use subimago_machine::vfs::Store;
+    use subimago_vfs::tree::{file_entry, put_layer};
+    use subimago_vfs::Store;
 
     struct Temp(PathBuf);
     impl Drop for Temp {
@@ -297,7 +322,7 @@ mod tests {
     }
     /// A base, a layer on it, one on that, and one made from a directory. They share some data.
     fn sample(test: &str) -> (Temp, Layers, [Digest; 4]) {
-        let dir = std::env::temp_dir().join(format!("subimago-cli-{test}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("subimago-store-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("names")).unwrap();
         let s = DirStore(dir.clone());

@@ -35,7 +35,7 @@ Working:
   [recipes](#building-layers-from-a-recipe).
 - **64-bit build** (memory64) for more than 4 GiB of guest RAM.
 - **Side panels** while a machine runs (toggled from the right edge): what it has changed on disk, and live CPU time, JIT, cache, memory and disk streaming figures.
-- **Networking** (opt-in): DHCP, DNS, outbound TCP and UDP, and ping through a relay, so `apk`, `wget`
+- **Networking** (opt-in): DHCP, DNS, outbound TCP and UDP, and ping, in a browser through a server, so `apk`, `wget`
   and HTTPS work. See [networking](#networking).
 
 Not yet:
@@ -83,20 +83,20 @@ make serve       # http://127.0.0.1:8000, with networking
 ```
 
 `make serve` builds whatever is missing (the first time it downloads about 200 MB and takes
-10+ minutes), then runs the page and a network relay together until Ctrl-C. There is one
-address to visit: the web server forwards `/relay/` to the relay. On the **Machine** view,
+10+ minutes), then runs two programs until Ctrl-C: the demo app of [`examples/demo`](examples/demo), at the address above, and
+a [`subimago-server`](#a-server-for-your-web-app) for it. On the **Machine** view,
 select what to boot (the Alpine userland, a busybox-only hello, or a layer made on one of them), then press
-**Boot Linux**. The page finds the relay by itself and shows **services ok**. Clear the **relay**
-field under **Boot options** to boot a guest with no network.
+**Boot Linux**. The page shows **services ok** when the server gives it all it needs. The demo's machines have a network; turn it
+off under **Boot options**.
 
 The page shows the boot on the machine's console and then opens a terminal. **+** opens more, and closing one ends
 what runs in it. **Console**, on the right, goes back to the serial console, which has a shell of its own: leaving that one
 powers the machine off. The environment variable `PORT` changes the
-page's port, and `RELAY_ARGS` passes options to the relay (see [networking](#networking)).
+page's port, `SERVER_PORT` the server's, and `SERVER_ARGS` passes options to the server (see [networking](#networking)).
 
-Everything the page offers to boot comes from the server (`GET /bootable`): kernels (`Image*` in
+Everything the page offers to boot comes from the server: kernels (`Image*` in
 `image/cache/linux/`) and base layers. The page always boots them through
-`initramfs-9p.cpio.gz`, which only mounts the layers.
+`initramfs-9p.cpio.gz`, which only mounts the layers. It only reads: layers are made, named and removed on the command line.
 
 ### The standalone initramfs (testing and development)
 
@@ -132,9 +132,9 @@ subimago run python --mem 1024 --net
 subimago layer list                        # the layers on this computer
 ```
 
-A layer goes by its name, its digest or the first characters of that. The page shows the
-same names, and can give them in its **Layers** view: they are `names/NAME.digest` files in the store,
-which the server of `make serve` and the command line share. `subimago help` lists every option.
+A layer goes by its name, its digest or the first characters of that. The demo shows the
+same names: they are `names/NAME.digest` files in the store,
+which `subimago-server` and the command line share. `subimago help` lists every option.
 
 Settings you would repeat go in `subimago.toml`, in the project's directory or any above it, or in
 `~/.config/subimago/config.toml` for all projects:
@@ -183,29 +183,44 @@ Memory and writable disk are `--mem MiB` and `--disk MiB`, and selectors in the 
 A guest has no network card unless you give it one. In the terminal, add `--net` to
 `subimago run`; it uses this machine's sockets directly.
 
-A browser cannot open sockets, so the page needs a relay. `make serve` runs one for you.
-To use a relay somewhere else, put its URL in the page's **relay** field (under **Boot options**) before booting
-(`make relay` runs one on its own, at http://127.0.0.1:8787).
+A browser cannot open sockets, so in a web app the network comes from [`subimago-server`](#a-server-for-your-web-app), and a machine has
+one only if the app asks for it (`network: true` in the SDK).
 
-Both the guest's gateway and the relay refuse loopback and private addresses by default.
-To reach your LAN while developing, run `make serve RELAY_ARGS=--allow-private` and add `?netprivate` to the
+Both the guest's gateway and the server refuse loopback and private addresses by default.
+To reach your LAN while developing, run `make serve SERVER_ARGS=--allow-private` and add `?netprivate` to the
 page URL (`--net-allow-private` in the terminal). See [docs/RELAY.md](docs/RELAY.md).
 
-UDP and `ping` are on by default. The person running the relay can turn them off:
-`make serve RELAY_ARGS="--allow-udp false"`. The performance panel shows what goes through the relay.
+UDP and `ping` are on by default. The person running the server can turn them off:
+`make serve SERVER_ARGS="--allow-udp false"`. The performance panel shows what goes through it.
 
 An Alpine base built before networking existed needs `make linux layer` again.
 
+### A server for your web app
+
+**To serve Subimago in a web application you need `subimago-server`, for both the network and the layers.** Your app itself comes from
+wherever you host it.
+
+```sh
+cargo build --release -p subimago-server     # in this repository
+target/release/subimago-server --kernels image/cache/linux                              # for pages on this computer
+target/release/subimago-server --kernels image/cache/linux --app https://app.example    # for a web app of yours
+```
+
+It listens on http://127.0.0.1:8787, reads the folder that the command line writes, and changes nothing in it. Any web app may read
+the kernel and the layers; only the apps you name may use the network. `--help` lists the rest.
+[docs/SERVICES.md](docs/SERVICES.md#in-a-web-app) says what to think of before others can reach it.
+
 ### The SDK
 
-`sdk/index.js` is what the page is built on. It needs a server for the layers and the kernel, such as `make serve`:
+`sdk/index.js` is what the demo is built on, and all that an app needs besides a server:
 
 ```js
 import { Machine, LayerServer } from '/sdk/index.js';
 
-const server = new LayerServer('/'), { bases, kernels, initramfs } = await server.bootable();
+const server = new LayerServer('http://127.0.0.1:8787'), { bases, kernels, initramfs } = await server.bootable();
 const machine = await Machine.boot({
   server, stack: await server.inspect([bases[0].digest]), kernel: kernels[0].url, initramfs: initramfs.url,
+  network: true, // off if left out
 });
 await machine.writeFile('/root/data.txt', 'b\na\n');
 const { stdout, stderr, exitCode } = await machine.exec('sort data.txt', { timeoutMs: 10_000 });
@@ -243,7 +258,7 @@ Git ignores everything in `recipes/` that is not named `example_...`, so your ow
 More cores help commands that do several things at once, such as `make -j`; a package install is no faster.
 `--mem`, `--disk`, `--cores` and `--timeout` win over it.
 
-The layer goes into the page's store unless you choose another, so it appears on the **Machine**
+The layer goes into the command line's store unless you choose another, so it appears on the demo's **Machine**
 view under its base. A recipe has networking unless you pass `--no-net`. Two layers built separately
 on `alpine` cannot be stacked on each other; to get both, begin the second recipe with `FROM` and the first one's name.
 
@@ -276,7 +291,7 @@ See [docs/STORAGE.md](docs/STORAGE.md#template-layers).
 |---|---|
 | `?wasm64` | use the 64-bit-memory module (guest RAM beyond 4 GiB) when the browser supports memory64; the default 32-bit one is 12-20% faster |
 | `?nojit` | interpret everything |
-| `?netprivate` | let the guest ask the relay for private addresses |
+| `?netprivate` | let the guest ask for private addresses; the server needs `--allow-private` as well |
 
 ## Tests
 
@@ -298,11 +313,12 @@ count. For full coverage run `make programs linux layer` first, and
 | `crates/web` | the WebAssembly interface |
 | `crates/cli` | the command line: runs machines and builds layers |
 | `crates/agent` | runs in the guest: starts commands and terminals and handles files for the host |
-| `crates/net` | the guest's gateway (DHCP, DNS, TCP) and the relay wire format |
-| `crates/relay` | network relay service |
+| `crates/net` | the guest's gateway (DHCP, DNS, TCP) and the wire format of a browser's network |
+| `crates/store` | the folder with the kernel and the layers: its format and rules |
+| `crates/server` | `subimago-server`: the kernel, the layers and a network for web apps |
 | `sdk/` | the JavaScript SDK: machines in a Worker, the layer store client, the emulator's wrapper and wasm modules |
-| `web/` | the page, which is built on the SDK |
-| `scripts/` | kernel, initramfs, base layer and download builds, the installer, and the dev server |
+| `examples/demo` | the demo app, which is built on the SDK |
+| `scripts/` | kernel, initramfs, base layer and download builds, and the installer |
 | `tests/` | bare-metal programs and Node tests |
 
 ## Design goals
@@ -335,6 +351,6 @@ Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in this project by you, as defined in the Apache-2.0 license, shall
 be dual licensed as above, without any additional terms or conditions.
 
-Each download of the kernel and the bases has the license texts in it and the complete source next to it. The vendored [xterm.js](web/vendor/xterm) is MIT licensed by its own authors. The
+Each download of the kernel and the bases has the license texts in it and the complete source next to it. The vendored [xterm.js](examples/demo/vendor/xterm) is MIT licensed by its own authors. The
 kernels and base layers you build contain third-party software, such as the Linux kernel and
 BusyBox (both GPL-2.0), which keeps its own licenses.

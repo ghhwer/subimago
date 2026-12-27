@@ -147,7 +147,7 @@ export class Subimago {
 
   /**
    * Give the guest a network card (call after create, before bootLinux). What it asks of the outside
-   * world comes out of netTake() after each run(); web/net.js carries that out over a relay.
+   * world comes out of netTake() after each run(); net.js carries that out through a server.
    * `allowPrivate`: let the guest ask for loopback and LAN addresses.
    */
   attachNet({ allowPrivate = false } = {}) {

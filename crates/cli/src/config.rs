@@ -19,7 +19,7 @@
 //! Relative paths start at the file's own directory. The files are a small part of TOML: strings and whole numbers.
 
 use super::build::Settings;
-use super::store::check_name;
+use subimago_store::check_name;
 use std::path::{Path, PathBuf};
 
 const PROJECT_FILE: &str = "subimago.toml";

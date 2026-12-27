@@ -536,6 +536,7 @@ version = "0.0.1"
 dependencies = [
  "subimago-agent",
  "subimago-machine",
+ "subimago-store",
 ]
 
 [[package]]
@@ -559,14 +560,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "subimago-relay"
+name = "subimago-server"
 version = "0.0.1"
 dependencies = [
  "axum",
  "rand",
+ "serde_json",
  "subimago-net",
+ "subimago-store",
+ "subimago-vfs",
  "tokio",
  "tower-http",
+]
+
+[[package]]
+name = "subimago-store"
+version = "0.0.1"
+dependencies = [
+ "subimago-vfs",
 ]
 
 [[package]]

@@ -1,12 +1,11 @@
-// The guest's network end to end: Linux in wasm, the gateway, sdk/net.js, the real relay
-// binary and real sockets. Needs `make linux layer web` and `cargo build -p subimago-relay`
+// The guest's network end to end: Linux in wasm, the gateway, sdk/net.js, the real
+// server and real sockets. Needs `make linux layer web` and `cargo build -p subimago-server`
 // (skipped otherwise). Also covers the relay's lookup and flow-control frames directly.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { networkInterfaces } from 'node:os';
@@ -14,9 +13,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { Subimago, TICKS_PER_MS } from '../sdk/emulator.js';
 import { NetBridge } from '../sdk/net.js';
 import { RelayClient } from '../sdk/relay-client.js';
+import { startServer } from './start-server.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
-const BIN = `${root}target/debug/subimago-relay`;
 const linux = process.env.GUEST ? `${process.env.GUEST}/` : `${root}image/cache/linux/`;
 const target = process.env.WASM_TARGET ?? 'wasm32-unknown-unknown';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -26,12 +25,8 @@ const big = Buffer.from(Array.from({ length: 3 << 20 }, (_, i) => (i * 7) % 251)
 let relay, relayUrl, web, webPort;
 
 before(async () => {
-  if (!existsSync(BIN)) return;
-  const probe = net.createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
-  const port = probe.address().port; probe.close(); await once(probe, 'close');
-  relay = spawn(BIN, ['--listen', `127.0.0.1:${port}`, '--allow-private'], { stdio: 'ignore' });
-  relayUrl = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 50 && !(await fetch(`${relayUrl}/v1/health`).then((r) => r.ok, () => false)); i++) await sleep(100);
+  relay = await startServer('--kernels', '/nowhere', '--allow-private');
+  relayUrl = `${relay?.url}/relay`;
   web = http.createServer((req, res) => {
     if (req.method === 'POST') {
       const h = createHash('sha256');
@@ -42,10 +37,10 @@ before(async () => {
   web.listen(0, '127.0.0.1'); await once(web, 'listening');
   webPort = web.address().port;
 });
-after(() => { relay?.kill(); web?.close(); web?.closeAllConnections(); });
+after(() => { relay?.stop(); web?.close(); web?.closeAllConnections(); });
 
 test('relay: names resolve, and a stream sends no more than its window', async (t) => {
-  if (!relay) return t.skip('cargo build -p subimago-relay');
+  if (!relay) return t.skip('cargo build -p subimago-server');
   const c = await new RelayClient(relayUrl).connect();
   assert.ok((await c.resolve('localhost')).includes('127.0.0.1'));
   await assert.rejects(c.resolve('nothing.invalid'), /dns/);
@@ -67,7 +62,7 @@ test('relay: names resolve, and a stream sends no more than its window', async (
 
 test('Linux in wasm reaches a server through the relay', async (t) => {
   const file = process.env.WASM ?? `${root}target/${target}/release/subimago_web.wasm`;
-  if (!relay || !existsSync(`${linux}store/names/alpine.digest`) || !existsSync(file)) return t.skip('needs `make linux layer web` and the relay binary');
+  if (!relay || !existsSync(`${linux}store/names/alpine.digest`) || !existsSync(file)) return t.skip('needs `make linux layer web` and the server binary');
   const sm = (await Subimago.load(readFileSync(file))).create({ ramMib: 256, fastForward: true });
   sm.enableJit();
   const base = readFileSync(`${linux}store/names/alpine.digest`, 'utf8').trim();

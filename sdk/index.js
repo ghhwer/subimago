@@ -1,5 +1,5 @@
 // The Subimago SDK: Linux machines in the browser, booted from layers. What is exported here is the public API; the
-// page in web/ uses nothing else (tests/sdk.test.mjs checks that).
+// demo in examples/demo uses nothing else (tests/sdk.test.mjs checks that).
 
 export { Machine } from './machine.js';
 export { LayerServer, checkLayer, paramsOf } from './layer-server.js';

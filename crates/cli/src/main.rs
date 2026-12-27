@@ -13,7 +13,6 @@ mod config;
 mod layer;
 mod net;
 mod setup;
-mod store;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,7 +20,7 @@ use std::rc::Rc;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
-use store::Layers;
+use subimago_store::{self as store, Layers};
 use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};

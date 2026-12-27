@@ -274,7 +274,7 @@ class Telemetry extends HTMLElement {
     });
     this.body.append(u.canvas);
 
-    this.heading('Network relay');
+    this.heading('Network');
     u.relay = this.note();
     u.sparks.push(
       this.spark('received by the guest / s', 'netDown', bytes),
@@ -327,7 +327,7 @@ class Telemetry extends HTMLElement {
     const n = s.net;
     u.relay(n
       ? `${n.open} open of ${count(n.connections)} connections (${count(n.failed)} failed) · ${count(n.udp)} UDP flows · ${count(n.lookups)} lookups · ${count(n.pings)} pings (${count(n.unanswered)} unanswered) · ${bytes(n.received)} in, ${bytes(n.sent)} out · ${count(n.requests)} relay requests${n.latency ? `, ${n.latency.toFixed(0)} ms round trip` : ''}`
-      : 'No network: this machine was booted without a relay.');
+      : 'No network: this machine was booted without one.');
     u.connections.replaceChildren(...(n?.recent ?? []).map((r) => el('tr', {},
       el('td', { textContent: r.what }),
       el('td', { textContent: r.sent || r.received ? `${r.state} · ↑${bytes(r.sent)} ↓${bytes(r.received)}` : r.state }))));

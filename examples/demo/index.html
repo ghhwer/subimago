@@ -18,7 +18,6 @@
   label { color: var(--dim); display: inline-flex; gap: .4rem; align-items: center; }
   input[type=text] { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; width: 22rem; max-width: 100%; font: 12px ui-monospace, monospace; }
   input[type=password] { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: .3rem .5rem; width: 8rem; font: 12px ui-monospace, monospace; }
-  #relay { width: 14rem; }
   input[type=file] { color: var(--dim); max-width: 12rem; }
   #status { margin-left: auto; color: var(--dim); font: 12px ui-monospace, monospace; }
   #status.err { color: #ff7b72; }
@@ -98,13 +97,12 @@
     <button id="tab-secrets" role="tab" aria-selected="false">Secrets</button>
   </nav>
   <button id="stop" class="secondary" disabled>Stop</button>
-  <button id="commit" class="secondary" disabled title="Save what the guest changed on disk as a new layer">Commit layer</button>
   <details id="health">
     <summary class="chip" id="healthsummary" role="status">checking services</summary>
     <ul>
       <li title="lists the kernels and bases to boot">kernels and bases <span id="bootablestate" class="chip">checking</span></li>
       <li title="serves the file system to the machine as it reads">layer store <span id="storestate" class="chip">checking</span></li>
-      <li title="gives the machine its network">relay <span id="relaystate" class="chip">network off</span></li>
+      <li title="gives the machine its network">network <span id="networkstate" class="chip">checking</span></li>
     </ul>
   </details>
   <span id="status">idle</span>
@@ -123,10 +121,10 @@
               <div>
                 <label title="The guest's RAM. 2 GiB and more uses the 64-bit build, which is slower and runs one core at a time">memory <select id="ram"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option><option value="2048">2 GiB</option><option value="4096">4 GiB</option></select></label>
                 <label title="Several run at once, each on a core of this computer">cores <select id="cores"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
-                <label title="How much the machine can write before its disk is full. Kept in this tab's memory until it is committed">writable disk <select id="disk"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option></select></label>
+                <label title="How much the machine can write before its disk is full. Kept in this tab's memory, and gone when the machine stops">writable disk <select id="disk"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option></select></label>
                 <label title="Files come from the layer store. Ahead: all of them, in the background, so programs do not wait for each one. As needed: only what is opened, which saves memory and traffic">load layers <select id="load"><option value="ahead">ahead</option><option value="needed">as needed</option></select></label>
-                <label title="URL of a subimago relay (make relay). Empty: the guest has no network at all.">relay <input id="relay" type="text" placeholder="none: the guest is offline"></label>
-                <label title="Only if the relay was started with a token. Not saved.">token <input id="relaytoken" type="password" autocomplete="off"></label>
+                <label title="Through the server that has the layers. Off: the machine has no network card"><input id="network" type="checkbox"> network</label>
+                <label title="Only if the server was started with --token. Not saved.">token <input id="token" type="password" autocomplete="off"></label>
                 <label>kernel <select id="kernel"></select></label>
                 <label>cmdline <input id="cmdline" type="text" value="console=ttyS0 panic=-1 rdinit=/init"></label>
               </div>
@@ -151,7 +149,7 @@
       <subimago-changes id="changes" class="side" hidden></subimago-changes>
       <div id="rail" class="rail">
         <button id="machinetoggle" title="CPU, memory, caches and disk, live" aria-controls="machine" aria-pressed="false" disabled>Performance</button>
-        <button id="changestoggle" title="What a commit would save" aria-controls="changes" aria-pressed="false" disabled>Changes</button>
+        <button id="changestoggle" title="What the machine changed on disk since boot" aria-controls="changes" aria-pressed="false" disabled>Changes</button>
       </div>
     </div>
     <div id="view-layers" class="view">

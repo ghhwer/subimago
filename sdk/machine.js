@@ -30,14 +30,16 @@ export class Machine {
    * @param {number} [o.spaceMib] how much the guest can write
    * @param {number} [o.cores]
    * @param {Record<string, string | Uint8Array>} [o.secrets] by name. The guest gets those its stack asks for, and no other
-   * @param {{ url: string, token?: string, allowPrivate?: boolean } | null} [o.relay] without one the guest has no network
+   * @param {boolean | { token?: string, allowPrivate?: boolean, url?: string }} [o.network] off unless asked for: whether the guest
+   *   has a network, which goes through `server`. `token`: if that server wants one. `allowPrivate`: also addresses of the server's own
+   *   network, if it lets them (--allow-private). `url`: the relay, if it is not the one of `server`
    * @param {{ digest: string, blobs: { digest: string, bytes: Uint8Array }[] } | null} [o.draft] a layer to put on top as if the guest had made it: the next commit covers it too
    * @param {boolean} [o.loadAhead] download the layers' data in the background, not only as it is needed
    * @param {boolean} [o.jit]
    * @param {boolean} [o.wide] see pickBuild()
    * @param {boolean} [o.threads] see pickBuild()
    */
-  static async boot({ server, stack, kernel, initramfs, cmdline = CMDLINE, memoryMib = 256, spaceMib = 0, cores = 1, secrets = {}, relay = null, draft = null, loadAhead = true, jit = true, wide = false, threads = true }) {
+  static async boot({ server, stack, kernel, initramfs, cmdline = CMDLINE, memoryMib = 256, spaceMib = 0, cores = 1, secrets = {}, network = false, draft = null, loadAhead = true, jit = true, wide = false, threads = true }) {
     // A bad layer would otherwise surface as odd errors in the guest.
     const broken = stack.report?.layers.find((l) => !l.usable);
     if (broken || stack.report?.error) throw new Error(`the layer stack is not valid: ${broken ? `layer ${broken.index} is ${broken.status}` : stack.report.error}`);
@@ -55,7 +57,7 @@ export class Machine {
     };
     const [{ wasm, ...build }, kernelBytes, initrd] = await Promise.all([pickBuild({ memoryMib, cores, wide, threads }), load(kernel), load(initramfs)]);
     transfer.push(wasm);
-    const net = relay ? { relayUrl: absolute(relay.url), token: relay.token, allowPrivate: !!relay.allowPrivate } : null;
+    const net = network ? { relayUrl: absolute(network.url ?? `${server.url}relay`), token: network.token, allowPrivate: !!network.allowPrivate } : null;
     const chunks = new Map(stack.parsed.flatMap((p) => p.entries.flatMap((e) => e.chunks.map((c) => [c.digest, c]))));
     const machine = new Machine({
       type: 'start', wasm, threads: build.threads, kernel: kernelBytes, initrd, net, ramMib: memoryMib, cores, nojit: !jit,
@@ -73,8 +75,8 @@ export class Machine {
     machine.build = build;
     /** The digests it was booted from, base first. */
     machine.stack = [...stack.digests];
-    /** The relay it reaches the network through, or null. */
-    machine.relay = net?.relayUrl ?? null;
+    /** Where its network goes through, or null if it has none. */
+    machine.network = net?.relayUrl ?? null;
     return machine;
   }
 
@@ -171,7 +173,7 @@ export class Machine {
   mkdir(path) { return this.#guest.mkdir(path); }
 
   /** Make a layer of everything the guest changed since boot: { digest, blobs }, with a null digest if nothing did. It is
-   *  saved nowhere: see LayerServer.upload(). `known`: digests of blobs that need not be returned again. The machine runs on, also
+   *  saved nowhere: it is up to the app. `known`: digests of blobs that need not be returned again. The machine runs on, also
    *  when this is refused because a secret would end up in the layer. */
   async commit({ known = [] } = {}) {
     const { digest, blobs } = await this.#ask('commit', { known });

@@ -36,43 +36,37 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   from the store make a layer `incomplete`, chunks that fail their hash make it `corrupt`
   (`Verify all data` downloads and hashes everything). The page refuses to boot a stack that is
   not entirely valid. `built_on` mismatches stay advisory (a warning chip).
-- **Dev store server** (`scripts/serve.py`): `GET/HEAD/PUT /blob/<digest>` (PUT recomputes the
-  hash and refuses a mismatch, writes atomically, same-origin only), plus `/layers` (manifest
-  listing, flagging damaged ones), `POST /have` (which digests are missing) and `POST /blobs` (many blobs
-  in one request). A request costs a round trip whatever its size, and a layer is mostly small files, so
-  the page uploads in 2 MiB batches, four at a time (`sdk/transfer.js`). Commit uploads chunks first and the manifest last, reads the layer back verified, and only then adds it to the
-  stack (remembered in localStorage). A failed upload is shown with a retry, never dropped.
-- **Deleting layers** (`DELETE /layers/<digest>` on the dev server): removes the manifest and the
+- **`subimago-server`** (`crates/server/src/packages.rs`), only reading: `GET /bootable` (kernels, bases and the initramfs),
+  `GET /blob/<digest>`, `GET /layers` (the listing, flagging damaged ones), `POST /have` (which digests are missing) and
+  `POST /blobs/get` (many blobs in one reply). A request costs a round trip whatever its size, and a layer is mostly small
+  files, so the page asks for 2 MiB at a time, four at once (`sdk/transfer.js`). Every web app may read all of it.
+- **Deleting layers** (`subimago layer remove`, `crates/store`): removes the manifest and the
   chunks no other layer refers to. Base layers (named `alpine` and
-  `hello`) are refused. If any remaining manifest is damaged, or a base is missing, chunks are kept. The page also refuses to delete a layer that is in
-  its stack or used by its running guest; the server does not know about other tabs. `make layer`
-  adds to the store and never empties it.
-- **Names** (`names` in `/layers`, `PUT`/`DELETE /names/<name>`): a name is a file `names/NAME.digest` in the store and points to one
+  `hello`) are refused, and so is a layer others were built on. If any remaining manifest is damaged, or a base is missing, chunks are kept.
+  `make layer` adds to the store and never empties it.
+- **Names**: a name is a file `names/NAME.digest` in the store and points to one
   layer; giving it to another moves it, and deleting the layer removes it. The digest is still what is verified and booted.
-- **From the command line**, `subimago layer remove` and `layer prune` follow the same rules on a directory
-  (`crates/cli/src/store.rs`). They do not know what the server was asked about, so do not prune during an upload.
-- **Unused data** (`GET`/`DELETE /unused`): blobs no manifest refers to, left by an upload that did not
-  finish. The page counts them and offers to remove them. Kept: anything written or asked about
-  through `/have` in the last ten minutes, since its manifest may still be on its way, and everything
+- **Unused data** (`subimago layer prune`): blobs no manifest refers to, left by a build that did not
+  finish. Kept: anything written in the last ten minutes, since its manifest may still be on its way, and everything
   while a manifest is damaged or a base is missing.
 - **Base layers**: Alpine, and a busybox-only "hello" base. The page picks one before boot and keeps
   a separate stack for each.
 - **In the page**, two separate experiences. The *Machine* view (`<subimago-stack>`) shows the store as
   a tree by dependency; picking a layer takes everything under it, and layers with no `built_on` are
   added on top. While a machine runs it shows that stack read-only (a pane that starts collapsed), and a
-  side panel lists what a commit would capture (`<subimago-changes>`, from `Vfs::changes`). The *Layers*
-  view (`<subimago-layers>`) only manages what the server holds: browse or delete layers, look through
+  side panel lists what the machine changed (`<subimago-changes>`, from `Vfs::changes`). The *Layers*
+  view (`<subimago-layers>`) shows what the server holds: look through
   a layer's stack (pick the layer to look at; *merged* shows the
   files as they are up to it, off shows only what it changed), and see the kernels.
-- **Dependencies**: the dev server works out from `built_on` which stack each layer was committed on.
+- **Dependencies**: the server works out from `built_on` which stack each layer was committed on.
   The page only composes a layer onto exactly that stack (a layer with no `built_on` fits anywhere) and
-  will not boot a mismatch; the server will not delete a layer others were built on.
+  will not boot a mismatch.
 - **Cached layers** (`sdk/local.js`): *cache* in that view keeps a copy of a layer, and of what it was built on,
   in the browser's IndexedDB. The page and its worker look there before they ask the store, and check the digest
   either way, so a damaged copy only costs a download. *Verify all data* always asks the store. An interrupted
   copy resumes where it was. Nothing is cached unless asked for, and it is no offline mode: the listing, the
   kernel and the initramfs still come from the server.
-- **Health**: one indicator for what can be booted, the layer store and the relay.
+- **Health**: one indicator for what can be booted, the layer store and the network.
 
 - **Template layers**: a public layer can hold files with placeholders that whoever mounts it fills in;
   the values never reach the store. See "Template layers".

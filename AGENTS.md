@@ -60,9 +60,11 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 
 **Wasm and JavaScript**
 
-- `sdk/index.js` is the public API. `web/` imports that and nothing else of `sdk/`, and `sdk/` imports nothing of `web/`;
+- `sdk/index.js` is the public API. `examples/demo` imports that and nothing else of `sdk/`, and `sdk/` imports nothing of it;
   there is a test. If the page needs something that is not there, add it to the SDK.
 - No URL in `sdk/` may be relative to the page: use `import.meta.url` or an option. The worker's own base is `/sdk/`.
+- The layers and the network come from another address than the page (`subimago-server`). What it sends needs CORS, and an address
+  in a reply is relative to the server.
 - The emulator module has no imports. Keep it that way; there is a test.
 - The same Rust builds for wasm32 and wasm64. Every integer crossing to JS is 64-bit
   (`sm_jit_ld` and `sm_jit_st` take a `u32` size, but only compiled code calls them).
@@ -77,6 +79,7 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 - Layer manifests and chunks are untrusted input: verify digests and validate before
   use.
 - The guest has no network unless a transport is explicitly provided.
+- `subimago-server` only reads the store. Whoever may read layers may not, for that alone, use the network (`Apps` in `crates/server/src/lib.rs`).
 
 ## Measuring speed
 

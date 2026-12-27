@@ -1,12 +1,24 @@
 # Relay protocol v0
 
-A sandboxed page can't open sockets, but it can `fetch()`. The relay turns
-HTTP requests into TCP streams. Reference server: `crates/relay`. Reference
-client: `sdk/relay-client.js`. In production the server is a service you point
-the page at; the dev instance is just `cargo run -p subimago-relay`.
+A sandboxed page can't open sockets, but it can `fetch()`. The relay turns HTTP requests into TCP streams. It is a part of
+`subimago-server` (`crates/server/src/relay.rs`), under `/relay`: `POST /relay/v1/session`, and so on. The client is
+`sdk/relay-client.js`; an app only says `network: true` ([SDK](../README.md#the-sdk)).
 
-For local use, `make serve` puts the relay behind the dev web server, which forwards
-`/relay/` to it and adds the token, so the page talks to one origin only.
+## Who may use it
+
+Whoever can use it has a way onto the network, with the server's address. So reading layers does not give the right to it:
+
+| Option | Lets in | Protects against |
+|---|---|---|
+| none | web pages on this computer (`localhost`), and programs that can reach the server | any other site that is open in your browser |
+| `--app https://app.example`, one or more | pages of that app | other sites that use your server for their machines |
+| `--token T` | whoever sends `Authorization: Bearer T` | everything without the token, also programs that are not browsers |
+| `--no-network` | nobody | |
+
+`--app` goes by the `Origin` that browsers send, which a program can make up. A token in a public web app can be read by its
+visitors. So for an app that everybody can open, neither keeps out someone who means to use your server: limit what
+it can reach with `--allow-ports` and a firewall, and how much with whatever is in front of it. Private addresses are refused
+unless you say `--allow-private`, and names are checked after they are looked up.
 
 ## Endpoints
 
@@ -17,8 +29,8 @@ For local use, `make serve` puts the relay behind the dev web server, which forw
 | `DELETE /v1/session/{id}` | Drop the session and all its streams. |
 | `GET /v1/health` | Liveness. |
 
-If the server has a token, send `Authorization: Bearer <token>`. CORS is open
-(`*`) and `X-Seq` is exposed; a hosted deployment should pin origins.
+If the server has a token, send `Authorization: Bearer <token>`. Every site may read the replies, also a refusal, and `X-Seq` is
+exposed; who is let in is described above.
 
 ## Frames
 

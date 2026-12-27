@@ -91,10 +91,11 @@ subimago layer remove hello-python
 All of this stays on your computer. What a recipe can do is in the
 [README](../README.md#building-layers-from-a-recipe), and `subimago help` lists every command.
 
-## 6. See it in a page
+## 6. See it in a web app
 
-A page runs machines with the [SDK](../README.md#the-sdk). Neither is in the downloads yet. To see the page of this project with your browser,
-clone the repository and run `make serve` ([from source](../README.md#the-page-from-source)).
+A web app runs machines with the [SDK](../README.md#the-sdk), and needs a `subimago-server` for the layers and the network. Neither is in the
+downloads yet. To see the demo app with your browser, clone the repository and run `make serve`
+([from source](../README.md#the-page-from-source)).
 
 ## From source
 

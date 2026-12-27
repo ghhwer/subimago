@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { parseManifest, layerView, mergeStack, buildIndex, listDir, search, applyDataChecks, fmtMode, fmtBytes, compatibleStack, nextLayers, dependencyTree, buildLayer, joinLayers, stackId } from '../sdk/layers.js';
 import { Subimago } from '../sdk/emulator.js';
 import { parseCommands, plain } from '../sdk/recipe.js';
-import { batches, downloadAhead, packBlobs, unpackBlobs, uploadLayer } from '../sdk/transfer.js';
+import { batches, downloadAhead, unpackBlobs } from '../sdk/transfer.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const D = (n) => n.repeat(64).slice(0, 64);
@@ -192,41 +192,14 @@ test('templates join the layer the commands made', async () => {
   assert.deepEqual(lines.slice(3).map((l) => l.split(' ').slice(0, 2).join(' ')), ['P K', 'O etc/app', 'T etc/app/conf', 'F odd%ff', 'F z', ''], 'a remade folder is opaque; names that are not UTF-8 survive');
 });
 
-test('an upload packs blobs into few requests, sends the manifest last, and resends what the store lost', async () => {
+/** As `POST /blobs/get` replies. */
+const packBlobs = (blobs) => new Uint8Array(Buffer.concat(blobs.flatMap(({ digest, bytes }) => { const n = Buffer.alloc(4); n.writeUInt32LE(bytes.length); return [Buffer.from(digest, 'hex'), n, bytes]; })));
+
+test('blobs are asked for in groups of 2 MiB', () => {
   const blobs = Array.from({ length: 100 }, (_, i) => ({ digest: i.toString(16).padStart(64, '0'), bytes: new Uint8Array(60_000).fill(i) }));
-  const digest = 'f'.repeat(64);
-  const all = [{ digest, bytes: new Uint8Array(9) }, ...blobs];
   assert.deepEqual(batches(blobs).flat(), blobs);
   assert.ok(batches(blobs).every((b) => packBlobs(b).length <= 2 << 20) && batches(blobs).length === 3);
   assert.deepEqual(batches([{ bytes: new Uint8Array(3 << 20) }]).length, 1, 'one blob over the limit goes alone');
-  const realFetch = globalThis.fetch;
-  try {
-    for (const old of [false, true]) {
-      const held = new Set(), sent = [];
-      let dropped = false;
-      globalThis.fetch = async (url, { body }) => {
-        sent.push(url);
-        if (url === 'blobs') {
-          if (old) return new Response('', { status: 404 });
-          for (let at = 0; at < body.length; ) { held.add(Buffer.from(body.subarray(at, at + 32)).toString('hex')); at += 36 + new DataView(body.buffer, at + 32).getUint32(0, true); }
-        } else held.add(url.slice(5));
-        return new Response('{}');
-      };
-      const missing = async (ds) => {
-        if (held.size === 100 && !dropped) { dropped = true; held.delete(blobs[7].digest); } // cleaned up meanwhile
-        return new Set(ds.filter((d) => !held.has(d)));
-      };
-      const seen = [];
-      await uploadLayer({ digest, blobs: all, missing, progress: (d, t) => seen.push([d, t]) });
-      assert.equal(held.size, 101);
-      assert.equal(sent.at(-1), `blob/${digest}`);
-      assert.equal(sent.filter((u) => u === `blob/${digest}`).length, 1);
-      assert.deepEqual(seen.at(-1), [6_060_000, 6_060_000], 'all of it, and the one sent twice');
-      if (!old) assert.equal(sent.length, 5);
-    }
-    globalThis.fetch = async () => new Response('', { status: 500 });
-    await assert.rejects(uploadLayer({ digest, blobs: all, missing: async (ds) => new Set(ds) }), /answered 500/);
-  } finally { globalThis.fetch = realFetch; }
 });
 
 test('layers are downloaded ahead in few requests, skipping what came in the meantime', async () => {

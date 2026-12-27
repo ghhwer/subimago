@@ -1,8 +1,8 @@
-// A server that has layers (docs/STORAGE.md; the dev one is scripts/serve.py). It is not trusted: what it sends is
+// A `subimago-server` (docs/STORAGE.md): it has kernels and layers. It is not trusted: what it sends is
 // checked against its digest, and copies kept in this browser are used first.
 import { applyDataChecks, parseManifest, sha256hex } from './layers.js';
 import { keepLayers, keptBlobs, keptDigests } from './local.js';
-import { each, uploadLayer } from './transfer.js';
+import { each } from './transfer.js';
 import { validator } from './builds.js';
 
 const dec = new TextDecoder();
@@ -25,19 +25,14 @@ export class LayerServer {
     return reply;
   }
 
-  /** What can be booted: { kernels, initramfs, bases }. */
-  bootable() { return this.#json('bootable'); }
+  /** What can be booted: { kernels, initramfs, bases }. The `url`s in it can be given to Machine.boot(). */
+  async bootable() {
+    const all = await this.#json('bootable');
+    const placed = (f) => f && { ...f, url: this.url + f.url }; // it says where they are from its own address
+    return { ...all, kernels: all.kernels.map(placed), initramfs: placed(all.initramfs) };
+  }
   /** The layers it holds, each with the stack it was built on (`chain`) and what it is called there (`names`). */
   layers() { return this.#json('layers'); }
-  /** Delete a layer, and the data nothing else uses. */
-  remove(digest) { return this.#json(`layers/${digest}`, { method: 'DELETE' }); }
-  /** Call a layer `name`. If another was called that, it no longer is. */
-  setName(name, digest) { return this.#json(`names/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ digest }) }); }
-  removeName(name) { return this.#json(`names/${encodeURIComponent(name)}`, { method: 'DELETE' }); }
-
-  /** Data that belongs to no layer: { blobs, bytes, recent }. */
-  unused() { return this.#json('unused'); }
-  prune() { return this.#json('unused', { method: 'DELETE' }); }
 
   /** Which of these digests it lacks, as a Set. */
   async missing(digests) {
@@ -66,11 +61,6 @@ export class LayerServer {
       progress(++done, digests.length);
     });
     return bad;
-  }
-
-  /** Save a layer: { digest, blobs: [{ digest, bytes }] }, the manifest among the blobs. Sends only what the server lacks. */
-  upload({ digest, blobs }, { progress, signal } = {}) {
-    return uploadLayer({ url: this.url, digest, blobs, missing: (d) => this.missing(d), progress, signal });
   }
 
   /** Keep a stack in this browser. */

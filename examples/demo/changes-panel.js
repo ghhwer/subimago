@@ -1,9 +1,9 @@
-// <subimago-changes>: what the running guest has changed on disk since boot, which is what a commit saves.
+// <subimago-changes>: what the running guest has changed on disk since boot.
 //
 // Set from outside:  changes ([{ kind, size, path }] or null)
 // Events (bubbling): refresh-changes
 
-import { fmtBytes } from '../sdk/index.js';
+import { fmtBytes } from '../../sdk/index.js';
 import { Panel, h } from './ui.js';
 
 class ChangesPanel extends Panel {

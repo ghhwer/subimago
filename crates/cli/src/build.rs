@@ -16,7 +16,7 @@
 
 use super::cache::{self, Cache};
 use super::net;
-use super::store::Layers;
+use subimago_store::Layers;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;

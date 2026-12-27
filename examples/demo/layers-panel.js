@@ -1,13 +1,11 @@
-// <subimago-layers>: what the server has, and managing it. Layers in its store, their files, and the kernels.
+// <subimago-layers>: what the server has: its layers, their files, and the kernels; and which this browser has a copy of.
+// It knows nothing about the machine being set up.
 //
-// It manages the store and knows nothing about the machine being set up; only `booted`, the digests a running
-// machine is reading from, matters here, because those cannot be deleted.
-//
-// Set from outside:  layers (the listing of the store), unused ({blobs, bytes, recent} no layer refers to), bases, kernels, booted, notice, fetchBlob,
+// Set from outside:  layers (the listing of the store), bases, kernels, notice, fetchBlob,
 //                    kept (the layers this browser has a copy of, see local.js), caching ({done, total} while one is made)
-// Events (bubbling): layer-delete {digest}, layer-name {digest}, refresh-known, prune, cache-add {digest}, cache-remove {digest}, cache-cancel, cache-clear
+// Events (bubbling): refresh-known, cache-add {digest}, cache-remove {digest}, cache-cancel, cache-clear
 
-import { parseManifest, mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode, dependencyTree, keptBytes } from '../sdk/index.js';
+import { parseManifest, mergeStack, layerView, buildIndex, listDir, search, fmtBytes, fmtMode, dependencyTree, keptBytes } from '../../sdk/index.js';
 import { Panel, h, nest, needs, named, colorOf, short } from './ui.js';
 
 class LayersPanel extends Panel {
@@ -18,10 +16,8 @@ class LayersPanel extends Panel {
   #selected = null; // { path, ... } being previewed
   #preview = null;
   #store = [];
-  #unused = null;
   #bases = [];
   #kernels = [];
-  #booted = [];
   #kept = [];
   #caching = null;
   #loaded = new Map(); // digest -> parsed manifest, { error }, or null while it loads
@@ -29,12 +25,10 @@ class LayersPanel extends Panel {
   fetchBlob = async () => { throw new Error('no fetchBlob'); };
 
   set layers(v) { this.#store = v ?? []; this.update(); }
-  set unused(v) { this.#unused = v; this.update(); }
   set bases(v) { this.#bases = v ?? []; this.update(); }
   set kernels(v) { this.#kernels = v ?? []; this.update(); }
   set kept(v) { this.#kept = v ?? []; this.#updateLayers(); }
   set caching(v) { this.#caching = v; this.#updateLayers(); }
-  set booted(v) { this.#booted = v ?? []; this.update(); }
 
   #updateLayers() { if (this.#tab === 'layers') this.update(); } // elsewhere it would only disturb a search
 
@@ -93,11 +87,8 @@ class LayersPanel extends Panel {
   #renderLayers() {
     const { roots, children } = dependencyTree(this.#store);
     const card = (k) => {
-      const running = this.#booted.includes(k.digest);
       const base = this.#bases.find((b) => b.digest === k.digest);
-      const dependents = (children.get(k.digest) ?? []).length;
       const kept = this.#kept.find((l) => l.digest === k.digest);
-      const locked = running ? 'the running machine uses it: stop it first' : dependents ? 'other layers are built on it: delete those first' : null;
       return h('div', { class: `card store ${k.base ? 'base' : ''} ${k.corrupt ? 'bad' : ''}`, 'data-digest': k.digest, style: '--c:#30363d' },
         h('div', { class: 'row' },
           k.base && h('span', { class: 'chip lock' }, '🔒 base · protected'),
@@ -109,9 +100,7 @@ class LayersPanel extends Panel {
           h('button', { class: 'b', title: 'copy digest', onclick: () => navigator.clipboard?.writeText(k.digest) }, 'copy'),
           !k.corrupt && h('button', { class: 'b', title: 'look through this layer and what it was built on', onclick: () => this.browse(k.digest) }, 'browse stack'),
           !k.corrupt && !kept?.complete && h('button', { class: 'b', title: 'keep a copy of this layer, and of what it was built on, in this browser', disabled: !!this.#caching, onclick: () => this.emit('cache-add', { digest: k.digest }) }, kept ? 'finish caching' : 'cache'),
-          kept && this.#uncache(k.digest),
-          !k.base && !k.corrupt && h('button', { class: 'b', title: 'what to call this layer, here and on the command line', onclick: () => this.emit('layer-name', { digest: k.digest }) }, k.names?.length ? 'rename' : 'name'),
-          !k.base && h('button', { class: 'b danger', title: locked ?? 'delete from the store, for good', disabled: !!locked, onclick: () => this.emit('layer-delete', { digest: k.digest }) }, 'delete')),
+          kept && this.#uncache(k.digest)),
         h('div', { class: 'mono', title: k.digest }, short(k.digest) + '…'),
         h('div', { class: 'dim' }, `${k.entries} entries`, k.mtime ? ` · saved ${new Date(k.mtime * 1000).toLocaleString()}` : ''));
     };
@@ -121,14 +110,10 @@ class LayersPanel extends Panel {
     const group = (title, list) => list.length > 0 && [h('h4', {}, title), nest(list, children, card)];
     return [
       this.#renderKept(),
-      this.#store.length ? null : h('div', { class: 'dim' }, 'No layers in the store. Run `make layer`.'),
+      this.#store.length ? null : h('div', { class: 'dim' }, 'The server has no layers: `subimago setup` gets the bases.'),
       group('Bases and what was built on them', bases),
       group('No recorded dependency', loose),
       group('Built on something the store no longer has', orphans),
-      this.#unused?.blobs > 0 && [h('h4', {}, 'Unused data'), h('div', { class: 'row' },
-        h('span', { class: 'grow' }, `${this.#unused.blobs} blobs (${fmtBytes(this.#unused.bytes)}) belong to no layer, as an upload that did not finish leaves them.`),
-        h('button', { class: 'b danger', id: 'prune', onclick: () => this.emit('prune') }, 'Clean up'))],
-      this.#unused?.recent > 0 && h('div', { class: 'dim', style: 'margin-top:.4rem' }, `${this.#unused.recent} more are too recent to judge: their layer may still be uploading.`),
       h('div', { class: 'row', style: 'margin-top:.6rem' }, h('button', { class: 'b', onclick: () => this.emit('refresh-known') }, 'Refresh list'),
         h('span', { class: 'dim', id: 'how' }, 'New layers are made on the command line: ', h('span', { class: 'mono' }, 'subimago build RECIPE --name NAME'))),
     ];
@@ -160,8 +145,8 @@ class LayersPanel extends Panel {
     return [
       h('h4', {}, 'Kernels'),
       this.#kernels.length ? this.#kernels.map((k) => h('div', { class: 'card', style: '--c:#30363d' }, h('b', { class: 'mono' }, k.name), h('div', { class: 'dim' }, fmtBytes(k.bytes))))
-        : h('div', { class: 'dim' }, 'No kernel. Run `make linux`.'),
-      h('div', { class: 'dim', style: 'margin-top:.5rem' }, 'These are built on the server.'),
+        : h('div', { class: 'dim' }, 'The server has no kernel: `subimago setup` gets it.'),
+      h('div', { class: 'dim', style: 'margin-top:.5rem' }, 'These are files on the server.'),
     ];
   }
 
