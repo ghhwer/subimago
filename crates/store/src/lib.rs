@@ -1,7 +1,10 @@
-//! The layers in a directory: what is there, by what name, and removing it. The command line and `subimago-server` share this
-//! folder, and nothing else.
+//! The store of a project, which is the layers in a directory: what is there, by what name, and removing it. Only the command line
+//! uses it. What it shares with `subimago-server` is [`release`], and how settings files are written ([`toml`]).
 //!
 //! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `subimago init` or `make layer` names.
+
+pub mod release;
+pub mod toml;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,8 +24,6 @@ pub struct Layer {
     /// `None`: damaged.
     pub manifest: Option<Manifest>,
     pub saved: SystemTime,
-    /// Of the manifest, in bytes.
-    pub size: u64,
     /// The stack it was made on, base first, when that can be worked out.
     pub chain: Option<Vec<Digest>>,
 }
@@ -53,21 +54,12 @@ pub struct Layers {
     names: BTreeMap<String, Digest>,
 }
 
-/// What each file of a store was found to be, while its size and time stay the same, so that a server need not read them all
-/// for every request. `None`: not a manifest.
-#[derive(Default)]
-pub struct Seen(HashMap<Digest, ((SystemTime, u64), Option<Option<Manifest>>)>);
-
 fn valid_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase()) && name.len() <= 64 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
 }
 
 impl Layers {
     pub fn open(store: PathBuf) -> Result<Self, String> {
-        Self::open_seen(store, &mut Seen::default())
-    }
-
-    pub fn open_seen(store: PathBuf, seen: &mut Seen) -> Result<Self, String> {
         let mut names = BTreeMap::new();
         for e in std::fs::read_dir(store.join("names")).into_iter().flatten().flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
@@ -80,27 +72,15 @@ impl Layers {
             let hint = if e.kind() == std::io::ErrorKind::NotFound { " (`subimago init` gets the kernel and the bases)" } else { "" };
             format!("the store {}: {e}{hint}", store.display())
         })?;
-        let mut now = HashMap::new();
         for e in dir {
             let e = e.map_err(|e| e.to_string())?;
             let Some(digest) = e.file_name().to_str().and_then(parse_hex) else { continue };
             // It may be gone by now.
             let Ok(md) = e.metadata() else { continue };
-            let saved = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let state = (saved, md.len());
-            let found = match seen.0.remove(&digest).filter(|s| s.0 == state) {
-                Some((_, found)) => found,
-                None => {
-                    let Ok(data) = read_manifest(&e.path()) else { continue };
-                    data.map(|data| if sha256_of(&data) == digest { Manifest::decode(&data, &Limits::default()).ok() } else { None })
-                }
-            };
-            if let Some(manifest) = &found {
-                all.insert(digest, Layer { digest, manifest: manifest.clone(), saved, size: md.len(), chain: None });
-            }
-            now.insert(digest, (state, found));
+            let Ok(Some(data)) = read_manifest(&e.path()) else { continue };
+            let manifest = if sha256_of(&data) == digest { Manifest::decode(&data, &Limits::default()).ok() } else { None };
+            all.insert(digest, Layer { digest, manifest, saved: md.modified().unwrap_or(SystemTime::UNIX_EPOCH), chain: None });
         }
-        seen.0 = now;
         let mut layers = Self { store: DirStore(store), all, names };
         layers.add_chains();
         Ok(layers)

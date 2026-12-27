@@ -25,7 +25,7 @@ const big = Buffer.from(Array.from({ length: 3 << 20 }, (_, i) => (i * 7) % 251)
 let relay, relayUrl, web, webPort;
 
 before(async () => {
-  relay = await startServer('--kernels', '/nowhere', '--allow-private');
+  relay = await startServer('--allow-private');
   relayUrl = `${relay?.url}/relay`;
   web = http.createServer((req, res) => {
     if (req.method === 'POST') {

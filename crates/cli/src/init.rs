@@ -12,6 +12,7 @@
 
 use crate::config::{self, Config, PROJECT_FILE, STATE_DIR};
 use crate::lock::{Lock, LOCK_FILE};
+use subimago_store::release::check_project_name;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use subimago_machine::vfs::sha256::sha256;
@@ -270,7 +271,7 @@ pub struct Options {
 fn name_of(dir: &Path) -> Result<String, String> {
     let name = at(dir, dir.canonicalize())?.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).collect();
-    config::check_project_name(&name).map_err(|e| format!("the directory's name does not do for the project, so give one with --name: {e}"))?;
+    check_project_name(&name).map_err(|e| format!("the directory's name does not do for the project, so give one with --name: {e}"))?;
     Ok(name)
 }
 
@@ -289,7 +290,7 @@ fn init_with(dir: &Path, o: &Options, cache: Option<&Path>) -> Result<String, St
         return Err(format!("{} is there already, so this is a project: `subimago sync` gets its kernel and bases", file.display()));
     }
     if let Some(name) = &o.name {
-        config::check_project_name(name)?;
+        check_project_name(name)?;
     }
     let settings = Config::load_with(None)?;
     let new_dir = !dir.exists();

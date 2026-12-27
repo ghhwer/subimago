@@ -1,0 +1,207 @@
+//! `subimago push` makes a release of the project's layer, with all it was made on and the kernel, and sends it to the project's remote,
+//! a `subimago-server`: what that lacks, and then the release (`subimago_store::release`; the requests are described in
+//! `crates/server/src/releases.rs`). It is the only way for something to leave a project.
+//!
+//! `curl` does the sending. It gets the token on its standard input: arguments can be seen by others on this computer.
+
+use crate::config::{Config, PROJECT_FILE};
+use std::collections::HashMap;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use subimago_machine::vfs::sha256::sha256;
+use subimago_machine::vfs::{hex, parse_hex, Digest};
+use subimago_store::release::{check_release_name, Release, DEV};
+use subimago_store::{Layers, INITRAMFS};
+
+pub const TOKEN: &str = "SUBIMAGO_PUSH_TOKEN";
+/// Of one request, in bytes. A larger file goes alone.
+const BATCH: usize = 8 << 20;
+/// What the server says when files of the release are not there yet.
+const LACKING: u16 = 424;
+
+struct Remote {
+    url: String,
+    token: String,
+    /// Of our own, for what is sent.
+    temp: PathBuf,
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.temp);
+    }
+}
+
+/// Whether the address is one of this computer, so that nobody can listen in.
+fn is_here(url: &str) -> bool {
+    let host = url.split("://").nth(1).unwrap_or_default().split('/').next().unwrap_or_default();
+    let name = host.rsplit_once(':').filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(name, _)| name);
+    matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+impl Remote {
+    fn new(url: &str) -> Result<Self, String> {
+        let token = std::env::var(TOKEN).ok().filter(|t| !t.is_empty()).ok_or(format!("pushing needs the token of {url} in the environment variable {TOKEN}: `subimago-server init` printed it there"))?;
+        if !token.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\') {
+            return Err(format!("{TOKEN} is not a token: it has characters that a token cannot have"));
+        }
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let temp = std::env::temp_dir().join(format!("subimago-push-{}-{since}", std::process::id()));
+        std::fs::create_dir(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
+        Ok(Self { url: url.trim_end_matches('/').into(), token, temp })
+    }
+
+    /// The status and the body of the reply.
+    fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, String), String> {
+        let (url, file) = (format!("{}/push/{path}", self.url), self.temp.join("body"));
+        std::fs::write(&file, body).map_err(|e| format!("{}: {e}", file.display()))?;
+        let mut curl = Command::new("curl")
+            .args(["-sS", "--retry", "3", "--config", "-", "-X", method, "-w", "\n%{http_code}", "--data-binary"])
+            .arg(format!("@{}", file.display()))
+            .args(["-H", "Content-Type: application/octet-stream", "--", &url])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "curl is needed for this, and it is not installed".into() } else { format!("curl: {e}") })?;
+        let told = writeln!(curl.stdin.take().expect("it is a pipe"), "header = \"Authorization: Bearer {}\"", self.token);
+        let out = curl.wait_with_output().map_err(|e| format!("curl: {e}"))?;
+        if !out.status.success() || told.is_err() {
+            return Err(format!("cannot reach {}", self.url));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (body, status) = text.rsplit_once('\n').unwrap_or_default();
+        Ok((status.parse().unwrap_or(0), body.into()))
+    }
+
+    /// The reply, if it is a good one.
+    fn ask(&self, method: &str, path: &str, body: &[u8]) -> Result<String, String> {
+        match self.send(method, path, body)? {
+            (200, reply) => Ok(reply),
+            (status, reply) => Err(self.refused(status, &reply)),
+        }
+    }
+
+    fn refused(&self, status: u16, reply: &str) -> String {
+        // It is another computer's text, and ends up on a terminal.
+        let why: String = reply.trim().chars().filter(|c| !c.is_control()).take(500).collect();
+        match status {
+            401 => format!("{} refused the token in {TOKEN}: {why}", self.url),
+            403 | 409 | 422 | 500 => format!("{}: {why}", self.url),
+            _ => format!("{} answered {status}: is it the address of a subimago-server?", self.url),
+        }
+    }
+}
+
+/// Where the content of a release is on this computer.
+struct Contents {
+    store: PathBuf,
+    /// The kernel and the initramfs, which are not in the store.
+    files: HashMap<Digest, PathBuf>,
+}
+
+impl Contents {
+    fn read(&self, d: &Digest) -> Result<Vec<u8>, String> {
+        let path = self.files.get(d).cloned().unwrap_or_else(|| self.store.join(hex(d)));
+        let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if sha256(&data) == *d { Ok(data) } else { Err(format!("{} is damaged. Nothing was released", path.display())) }
+    }
+}
+
+/// The release that the project describes, of what is built now.
+fn release(config: &Config, layers: &Layers, state: &Path, dev: bool) -> Result<(Release, HashMap<Digest, PathBuf>), String> {
+    let lacks = |what: &str, example: &str| format!("a release needs {what} in {PROJECT_FILE}, such as {example}");
+    let name = config.text("project.name").ok_or_else(|| lacks("`name` in [project]", "name = \"acme/python\""))?;
+    check_release_name(&name).map_err(|e| format!("{PROJECT_FILE}: {e}"))?;
+    let version = if dev { DEV.into() } else { config.text("project.version").ok_or_else(|| lacks("`version` in [project]", "version = \"0.1.0\""))? };
+    let what = config.text("release.layer").ok_or_else(|| lacks("`layer` in [release]", "layer = \"python\""))?;
+    let layer = layers.find(&what).map_err(|e| format!("{e}. `subimago build` makes it"))?;
+    let mut data = config.data();
+    data.sort();
+    let mut files = HashMap::new();
+    let mut file = |name: &str| {
+        let path = state.join(name);
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let d = sha256(&bytes);
+        files.insert(d, path);
+        Ok::<_, String>((d, bytes.len() as u64))
+    };
+    let mut r = Release { name, version, kernel: file("Image")?, initramfs: file(INITRAMFS)?, layers: layers.stack(layer)?, data, secrets: vec![] };
+    r.secrets = r.layers.iter().filter_map(|d| layers.all.get(d)?.manifest.as_ref()).flat_map(|m| m.params.clone()).collect();
+    r.secrets.sort();
+    r.secrets.dedup();
+    Ok((r, files))
+}
+
+/// Send what the remote lacks. Returns how many bytes that were.
+fn send(remote: &Remote, all: &HashMap<Digest, u64>, contents: &Contents) -> Result<u64, String> {
+    let list: String = all.keys().map(|d| hex(d) + "\n").collect();
+    let lacking = remote.ask("POST", "have", list.as_bytes())?;
+    let lacking = lacking.lines().map(|l| parse_hex(l).filter(|d| all.contains_key(d))).collect::<Option<Vec<_>>>().ok_or(format!("{} did not answer as a subimago-server does", remote.url))?;
+    let total: u64 = lacking.iter().map(|d| all[d]).sum();
+    let (mut sent, mut body, show) = (0, Vec::new(), std::io::stderr().is_terminal());
+    eprintln!("subimago: sending {} of {} files, {}", lacking.len(), all.len(), super::size(total));
+    for (i, d) in lacking.iter().enumerate() {
+        let data = contents.read(d)?;
+        body.extend(d);
+        body.extend(u32::try_from(data.len()).map_err(|_| "a file is too large to send")?.to_le_bytes());
+        body.extend(&data);
+        sent += data.len() as u64;
+        let next = lacking.get(i + 1).map_or(usize::MAX, |d| all[d] as usize);
+        if body.len().saturating_add(next) > BATCH {
+            remote.ask("POST", "blobs", &body)?;
+            body.clear();
+            if show {
+                eprint!("\rsubimago: {}%  ", sent * 100 / total.max(1));
+            }
+        }
+    }
+    if show && !lacking.is_empty() {
+        eprintln!();
+    }
+    Ok(sent)
+}
+
+/// Returns what to tell the user.
+pub fn push(config: &Config, layers: &Layers, state: &Path, dev: bool, address: Option<&str>) -> Result<String, String> {
+    let address = match address {
+        Some(a) => super::config::check_address(a).map(|_| a.to_string())?,
+        None => config.text("remote").ok_or("there is no remote to push to: `subimago remote set ADDRESS` sets that of the project, the address of a subimago-server")?,
+    };
+    let (release, files) = release(config, layers, state, dev)?;
+    let called = format!("{}@{}", release.name, release.version);
+    let all = release.blobs(&layers.store)?;
+    let text = release.encode()?;
+    let remote = Remote::new(&address)?;
+    if address.starts_with("http://") && !is_here(&address) {
+        eprintln!("subimago: {address} has no HTTPS: whoever can listen in on the way there gets the token");
+    }
+    eprintln!("subimago: {called} to {address}");
+    let (path, contents) = (format!("releases/{}/{}", release.name, release.version), Contents { store: layers.store.0.clone(), files });
+    let mut sent = 0;
+    // The release goes first too: if the remote does not want it, nothing need be sent. Then again for what it found damaged.
+    for _ in 0..3 {
+        match remote.send("PUT", &path, text.as_bytes())? {
+            (200, reply) if reply.starts_with("it was there") && sent == 0 => return Ok(format!("{called} is at {address} already, just as it is here")),
+            (200, _) => return Ok(format!("pushed {called} to {address}, {} sent{}", super::size(sent), if dev { ". An app gets it only if it asks for @dev" } else { "" })),
+            (LACKING, _) => sent += send(&remote, &all, &contents)?,
+            (status, reply) => return Err(remote.refused(status, &reply)),
+        }
+    }
+    Err(format!("{address} says that files are missing which it was sent. Nothing was released"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_computer_needs_no_https() {
+        for here in ["http://127.0.0.1:8787", "http://localhost", "http://localhost/x", "http://[::1]:80/"] {
+            assert!(is_here(here), "{here}");
+        }
+        for not in ["http://localhost.example", "http://127.0.0.1.example:80", "http://example/localhost", "http://192.168.0.1"] {
+            assert!(!is_here(not), "{not}");
+        }
+    }
+}

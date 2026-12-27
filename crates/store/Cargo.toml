@@ -3,7 +3,7 @@ name = "subimago-store"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "The folder with the kernel and the layers: its format and its rules, shared by the command line and subimago-server."
+description = "The layers of a project and the releases made of them: their formats and rules."
 
 [dependencies]
 subimago-vfs = { path = "../vfs" }

@@ -3,6 +3,8 @@
 //! and the defaults.
 //!
 //! ```toml
+//! remote = "https://subimago.example"  # the subimago-server that `subimago push` sends releases to
+//!
 //! [project]                      # only in subimago.toml, as [release] and [layers]
 //! name = "acme/python"           # a name of its own, or with whose it is before a slash
 //! version = "0.1.0"
@@ -25,6 +27,8 @@
 //! strings on one line.
 
 use super::build::Settings;
+use subimago_store::release::{check_data, check_project_name, check_version};
+use subimago_store::toml::{pairs, parse_line, Line, Value};
 use subimago_store::{check_name, BASES};
 use std::path::{Path, PathBuf};
 
@@ -37,23 +41,9 @@ const STATE: &str = "project.state";
 const PROJECT: [&str; 6] = ["project.name", "project.version", "project.kernel", STATE, "release.layer", DATA];
 /// The only setting that is a list.
 const DATA: &str = "release.data";
+/// The only setting outside a section.
+const REMOTE: &str = "remote";
 const BUILD: [&str; 4] = ["build.memory", "build.disk", "build.cores", "build.timeout"];
-
-/// Numbers are kept as they were written.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Value {
-    One(String),
-    List(Vec<String>),
-}
-
-impl std::fmt::Display for Value {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Value::One(v) => f.write_str(v),
-            Value::List(l) => f.write_str(&l.join(", ")),
-        }
-    }
-}
 
 /// A setting and where it was set.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,112 +61,24 @@ pub struct Config {
     project: Option<PathBuf>,
 }
 
-/// `key = value` of a line, or the `[section]` it starts, or neither.
-enum Line {
-    Section(String),
-    Pair(String, Value),
-    Nothing,
-}
-
-/// The text in quotes that `s` starts with, and what follows it. None if it starts with something else.
-fn parse_text(s: &str) -> Result<Option<(String, &str)>, String> {
-    const OPEN: &str = "the closing quote is missing";
-    if let Some(text) = s.strip_prefix('\'') {
-        return text.split_once('\'').map(|(v, rest)| Some((v.to_string(), rest))).ok_or(OPEN.into());
-    }
-    let Some(text) = s.strip_prefix('"') else { return Ok(None) };
-    let (mut out, mut chars) = (String::new(), text.chars());
-    loop {
-        match chars.next().ok_or(OPEN)? {
-            '"' => return Ok(Some((out, chars.as_str()))),
-            '\\' => out.push(chars.next().filter(|c| matches!(c, '"' | '\\')).ok_or("only \\\" and \\\\ can follow a backslash; '...' takes text as it is")?),
-            c => out.push(c),
-        }
-    }
-}
-
-/// The list after its `[`, and what follows it.
-fn parse_list(s: &str) -> Result<(Vec<String>, &str), String> {
-    let (mut out, mut s) = (Vec::new(), s.trim_start());
-    loop {
-        if let Some(rest) = s.strip_prefix(']') {
-            return Ok((out, rest));
-        }
-        let (text, rest) = parse_text(s)?.ok_or("a list is written [\"a\", \"b\"], on one line")?;
-        out.push(text);
-        s = rest.trim_start();
-        match s.strip_prefix(',') {
-            Some(rest) => s = rest.trim_start(),
-            None if s.starts_with(']') => {}
-            None => return Err("a list is written [\"a\", \"b\"], on one line".into()),
-        }
-    }
-}
-
-fn parse_line(line: &str) -> Result<Line, String> {
-    let only_comment = |rest: &str| rest.trim_start().is_empty() || rest.trim_start().starts_with('#');
-    let line = line.trim();
-    if only_comment(line) {
-        return Ok(Line::Nothing);
-    }
-    if let Some(rest) = line.strip_prefix('[') {
-        let (name, rest) = rest.split_once(']').ok_or("a section is written [name]")?;
-        return if only_comment(rest) { Ok(Line::Section(name.trim().into())) } else { Err("unexpected text after the section".into()) };
-    }
-    let (key, value) = line.split_once('=').ok_or("expected key = value")?;
-    let value = value.trim_start();
-    let (value, rest) = if let Some((text, rest)) = parse_text(value)? {
-        (Value::One(text), rest)
-    } else if let Some(list) = value.strip_prefix('[') {
-        let (list, rest) = parse_list(list)?;
-        (Value::List(list), rest)
-    } else {
-        let end = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
-        if end == 0 {
-            return Err("a value is a \"text\", a whole number or a list of texts".into());
-        }
-        (Value::One(value[..end].into()), &value[end..])
-    };
-    if !only_comment(rest) {
-        return Err("unexpected text after the value".into());
-    }
-    Ok(Line::Pair(key.trim().into(), value))
-}
-
 /// Whether the value is a path, relative to the file.
 fn is_path(key: &str) -> bool {
     key == STATE || key.starts_with("layers.")
 }
 
-/// `python` or `acme/python`.
-pub fn check_project_name(name: &str) -> Result<(), String> {
-    let (owner, own) = name.split_once('/').map_or((None, name), |(a, b)| (Some(a), b));
-    owner.map_or(Ok(()), check_name).and_then(|_| check_name(own)).map_err(|e| format!("the project's name is written python or acme/python: {e}"))
-}
-
-pub fn check_version(key: &str, v: &str) -> Result<(), String> {
-    let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (p == "0" || !p.starts_with('0')) && p.parse::<u32>().is_ok();
-    if v.split('.').count() == 3 && v.split('.').all(number) { Ok(()) } else { Err(format!("{key} is three numbers, such as \"0.1.0\"")) }
-}
-
-/// Paths in the guest, written in one way only, so that they can be compared.
-fn check_data(paths: &[String]) -> Result<(), String> {
-    for (i, p) in paths.iter().enumerate() {
-        let parts = p.strip_prefix('/').ok_or(format!("{DATA}: {p:?} does not start with /"))?;
-        if parts.split('/').any(|c| matches!(c, "" | "." | "..")) || p.chars().any(char::is_control) {
-            return Err(format!("{DATA}: {p:?} must be a directory below /, without . or .. and no / at its end"));
-        }
-        if let Some(o) = paths[..i].iter().find(|o| Path::new(p).starts_with(o) || Path::new(o).starts_with(p)) {
-            return Err(format!("{DATA}: {p:?} and {o:?} overlap"));
-        }
+/// The address of a server. It goes into a file that others see, and on `curl`'s command line, so there is no password in it.
+pub fn check_address(address: &str) -> Result<(), String> {
+    let host = address.strip_prefix("https://").or_else(|| address.strip_prefix("http://"));
+    if host.is_some_and(|h| !h.is_empty() && !h.starts_with('/') && h.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/[]%".contains(&b))) {
+        return Ok(());
     }
-    Ok(())
+    Err(format!("{address:?} is not the address of a server, such as https://subimago.example"))
 }
 
 /// Refuse a key there is not, or a value it cannot have.
 fn check(key: &str, value: &Value) -> Result<(), String> {
     let value = match value {
-        Value::List(paths) if key == DATA => return check_data(paths),
+        Value::List(paths) if key == DATA => return check_data(DATA, paths),
         Value::One(_) if key == DATA => return Err(format!("{DATA} is a list, such as [\"/home\"]")),
         Value::List(_) => return Err(format!("{key} is one value, not a list")),
         Value::One(v) => v,
@@ -188,11 +90,12 @@ fn check(key: &str, value: &Value) -> Result<(), String> {
         "project.name" => return check_project_name(value),
         "project.version" | "project.kernel" => return check_version(key, value),
         "release.layer" => return if BASES.contains(&value.as_str()) { Ok(()) } else { check_name(value) },
+        REMOTE => return check_address(value),
         STATE => {}
         "kernels" | "store" => return Err(format!("there is no setting {key:?} any more: `state` in [project] is the folder with the kernel, and with the layers in `store`")),
         _ => match key.strip_prefix("layers.") {
             Some(name) => check_name(name)?,
-            None => return Err(format!("unknown setting {key:?}: there are {} and layers.NAME", [&PROJECT[..], &BUILD[..]].concat().join(", "))),
+            None => return Err(format!("unknown setting {key:?}: there are {} and layers.NAME", [&[REMOTE][..], &PROJECT, &BUILD].concat().join(", "))),
         },
     }
     if value.is_empty() || value.chars().any(char::is_control) {
@@ -206,20 +109,7 @@ fn check(key: &str, value: &Value) -> Result<(), String> {
 
 /// What the user's file cannot say, because it differs between projects.
 fn check_file(key: &str, user: bool) -> Result<(), String> {
-    if user && !BUILD.contains(&key) { Err(format!("{key} belongs in a project's {PROJECT_FILE}")) } else { Ok(()) }
-}
-
-/// What a file says: the number of the line, `section.key` and the value.
-pub fn pairs(text: &str, file: &Path) -> Result<Vec<(usize, String, Value)>, String> {
-    let (mut section, mut out) = (String::new(), Vec::new());
-    for (i, line) in text.lines().enumerate() {
-        match parse_line(line).map_err(|e| format!("{}:{}: {e}", file.display(), i + 1))? {
-            Line::Section(name) => section = name + ".",
-            Line::Pair(key, value) => out.push((i + 1, section.clone() + &key, value)),
-            Line::Nothing => {}
-        }
-    }
-    Ok(out)
+    if user && key != REMOTE && !BUILD.contains(&key) { Err(format!("{key} belongs in a project's {PROJECT_FILE}")) } else { Ok(()) }
 }
 
 fn parse(text: &str, file: &Path, user: bool) -> Result<Vec<Found>, String> {
@@ -345,9 +235,22 @@ impl Config {
         self.project.as_deref()
     }
 
+    /// A setting that is one value.
+    pub fn text(&self, key: &str) -> Option<String> {
+        self.get(key).map(|f| f.value.to_string())
+    }
+
     /// The version of Subimago whose kernel the project uses, if it says so.
     pub fn kernel(&self) -> Option<String> {
-        self.get("project.kernel").map(|f| f.value.to_string())
+        self.text("project.kernel")
+    }
+
+    /// The directories of a release that belong to who uses it.
+    pub fn data(&self) -> Vec<String> {
+        match self.get(DATA) {
+            Some(Found { value: Value::List(l), .. }) => l.clone(),
+            _ => vec![],
+        }
     }
 
     pub fn build(&self) -> Settings {
@@ -371,7 +274,7 @@ impl Config {
 
     pub fn show(&self) -> String {
         let mut out = String::new();
-        for key in PROJECT.iter().chain(&BUILD) {
+        for key in [REMOTE].iter().chain(&PROJECT).chain(&BUILD) {
             let (value, from) = match self.get(key) {
                 Some(f) => (f.value.to_string(), f.from.as_str()),
                 None if *key == STATE => (self.state().map_or("-".into(), |s| s.display().to_string()), "default"),
@@ -391,7 +294,8 @@ impl Config {
 pub fn new_project(name: &str, kernel: &str, state: Option<&str>) -> Result<String, String> {
     let text = format!(
         "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nkernel = \"{kernel}\" # the Linux kernel and the bases of this version of Subimago\n\n\
-         # The layers that `subimago build` makes, and their recipes:\n# [layers]\n# python = \"recipes/python.recipe\"\n"
+         # The layers that `subimago build` makes, and their recipes:\n# [layers]\n# python = \"recipes/python.recipe\"\n\n\
+         # What `subimago push` releases, from one of them and all it is made on:\n# [release]\n# layer = \"python\"\n"
     );
     let text = match state {
         Some(dir) => edit(&text, STATE, dir)?,
@@ -452,6 +356,9 @@ mod tests {
             ("[project]\nversion = \"1.0\"", "three numbers"),
             ("[project]\nversion = \"1.0.01\"", "three numbers"),
             ("[project]\nkernel = \"v1.0.0\"", "three numbers"),
+            ("remote = \"example.com\"", "https://"),
+            ("remote = \"https://me:pass@example.com\"", "https://"),
+            ("remote = \"https://\"", "https://"),
             ("[build]\ncores = 99", "1 to 16"),
             ("[build]\ncores = 1.5", "after the value"),
             ("[build]\ncores = 1\ncores = 2", "twice"),
@@ -516,6 +423,9 @@ mod tests {
         }
         assert_eq!(text, "[build]\ncores = 4\nmemory = 512\n\n[project]\nstate = \"a \\\"b\\\" \\\\c\"\nversion = \"0.1.0\"\n");
         assert_eq!(values(&text)[2].1, "/p/a \"b\" \\c");
+        let text = edit(&text, REMOTE, "https://a.example").and_then(|t| edit(&t, REMOTE, "http://localhost:8787")).unwrap();
+        assert!(text.starts_with("remote = \"http://localhost:8787\"\n[build]\n"), "{text}");
+        assert!(parse("remote = \"https://a.example\"", Path::new("/u/f"), true).is_ok());
         let kept = edit("# top\n[release]\ndata = [\"/a\"] # note\n\n[build] # how\ncores = 1\n", "build.disk", "7").unwrap();
         assert_eq!(kept, "# top\n[release]\ndata = [\"/a\"] # note\n\n[build] # how\ncores = 1\ndisk = 7\n");
     }
