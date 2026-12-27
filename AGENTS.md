@@ -25,6 +25,8 @@ filesystem and the relay.
 ## Tests can pass by skipping
 
 Check the skip count before saying something is tested.
+On GitHub (`.github/workflows/tests.yml`, for each pull request to `main`) a skip is a failure, so what a new test needs has to
+be built there too.
 
 | Needs | For |
 |---|---|
