@@ -3,8 +3,7 @@
 // Set from outside:  changes ([{ kind, size, path }] or null)
 // Events (bubbling): refresh-changes
 
-import { fmtBytes } from '../../sdk/index.js';
-import { Panel, h } from './ui.js';
+import { Panel, h, fmtBytes } from './ui.js';
 
 class ChangesPanel extends Panel {
   #changes = null;

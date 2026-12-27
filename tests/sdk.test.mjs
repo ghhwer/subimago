@@ -1,15 +1,14 @@
-// The SDK as a developer meets it: what may be imported, and the promises of Machine and LayerServer. The Worker and the
-// server are stubs; the page tests and tests/layers.test.mjs use the real ones.
+// The SDK as a developer meets it: what may be imported, and the promises of Machine and Remote. The Worker and the server are stubs;
+// tests/push.test.mjs and the page tests use a real server.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import * as sdk from '../sdk/index.js';
-import { fakeAgent } from './fake-agent.mjs';
+import { parseRelease } from '../sdk/remote.js';
+import { makeRelease, sha } from './start-server.mjs';
 
-const { Machine, LayerServer, runCommands } = sdk;
+const { Machine, Remote } = sdk;
 const root = new URL('..', import.meta.url).pathname;
-const sha = (b) => createHash('sha256').update(b).digest('hex');
 const bytes = (s) => new TextEncoder().encode(s);
 
 test('the demo uses the public API only, and the SDK knows nothing of the demo', () => {
@@ -21,6 +20,12 @@ test('the demo uses the public API only, and the SDK knows nothing of the demo',
   assert.ok(web.some(([, to]) => to === '../../sdk/index.js') && own.length > 10);
   for (const [file, to] of web) assert.ok(to === '../../sdk/index.js' || /^\.\/[\w-]+\.js$/.test(to), `${file} imports ${to}`);
   for (const [file, to] of own) assert.match(to, /^\.\/[\w-]+\.js$/, `${file} imports ${to}`);
+});
+
+test('layers, stacks and kernels are no concern of an app', async () => {
+  assert.deepEqual(Object.keys(sdk).sort(), ['Machine', 'Remote', 'deleteSecret', 'dropReleases', 'hasMemory64', 'keptReleases', 'saveSecret', 'savedSecrets', 'secretFromFile']);
+  const m = await boot();
+  for (const name of ['commit', 'stack', 'layers']) assert.ok(!(name in m), name);
 });
 
 let workers, asked, files;
@@ -41,61 +46,87 @@ beforeEach(() => {
   };
 });
 
-const serve = (url, ...lines) => {
-  const m = bytes(`subimago-layer 1\nbuilt_on -\nsealed 0\n${lines.map((l) => `${l}\n`).join('')}`);
-  files.set(`${url}blob/${sha(m)}`, m);
-  return sha(m);
+/** Have the server at `url` answer with a release. */
+const serve = (url, more) => {
+  const r = makeRelease(more);
+  for (const [d, b] of r.files) files.set(`${url}blob/${d}`, b);
+  files.set(`${url}releases/${r.name}`, bytes(r.text));
+  files.set(`${url}releases/${r.name}/${r.version}`, bytes(r.text));
+  return r;
 };
-const boot = async (more = {}, ...lines) => {
-  const server = new LayerServer('../layers'), base = serve('../layers/', ...lines);
-  return Machine.boot({ server, stack: await server.readStack([base]), kernel: bytes('k'), initramfs: bytes('i'), ...more });
+const boot = async (options = {}, more = {}) => {
+  serve('../server/', more);
+  return Machine.boot({ release: await new Remote('../server').release('acme/python'), ...options });
 };
 
-test('a layer server is where its URL says, and what it sends is checked', async () => {
-  const server = new LayerServer('https://layers.example/v1');
-  const good = serve('https://layers.example/v1/', 'D a 755 0 0 0'), swapped = sha('x');
-  files.set(server.blobUrl(swapped), bytes('y'));
-  assert.equal((await server.get(good)).status, 'ok');
-  assert.deepEqual(await server.get(swapped), { status: 'corrupt' });
-  assert.deepEqual(await server.get(sha('nowhere')), { status: 'missing' });
-  assert.deepEqual([...await server.verify([good, swapped])], [[swapped, 'corrupt']]);
-  await assert.rejects(server.readStack([good, swapped]), { layer: 1, status: 'corrupt' });
-  await assert.rejects(server.layers(), { status: 404 });
-  assert.ok(asked.every((u) => u.startsWith('https://layers.example/v1/')));
+test('a release is read as the command line writes it, and nothing else is', () => {
+  const text = readFileSync(`${root}tests/release.txt`, 'utf8'), d = (n) => `0${n}`.repeat(32);
+  assert.deepEqual(parseRelease(text), { name: 'acme/python', version: '0.1.0', kernel: { digest: d(1), bytes: 7 }, initramfs: { digest: d(2), bytes: 8 }, layers: [d(3), d(4)], data: ['/home', '/work space'], secrets: ['A', 'B'] });
+  for (const [from, to, why] of [['release 1', 'release 2', /another format/], ['subimago-', '<html>', /did not send a release/], ['secret B\n', 'secret B', /cut short/], ['data ', 'date ', /not understood/], [/layer .*\n/g, '', /not complete/],
+    ['kernel 01', 'kernel ../01', /not complete/], [' 7\n', '\n', /not complete/], ['name acme/python\n', '', /not complete/], ['version 0.1.0', 'version 0.1.0\nversion 0.2.0', /not understood/]]) assert.throws(() => parseRelease(text.replace(from, to)), why, String(from));
 });
 
-test('a machine is told where things are in absolute URLs, and gets only the secrets its stack asks for', async () => {
-  const text = 'k={{subimago:KEY}}', d = sha(text);
-  files.set(`../layers/blob/${d}`, bytes(text));
-  const lines = ['P KEY', `T conf 600 0 0 0 ${text.length} ${d}:${text.length}`];
-  await assert.rejects(boot({}, ...lines), /needs a value for KEY/);
+test('a remote gives a release by its name and version, and what it is made of is checked', async () => {
+  const remote = new Remote('https://server.example/v1'), url = 'https://server.example/v1/';
+  const made = serve(url, { version: '1.2.0', secrets: [], data: ['/home'] });
+  const r = await remote.release('acme/python');
+  assert.deepEqual({ ...r }, { name: 'acme/python', version: '1.2.0', secrets: [], data: ['/home'] }, 'no digests');
+  assert.equal((await remote.release('acme/python@1.2.0')).version, '1.2.0');
+  await assert.rejects(remote.release('acme/python@1.3.0'), { status: 404 });
+  await assert.rejects(remote.releases(), { status: 404 });
+  const before = asked.length;
+  for (const bad of ['python', 'acme/python/x', 'acme/../x', 'acme/python@latest', 'acme/python@1.2', 'acme/python@', 'a/b@1.0.0@dev', undefined]) await assert.rejects(remote.release(bad), /is not a release/, String(bad));
+  assert.equal(asked.length, before, 'the server is not asked for those');
+  assert.ok(asked.every((u) => u.startsWith(url)));
+
+  // Another release than the one that was asked for, and `dev` for who did not ask for it.
+  files.set(`${url}releases/acme/other`, bytes(made.text));
+  await assert.rejects(remote.release('acme/other'), /sent acme\/python@1\.2\.0 for acme\/other/);
+  files.set(`${url}releases/acme/python`, bytes(made.text.replace('version 1.2.0', 'version dev')));
+  await assert.rejects(remote.release('acme/python'), /sent acme\/python@dev/);
+
+  for (const d of [sha('a kernel'), made.layers[0]]) {
+    const good = files.get(`${url}blob/${d}`);
+    files.set(`${url}blob/${d}`, bytes('swapped'));
+    await assert.rejects(Machine.boot({ release: r }), /damaged on the server/);
+    files.delete(`${url}blob/${d}`);
+    await assert.rejects(Machine.boot({ release: r }), /missing on the server/);
+    files.set(`${url}blob/${d}`, good);
+  }
+  for (const bad of [undefined, 'acme/python', { ...r }]) await assert.rejects(Machine.boot({ release: bad }), /boot\(\) needs a release/);
   assert.equal(workers.length, 0);
-  const m = await boot({ secrets: { KEY: 'v', OTHER: 'w' }, network: { token: 't' } }, ...lines);
+  await Machine.boot({ release: r });
+  assert.equal(workers.length, 1);
+});
+
+test('a machine is told where things are in absolute URLs, and gets only the secrets its release asks for', async () => {
+  const more = { layers: [['D etc 755 0 0 0', 'F etc/a 644 0 0 0 {hello}'], ['P KEY', 'T conf 600 0 0 0 {k={{subimago:KEY}}}']], secrets: ['KEY'] };
+  await assert.rejects(boot({}, more), /acme\/python needs a value for KEY/);
+  assert.equal(workers.length, 0);
+  const m = await boot({ secrets: { KEY: 'v', OTHER: 'w' }, network: { token: 't' } }, more), made = makeRelease(more);
   const [w] = workers, [start] = w.sent;
   assert.match(w.url, /\/sdk\/worker\.js$/);
   assert.deepEqual(start.fs.params, { KEY: 'v' });
-  assert.equal(start.fs.serverUrl, 'https://app.example/layers/');
-  assert.equal(start.fs.blobs.length, 2, 'the manifest and the template');
-  assert.deepEqual(start.net, { relayUrl: 'https://app.example/layers/relay', token: 't', allowPrivate: false });
+  assert.equal(start.fs.serverUrl, 'https://app.example/server/');
+  assert.deepEqual([start.fs.base, start.fs.layers], [made.layers[0], [made.layers[1]]]);
+  assert.deepEqual([start.kernel, start.initrd].map((b) => new TextDecoder().decode(b)), ['a kernel', 'an initramfs']);
+  assert.equal(start.fs.blobs.length, 3, 'the manifests and the template: other data comes later');
+  assert.deepEqual(start.fs.ahead.map((c) => c.digest), [sha('hello'), sha('k={{subimago:KEY}}')]);
+  assert.deepEqual(start.net, { relayUrl: 'https://app.example/server/relay', token: 't', allowPrivate: false });
   assert.match(start.cmdline, / subimago\.epoch=\d+$/);
   assert.equal(m.network, start.net.relayUrl);
   assert.deepEqual(m.build, { file: 'subimago.wasm', why: 'default', threads: false });
+  assert.deepEqual(m.release, { name: 'acme/python', version: '0.1.0', bytes: 23 });
 });
 
 test('a machine has a network only if the app asks for one, and it may be that of another server', async () => {
   const net = async (more) => { const m = await boot(more); return [m.network, workers.at(-1).sent[0].net]; };
   for (const off of [{}, { network: false }, { network: null }]) assert.deepEqual(await net(off), [null, null]);
-  assert.equal((await net({ network: true }))[0], 'https://app.example/layers/relay');
+  assert.equal((await net({ network: true }))[0], 'https://app.example/server/relay');
   assert.equal((await net({ network: { url: 'https://net.example/r' } }))[0], 'https://net.example/r');
 });
 
-test('a stack that does not check out is not booted', async () => {
-  const report = { error: null, layers: [{ index: 0, usable: false, status: 'corrupt' }] };
-  await assert.rejects(Machine.boot({ server: new LayerServer(), stack: { digests: ['x'], manifests: [], parsed: [null], report } }), /layer 0 is corrupt/);
-  assert.equal(workers.length, 0);
-});
-
-test('commit and changes answer, a refusal leaves the machine running, and its end settles what is open', async () => {
+test('changes are answered, and the end of a machine settles what is open', async () => {
   const m = await boot(), [w] = workers;
   const tell = (data) => w.onmessage({ data });
   const heard = [];
@@ -105,31 +136,14 @@ test('commit and changes answer, a refusal leaves the machine running, and its e
   tell({ type: 'output', data: bytes('b') });
   assert.deepEqual(heard, ['a']);
 
-  const refused = m.commit({ known: ['d'] }), list = m.changes();
-  assert.deepEqual(w.sent.slice(1), [{ type: 'commit', known: ['d'] }, { type: 'changes' }]);
+  const list = m.changes();
+  assert.deepEqual(w.sent.slice(1), [{ type: 'changes' }]);
   tell({ type: 'changes', changes: [{ kind: 'A', size: 1, path: 'x' }] });
-  tell({ type: 'commit-failed', message: 'refused: /etc/key' });
-  await assert.rejects(refused, /refused: \/etc\/key/);
   assert.deepEqual(await list, [{ kind: 'A', size: 1, path: 'x' }]);
-
-  const saved = m.commit();
-  tell({ type: 'commit', digest: null, blobs: [] });
-  assert.deepEqual(await saved, { digest: null, blobs: [] });
-  const open = m.commit();
+  const open = m.changes();
   m.stop();
   await assert.rejects(open, /stopped/);
   assert.equal(w.ended, true);
-});
-
-test('commands stop the machine when they fail', async () => {
-  const m = await boot(), [w] = workers;
-  const agent = fakeAgent(w, ([, , command]) => (/false/.test(command) ? { print: 'why\n', status: 1 } : {}));
-  const lines = [];
-  const run = runCommands(m, ['false', 'never'], { log: (l) => lines.push(l) });
-  await assert.rejects(run, /failed with status 1/);
-  assert.equal(w.ended, true);
-  assert.deepEqual(lines.slice(-2), ['RUN false', 'why']);
-  assert.ok(!agent.seen.some((a) => /never/.test(a[2])));
 });
 
 test('commands and terminals of a machine that ends or has no agent are told so', async (t) => {

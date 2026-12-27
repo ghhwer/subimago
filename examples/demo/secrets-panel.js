@@ -1,4 +1,4 @@
-// <subimago-secrets>: the secrets this browser keeps, by the name layers ask for them. Values are never shown.
+// <subimago-secrets>: the secrets this browser keeps, by the name releases ask for them. Values are never shown.
 //
 // Set from outside:  names (of the saved secrets), notice
 // Events (bubbling): secret-save {name, value: string | File}, secret-delete {name}
@@ -12,8 +12,8 @@ class SecretsPanel extends Panel {
 
   body() {
     return [
-      h('div', { class: 'dim' }, 'A layer can hold files with a {{subimago:NAME}} placeholder. When you boot a stack that asks for a name saved here, it gets the value without asking you.'),
-      h('div', { class: 'notice', style: 'margin-top:.5rem' }, 'Secrets are kept in this browser only, not encrypted: anyone who can use this browser profile can get at them. They are never sent to the layer store. A machine you give one to can read it, so check which layers ask before you boot.'),
+      h('div', { class: 'dim' }, 'A release can hold files with a {{subimago:NAME}} placeholder. When you boot one that asks for a name saved here, it gets the value without asking you.'),
+      h('div', { class: 'notice', style: 'margin-top:.5rem' }, 'Secrets are kept in this browser only, not encrypted: anyone who can use this browser profile can get at them. They are never sent to the server. A machine you give one to can read it, so check what asks before you boot.'),
       h('h4', {}, 'Saved secrets'),
       this.#names.length ? this.#names.map((n) => this.#card(n)) : h('div', { class: 'dim' }, 'None yet.'),
       h('h4', {}, 'Add a secret'),

@@ -28,7 +28,7 @@
   .view.active, .view.active .screen.active { visibility: visible; }
   #stage { flex: 1; min-width: 0; position: relative; }
   #setup { flex-direction: column; }
-  #setup > subimago-stack { flex: 1; --content: 56rem; }
+  #setup > subimago-releases { flex: 1; --content: 56rem; }
   #termwrap { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
   #terms { display: flex; align-items: stretch; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 13px; }
   #terms .tab { display: flex; align-items: center; gap: .3rem; min-width: 0; padding: .3rem .3rem .3rem .8rem; color: var(--dim); border-right: 1px solid var(--line); border-bottom: 2px solid transparent; cursor: pointer; }
@@ -44,11 +44,6 @@
   /* As above: what is hidden keeps its size. */
   .pane { position: absolute; inset: .6rem; visibility: hidden; }
   .view.active .screen.active .pane.active { visibility: visible; }
-  #left { width: 19rem; max-width: 30vw; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--panel); }
-  #left subimago-stack { flex: 1; }
-  #again { margin: .6rem; }
-  #again[hidden], #left[hidden] { display: none; }
-  subimago-layers { flex: 1; --content: 60rem; }
   nav#tabs { display: flex; gap: .2rem; }
   nav#tabs button { background: none; color: var(--dim); border-radius: 0; border-bottom: 2px solid transparent; }
   nav#tabs button[aria-selected=true] { color: var(--fg); border-bottom-color: var(--accent); }
@@ -81,7 +76,6 @@
   /* The side panels' handles, at the window's edges. The right ones are greyed out while no machine is up. */
   .rail { display: flex; flex-direction: column; background: var(--panel); }
   #rail { border-left: 1px solid var(--line); }
-  #stackrail { border-right: 1px solid var(--line); }
   .rail button { writing-mode: vertical-rl; background: none; color: var(--dim); border-radius: 0; border-left: 2px solid transparent; padding: .9rem .35rem; }
   .rail button:hover:not(:disabled) { color: var(--fg); }
   .rail button[aria-pressed=true] { color: var(--fg); border-left-color: var(--accent); }
@@ -93,15 +87,14 @@
   <h1>Subimago <small>ARM64 Linux in WebAssembly</small></h1>
   <nav id="tabs" role="tablist">
     <button id="tab-machine" role="tab" aria-selected="true">Machine</button>
-    <button id="tab-layers" role="tab" aria-selected="false">Layers</button>
     <button id="tab-secrets" role="tab" aria-selected="false">Secrets</button>
   </nav>
   <button id="stop" class="secondary" disabled>Stop</button>
+  <button id="again" class="secondary" hidden>Set up a new machine</button>
   <details id="health">
     <summary class="chip" id="healthsummary" role="status">checking services</summary>
     <ul>
-      <li title="lists the kernels and bases to boot">kernels and bases <span id="bootablestate" class="chip">checking</span></li>
-      <li title="serves the file system to the machine as it reads">layer store <span id="storestate" class="chip">checking</span></li>
+      <li title="what can be booted, and its files as a machine reads them">releases <span id="releasestate" class="chip">checking</span></li>
       <li title="gives the machine its network">network <span id="networkstate" class="chip">checking</span></li>
     </ul>
   </details>
@@ -112,33 +105,25 @@
     <div id="view-machine" class="view active">
       <div id="stage">
         <div id="setup" class="screen active">
-          <subimago-stack id="picker"></subimago-stack>
+          <subimago-releases id="picker"></subimago-releases>
           <div id="bootbar">
             <div id="params" hidden></div>
             <button id="boot">Boot Linux</button>
             <details>
-              <summary>Boot options: memory, cores, disk, network, kernel</summary>
+              <summary>Boot options: memory, cores, disk, network</summary>
               <div>
                 <label title="The guest's RAM. 2 GiB and more uses the 64-bit build, which is slower and runs one core at a time">memory <select id="ram"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option><option value="2048">2 GiB</option><option value="4096">4 GiB</option></select></label>
                 <label title="Several run at once, each on a core of this computer">cores <select id="cores"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
                 <label title="How much the machine can write before its disk is full. Kept in this tab's memory, and gone when the machine stops">writable disk <select id="disk"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option></select></label>
-                <label title="Files come from the layer store. Ahead: all of them, in the background, so programs do not wait for each one. As needed: only what is opened, which saves memory and traffic">load layers <select id="load"><option value="ahead">ahead</option><option value="needed">as needed</option></select></label>
-                <label title="Through the server that has the layers. Off: the machine has no network card"><input id="network" type="checkbox"> network</label>
-                <label title="Only if the server was started with --token. Not saved.">token <input id="token" type="password" autocomplete="off"></label>
-                <label>kernel <select id="kernel"></select></label>
+                <label title="Files come from the server. Ahead: all of them, in the background, so programs do not wait for each one. As needed: only what is opened, which saves memory and traffic">load files <select id="load"><option value="ahead">ahead</option><option value="needed">as needed</option></select></label>
+                <label title="Through the server that has the releases. Off: the machine has no network card"><input id="network" type="checkbox"> network</label>
+                <label title="Only if the server was started with --network-token. Not saved.">token <input id="token" type="password" autocomplete="off"></label>
                 <label>cmdline <input id="cmdline" type="text" value="console=ttyS0 panic=-1 rdinit=/init"></label>
               </div>
             </details>
           </div>
         </div>
         <div id="console" class="screen">
-          <div id="stackrail" class="rail">
-            <button id="stacktoggle" title="Show or hide the running stack" aria-controls="left" aria-pressed="false">Stack</button>
-          </div>
-          <aside id="left" hidden>
-            <subimago-stack id="running" readonly></subimago-stack>
-            <button id="again" class="secondary" hidden>Set up a new machine</button>
-          </aside>
           <div id="termwrap">
             <div id="terms" role="tablist" aria-label="terminals"></div>
             <div id="panes"></div>
@@ -151,9 +136,6 @@
         <button id="machinetoggle" title="CPU, memory, caches and disk, live" aria-controls="machine" aria-pressed="false" disabled>Performance</button>
         <button id="changestoggle" title="What the machine changed on disk since boot" aria-controls="changes" aria-pressed="false" disabled>Changes</button>
       </div>
-    </div>
-    <div id="view-layers" class="view">
-      <subimago-layers id="layers"></subimago-layers>
     </div>
     <div id="view-secrets" class="view">
       <subimago-secrets id="secrets"></subimago-secrets>

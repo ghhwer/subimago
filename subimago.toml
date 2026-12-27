@@ -1,5 +1,8 @@
-# This repository as a project: `subimago` uses what `make linux layer` builds.
+# This repository as a project: `subimago` uses what `make linux layer` builds, and `make serve` pushes this release for the demo.
 [project]
-name = "subimago"
+name = "subimago/demo"
 version = "0.0.1"
 state = "image/cache/linux"
+
+[release]
+layer = "alpine"

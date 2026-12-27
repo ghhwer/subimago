@@ -2,8 +2,8 @@
 //
 // Started by Machine (machine.js), which speaks this protocol. URLs in it are absolute: here, a relative one would not mean what it does in the page.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory: cores run at once), fs?: {base, layers, blobs, params: {NAME: value}, draft?, spaceMib?, serverUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'commit', known:[hex]} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
-// worker -> main: {type:'output', data} | {type:'guest', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'commit-failed', message} | {type:'error', message}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory: cores run at once), fs?: {base, layers, blobs, params: {NAME: value}, spaceMib?, serverUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
+// worker -> main: {type:'output', data} | {type:'guest', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './emulator.js';
 import { NetBridge } from './net.js';
 import { loadShared, startCores } from './cores.js';
@@ -15,7 +15,7 @@ let sm = null;
 let jit = null; // what the JIT has installed so far: { installed, bytes, installMs }
 let slice = SLICE;
 let net = null; // the guest's way out, when a relay was configured
-let baseline = new Set(); // blobs the store held at boot, plus every chunk fetched since: a commit never sends these back
+let here = new Set(); // digests of what the machine's store has: from boot, and every chunk fetched since
 let serverUrl = '';
 let fetchedBytes = 0;
 let wake = null;
@@ -117,20 +117,20 @@ function status(state, force = false) {
 
 /** Take what this browser keeps of these chunks. The module hashes it, so a damaged copy is as good as none. */
 async function fromCopies(digests) {
-  for (const [d, bytes] of await keptBlobs(digests)) if (!baseline.has(d) && sm.putBlob(bytes) === d) baseline.add(d);
+  for (const [d, bytes] of await keptBlobs(digests)) if (!here.has(d) && sm.putBlob(bytes) === d) here.add(d);
 }
 
 /** Fill the store in the background. The module hashes what it is given, so a wrong blob is only a wasted download. */
 async function loadAhead(chunks) {
   for (const list of batches(chunks, undefined, (c) => c.len)) await fromCopies(list.map((c) => c.digest));
   const store = (bytes) => {
-    baseline.add(sm.putBlob(bytes));
+    here.add(sm.putBlob(bytes));
     fetchedBytes += bytes.length;
     fetches.bytes += bytes.length;
     fetches.chunks++;
     fetches.ahead++;
   };
-  await downloadAhead({ url: `${serverUrl}blobs/get`, chunks, wanted: (d) => !baseline.has(d), store });
+  await downloadAhead({ url: `${serverUrl}blobs/get`, chunks, wanted: (d) => !here.has(d), store });
 }
 
 async function loop() {
@@ -152,14 +152,14 @@ async function loop() {
       const wanted = sm.fsWanted();
       await fromCopies(wanted);
       await Promise.all(wanted.map(async (d) => {
-        if (baseline.has(d)) return;
+        if (here.has(d)) return;
         try {
           const began = performance.now();
           const res = await fetch(`${serverUrl}blob/${d}`);
           if (!res.ok) throw new Error(String(res.status));
           const bytes = new Uint8Array(await res.arrayBuffer());
           if (sm.putBlob(bytes) !== d) throw new Error('digest mismatch');
-          baseline.add(d);
+          here.add(d);
           fetchedBytes += bytes.length;
           const ms = performance.now() - began;
           fetches.chunks++;
@@ -224,8 +224,8 @@ onmessage = async (e) => {
       });
       if (m.fs) {
         for (const b of m.fs.blobs) sm.putBlob(new Uint8Array(b));
-        sm.attachFs(m.fs.base, m.fs.layers, m.fs.params, m.fs.draft, m.fs.spaceMib);
-        baseline = new Set(sm.storeDigests());
+        sm.attachFs(m.fs.base, m.fs.layers, m.fs.params, null, m.fs.spaceMib);
+        here = new Set(sm.storeDigests());
         if (m.fs.serverUrl) {
           serverUrl = m.fs.serverUrl;
           sm.setLazy(true);
@@ -246,14 +246,6 @@ onmessage = async (e) => {
       loop().catch((err) => postMessage({ type: 'error', message: String(err) }));
     } else if (m.type === 'telemetry') {
       watch(m.on);
-    } else if (m.type === 'commit' && sm) {
-      // Everything the guest changed since boot becomes a new layer; send back the blobs the page doesn't have.
-      const before = new Set([...baseline, ...m.known]);
-      let digest;
-      // The machine is fine and keeps running: the guest can undo what is in the way.
-      try { digest = sm.commit(); } catch (err) { return postMessage({ type: 'commit-failed', message: err.message }); }
-      const blobs = digest ? sm.storeDigests().filter((d) => !before.has(d)).map((d) => ({ digest: d, bytes: sm.getBlob(d) })) : [];
-      postMessage({ type: 'commit', digest, blobs });
     } else if (m.type === 'changes' && sm) {
       postMessage({ type: 'changes', changes: sm.fsChanges() });
     } else if (m.type === 'input' && sm) {

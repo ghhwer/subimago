@@ -1,7 +1,7 @@
 // A running machine, in a Worker of its own (worker.js, which has the protocol).
-import { fetchBytes, pickBuild } from './builds.js';
+import { pickBuild } from './builds.js';
 import { Guest } from './guest.js';
-import { paramsOf } from './layer-server.js';
+import { contents } from './remote.js';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder('latin1');
@@ -17,64 +17,45 @@ export class Machine {
   #guest = new Guest((frames) => this.#worker.postMessage({ type: 'guest', data: frames }, [frames.buffer]));
 
   /**
-   * Boot a stack. Resolves once the machine's Worker is started, before the guest says anything: listeners added right
+   * Boot a release. Resolves once the machine's Worker is started, before the guest says anything: listeners added right
    * then miss nothing.
    *
    * @param {object} o
-   * @param {import('./layer-server.js').LayerServer} o.server where the layers' data comes from
-   * @param {object} o.stack from server.inspect() or server.readStack()
-   * @param {string | URL | ArrayBuffer | Uint8Array} o.kernel
-   * @param {string | URL | ArrayBuffer | Uint8Array} o.initramfs the one that mounts the layers
+   * @param {object} o.release from remote.release()
    * @param {string} [o.cmdline]
    * @param {number} [o.memoryMib]
    * @param {number} [o.spaceMib] how much the guest can write
    * @param {number} [o.cores]
-   * @param {Record<string, string | Uint8Array>} [o.secrets] by name. The guest gets those its stack asks for, and no other
+   * @param {Record<string, string | Uint8Array>} [o.secrets] by name: those in `release.secrets`. The guest gets no other
    * @param {boolean | { token?: string, allowPrivate?: boolean, url?: string }} [o.network] off unless asked for: whether the guest
-   *   has a network, which goes through `server`. `token`: if that server wants one. `allowPrivate`: also addresses of the server's own
-   *   network, if it lets them (--allow-private). `url`: the relay, if it is not the one of `server`
-   * @param {{ digest: string, blobs: { digest: string, bytes: Uint8Array }[] } | null} [o.draft] a layer to put on top as if the guest had made it: the next commit covers it too
-   * @param {boolean} [o.loadAhead] download the layers' data in the background, not only as it is needed
+   *   has a network, which goes through the release's server. `token`: if that server wants one. `allowPrivate`: also addresses of the
+   *   server's own network, if it lets them (--allow-private). `url`: the relay, if it is not the one of that server
+   * @param {boolean} [o.loadAhead] download the release's files in the background, not only as they are needed
    * @param {boolean} [o.jit]
    * @param {boolean} [o.wide] see pickBuild()
    * @param {boolean} [o.threads] see pickBuild()
    */
-  static async boot({ server, stack, kernel, initramfs, cmdline = CMDLINE, memoryMib = 256, spaceMib = 0, cores = 1, secrets = {}, network = false, draft = null, loadAhead = true, jit = true, wide = false, threads = true }) {
-    // A bad layer would otherwise surface as odd errors in the guest.
-    const broken = stack.report?.layers.find((l) => !l.usable);
-    if (broken || stack.report?.error) throw new Error(`the layer stack is not valid: ${broken ? `layer ${broken.index} is ${broken.status}` : stack.report.error}`);
-    const needed = paramsOf(stack.parsed);
+  static async boot({ release, cmdline = CMDLINE, memoryMib = 256, spaceMib = 0, cores = 1, secrets = {}, network = false, loadAhead = true, jit = true, wide = false, threads = true }) {
+    const [{ wasm, ...build }, { url, kernel, initramfs, layers, manifests, chunks, templates, secrets: needed }] = await Promise.all([pickBuild({ memoryMib, cores, wide, threads }), contents(release)]);
     const lacking = needed.filter((n) => !secrets[n]?.length);
-    if (lacking.length) throw new Error(`the stack needs a value for ${lacking.join(', ')}`);
-    // Templates are completed when the disk is attached, so unlike other files their data has to be there by then.
-    const data = await server.templateData(stack.parsed);
-    const transfer = [];
-    const load = async (from) => {
-      if (typeof from !== 'string' && !(from instanceof URL)) return from;
-      const bytes = await fetchBytes(from);
-      transfer.push(bytes);
-      return bytes;
-    };
-    const [{ wasm, ...build }, kernelBytes, initrd] = await Promise.all([pickBuild({ memoryMib, cores, wide, threads }), load(kernel), load(initramfs)]);
-    transfer.push(wasm);
-    const net = network ? { relayUrl: absolute(network.url ?? `${server.url}relay`), token: network.token, allowPrivate: !!network.allowPrivate } : null;
-    const chunks = new Map(stack.parsed.flatMap((p) => p.entries.flatMap((e) => e.chunks.map((c) => [c.digest, c]))));
+    if (lacking.length) throw new Error(`${release.name} needs a value for ${lacking.join(', ')}`);
+    const net = network ? { relayUrl: absolute(network.url ?? `${url}relay`), token: network.token, allowPrivate: !!network.allowPrivate } : null;
     const machine = new Machine({
-      type: 'start', wasm, threads: build.threads, kernel: kernelBytes, initrd, net, ramMib: memoryMib, cores, nojit: !jit,
+      type: 'start', wasm, threads: build.threads, kernel, initrd: initramfs, net, ramMib: memoryMib, cores, nojit: !jit,
       // The guest has no clock of its own; certificates need a plausible date.
       cmdline: cmdline + (net ? ` subimago.epoch=${Math.floor(Date.now() / 1000)}` : ''),
       fs: {
-        base: stack.digests[0], layers: stack.digests.slice(1), spaceMib, draft: draft?.digest,
-        blobs: [...stack.manifests, ...data, ...(draft?.blobs ?? []).map((b) => b.bytes)],
+        base: layers[0], layers: layers.slice(1), spaceMib,
+        blobs: [...manifests, ...templates],
         params: Object.fromEntries(needed.map((n) => [n, secrets[n]])),
-        ahead: loadAhead ? [...chunks.values()] : undefined,
-        serverUrl: absolute(server.url || './'),
+        ahead: loadAhead ? chunks : undefined,
+        serverUrl: absolute(url || './'),
       },
-    }, transfer);
+    }, [wasm]);
     /** Which build it runs on: { file, why, threads }, see pickBuild(). */
     machine.build = build;
-    /** The digests it was booted from, base first. */
-    machine.stack = [...stack.digests];
+    /** What it was booted from: { name, version, bytes }. */
+    machine.release = { name: release.name, version: release.version, bytes: chunks.reduce((n, c) => n + c.len, 0) };
     /** Where its network goes through, or null if it has none. */
     machine.network = net?.relayUrl ?? null;
     return machine;
@@ -94,7 +75,7 @@ export class Machine {
    * - features { bits, ramMib, jit, jitWhy, cores, threads }: what it runs on, once
    * - status { state, instret, ms, fetchedBytes, jit }
    * - telemetry: figures, while watch(true)
-   * - commit { digest, blobs }, commit-failed { message }, changes { changes }: what the calls below return, too
+   * - changes { changes }: what changes() returns, too
    * - exit { code, reboot }: the guest ended
    * - error { message }: the machine is of no use any more
    */
@@ -110,11 +91,8 @@ export class Machine {
     for (const f of [...this.#listeners.get(m.type) ?? []]) f(m);
     if (m.type === 'exit') return this.#abandon(m.reboot ? 'the machine rebooted' : `the machine powered off (status ${m.code})`);
     if (m.type === 'error') return this.#abandon(m.message);
-    const answered = m.type === 'commit-failed' ? 'commit' : m.type;
-    const at = this.#waiting.findIndex((w) => w.type === answered);
-    if (at < 0) return;
-    const [w] = this.#waiting.splice(at, 1);
-    if (m.type === 'commit-failed') w.reject(new Error(m.message)); else w.resolve(m);
+    const at = this.#waiting.findIndex((w) => w.type === m.type);
+    if (at >= 0) this.#waiting.splice(at, 1)[0].resolve(m);
   }
 
   #abandon(why) {
@@ -122,10 +100,10 @@ export class Machine {
     this.#guest.end(why);
   }
 
-  #ask(type, more) {
+  #ask(type) {
     return new Promise((resolve, reject) => {
       this.#waiting.push({ type, resolve, reject });
-      this.#worker.postMessage({ type, ...more });
+      this.#worker.postMessage({ type });
     });
   }
 
@@ -172,21 +150,13 @@ export class Machine {
   /** Make a folder, and those above it. It may exist. */
   mkdir(path) { return this.#guest.mkdir(path); }
 
-  /** Make a layer of everything the guest changed since boot: { digest, blobs }, with a null digest if nothing did. It is
-   *  saved nowhere: it is up to the app. `known`: digests of blobs that need not be returned again. The machine runs on, also
-   *  when this is refused because a secret would end up in the layer. */
-  async commit({ known = [] } = {}) {
-    const { digest, blobs } = await this.#ask('commit', { known });
-    return { digest, blobs };
-  }
-
-  /** What commit() would save, as [{ kind: 'A' | 'M' | 'D', size, path }]. */
+  /** What the guest changed on its disk since boot, as [{ kind: 'A' | 'M' | 'D', size, path }]. */
   async changes() { return (await this.#ask('changes')).changes; }
 
   /** Send `telemetry` twice a second. It costs a little, so only while someone looks. */
   watch(on) { this.#worker.postMessage({ type: 'telemetry', on }); }
 
-  /** Switch it off. What it changed is gone unless it was committed. */
+  /** Switch it off. What it changed is gone: copy out what is to stay, with readFile(). */
   stop() {
     this.#worker.terminate();
     this.#abandon('the machine was stopped');

@@ -1,21 +1,26 @@
-// What this browser keeps for the user, in IndexedDB: copies of layers, and secrets. Used by the page's thread and the machine's worker.
+// What this browser keeps for the user, in IndexedDB: copies of releases, and secrets. Used by the page's thread and the machine's worker.
 //
-// A copy of a layer saves downloads and is never trusted more than the server: whoever reads a blob checks its
+// A copy saves downloads and is never trusted more than the server: whoever reads a blob checks its
 // digest. Reading works without IndexedDB (nothing is there then); only writing reports that it is missing.
 
 import { sha256hex, parseManifest } from './layers.js';
 import { batches, each, getBlobs } from './transfer.js';
 
-// blobs: digest -> bytes. layers: digest -> { digest, refs: [[digest, len]], complete }, where refs are the
-// manifest and its chunks. secrets: name -> { name, value: string | Uint8Array }.
-const STORES = { blobs: undefined, layers: 'digest', secrets: 'name' };
+// blobs: digest -> bytes. releases: digest -> { digest, name, version, refs: [[digest, len]], complete }, where refs are all it is made
+// of. secrets: name -> { name, value: string | Uint8Array }.
+const STORES = { blobs: undefined, releases: 'digest', secrets: 'name' };
+const VERSION = 2; // 1 kept layers
 
 let opening = null;
 function open() {
   return opening ??= new Promise((resolve, reject) => {
     if (!globalThis.indexedDB) throw new Error('this browser gives the page no storage');
-    const r = indexedDB.open('subimago', 1);
-    r.onupgradeneeded = () => { for (const [name, keyPath] of Object.entries(STORES)) r.result.createObjectStore(name, keyPath && { keyPath }); };
+    const r = indexedDB.open('subimago', VERSION);
+    r.onupgradeneeded = () => {
+      const db = r.result;
+      if (db.objectStoreNames.contains('layers')) { db.deleteObjectStore('layers'); db.deleteObjectStore('blobs'); }
+      for (const [name, keyPath] of Object.entries(STORES)) if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, keyPath && { keyPath });
+    };
     r.onerror = () => reject(r.error);
     r.onsuccess = () => {
       r.result.onversionchange = () => { r.result.close(); opening = null; };
@@ -37,16 +42,10 @@ async function transact(stores, mode, work) {
 }
 const readAll = (store) => transact([store], 'readonly', (tx) => { const r = tx.objectStore(store).getAll(); return () => r.result; }).catch(() => []);
 
-// ---- layers ----
+// ---- releases ----
 
-/** The layers kept here: [{ digest, refs, complete }]. One that is not complete was interrupted. */
-export const keptLayers = () => readAll('layers');
-
-/** The digests of all data that belongs to completely kept layers. */
-export const keptDigests = async () => new Set((await keptLayers()).filter((l) => l.complete).flatMap((l) => l.refs.map(([d]) => d)));
-
-/** Bytes the layers take, counting what they share once. */
-export const keptBytes = (layers) => [...new Map(layers.flatMap((l) => l.refs)).values()].reduce((a, b) => a + b, 0);
+/** The releases kept here: [{ name, version, bytes, complete }]. One that is not complete was interrupted. What releases share is there once, and counted in each. */
+export const keptReleases = async () => (await readAll('releases')).map(({ name, version, refs, complete }) => ({ name, version, bytes: refs.reduce((n, [, len]) => n + len, 0), complete }));
 
 /** The blobs kept here among `digests`: Map(digest -> bytes). Not verified. */
 export async function keptBlobs(digests) {
@@ -57,10 +56,10 @@ export async function keptBlobs(digests) {
 }
 
 /**
- * Keep every layer of `stack`. `progress(done, total)` is called with bytes. What arrived stays when this is
- * interrupted, so trying again downloads only the rest. `url`: where the server is.
+ * Keep a release: { digest, name, version, kernel, initramfs, layers }. `progress(done, total)` is called with bytes. What arrived stays
+ * when this is interrupted, so trying again downloads only the rest. `url`: where the server is.
  */
-export async function keepLayers(stack, { url = '', progress = () => {}, signal } = {}) {
+export async function keepRelease({ digest: id, name, version, kernel, initramfs, layers }, { url = '', progress = () => {}, signal } = {}) {
   const fetchOne = async (digest) => {
     const r = await fetch(`${url}blob/${digest}`, { signal });
     if (!r.ok) throw new Error(`the server answered ${r.status} for ${digest.slice(0, 12)}…`);
@@ -68,20 +67,19 @@ export async function keepLayers(stack, { url = '', progress = () => {}, signal 
     if ((await sha256hex(bytes)) !== digest) throw new Error(`${digest.slice(0, 12)}… is damaged on the server`);
     return bytes;
   };
-  const whole = new Set((await keptLayers()).filter((l) => l.complete).map((l) => l.digest));
-  const rows = await Promise.all(stack.filter((d) => !whole.has(d)).map(async (digest) => {
-    const manifest = await fetchOne(digest);
-    const chunks = parseManifest(new TextDecoder().decode(manifest)).entries.flatMap((e) => e.chunks.map((c) => [c.digest, c.len]));
-    return { manifest, row: { digest, refs: [...new Map([[digest, manifest.length], ...chunks])], complete: false } };
+  const kept = await keptBlobs(layers);
+  const manifests = await Promise.all(layers.map(async (d) => {
+    const copy = kept.get(d);
+    return [d, copy && (await sha256hex(copy)) === d ? copy : await fetchOne(d)];
   }));
-  // The rows come first: they say whose the data is, also if the page is closed halfway.
-  await transact(['blobs', 'layers'], 'readwrite', (tx) => {
-    for (const { manifest, row } of rows) {
-      tx.objectStore('blobs').put(manifest, row.digest);
-      tx.objectStore('layers').put(row);
-    }
+  const chunks = manifests.flatMap(([, m]) => parseManifest(new TextDecoder().decode(m)).entries.flatMap((e) => e.chunks.map((c) => [c.digest, c.len])));
+  const all = new Map([[kernel.digest, kernel.bytes], [initramfs.digest, initramfs.bytes], ...manifests.map(([d, m]) => [d, m.length]), ...chunks]);
+  const row = { digest: id, name, version, refs: [...all], complete: false };
+  // The row comes first: it says whose the data is, also if the page is closed halfway.
+  await transact(['blobs', 'releases'], 'readwrite', (tx) => {
+    for (const [d, m] of manifests) tx.objectStore('blobs').put(m, d);
+    tx.objectStore('releases').put(row);
   });
-  const all = new Map(rows.flatMap(({ row }) => row.refs));
   const here = new Set(await transact(['blobs'], 'readonly', (tx) => { const r = tx.objectStore('blobs').getAllKeys(); return () => r.result; }));
   const rest = [...all].filter(([d]) => !here.has(d)).map(([digest, len]) => ({ digest, len }));
   const total = rest.reduce((n, c) => n + c.len, 0);
@@ -90,9 +88,8 @@ export async function keepLayers(stack, { url = '', progress = () => {}, signal 
   await each(batches(rest, undefined, (c) => c.len), 4, async (list) => {
     signal?.throwIfAborted();
     const got = new Map();
-    const many = await getBlobs(`${url}blobs/get`, list.map((c) => c.digest), signal).catch((e) => { if (e.status !== 404) throw e; return []; });
-    for (const bytes of many) got.set(await sha256hex(bytes), bytes);
-    // What it left out or damaged, or all of it from a server that only gives one blob at a time.
+    for (const bytes of await getBlobs(`${url}blobs/get`, list.map((c) => c.digest), signal)) got.set(await sha256hex(bytes), bytes);
+    // What it left out or damaged.
     for (const { digest } of list) if (!got.has(digest)) got.set(digest, await fetchOne(digest));
     await transact(['blobs'], 'readwrite', (tx) => {
       for (const { digest } of list) tx.objectStore('blobs').put(got.get(digest).slice(), digest); // a view would bring its whole reply along
@@ -100,25 +97,27 @@ export async function keepLayers(stack, { url = '', progress = () => {}, signal 
     done += list.reduce((n, c) => n + c.len, 0);
     progress(done, total);
   });
-  await transact(['layers'], 'readwrite', (tx) => { for (const { row } of rows) tx.objectStore('layers').put({ ...row, complete: true }); });
+  await transact(['releases'], 'readwrite', (tx) => { tx.objectStore('releases').put({ ...row, complete: true }); });
+  await drop((r) => r.name === name && r.version === version && r.digest !== id); // a `dev` that this one replaces
 }
 
-/** Remove the copies of these layers (all of them without `digests`), and the data no other kept layer uses. */
-export function dropLayers(digests) {
-  return transact(['blobs', 'layers'], 'readwrite', (tx) => {
-    const blobs = tx.objectStore('blobs'), layers = tx.objectStore('layers');
-    if (!digests) { blobs.clear(); layers.clear(); return; }
-    const r = layers.getAll();
+/** Remove the releases that `gone` picks, and the data no other uses. */
+function drop(gone) {
+  return transact(['blobs', 'releases'], 'readwrite', (tx) => {
+    const blobs = tx.objectStore('blobs'), releases = tx.objectStore('releases');
+    const r = releases.getAll();
     r.onsuccess = () => {
-      const gone = r.result.filter((l) => digests.includes(l.digest));
-      const used = new Set(r.result.filter((l) => !gone.includes(l)).flatMap((l) => l.refs.map(([d]) => d)));
-      for (const l of gone) {
-        layers.delete(l.digest);
-        for (const [d] of l.refs) if (!used.has(d)) blobs.delete(d);
+      const used = new Set(r.result.filter((x) => !gone(x)).flatMap((x) => x.refs.map(([d]) => d)));
+      for (const x of r.result.filter(gone)) {
+        releases.delete(x.digest);
+        for (const [d] of x.refs) if (!used.has(d)) blobs.delete(d);
       }
     };
   });
 }
+
+/** Remove these releases ([{ name, version }]) from this browser, or all of them. */
+export const dropReleases = (which) => drop((r) => !which || which.some((w) => w.name === r.name && w.version === r.version));
 
 // ---- secrets ----
 

@@ -1,8 +1,5 @@
-import {
-  Machine, LayerServer, paramsOf, hasMemory64, fmtBytes, compatibleStack, keptLayers, dropLayers, savedSecrets, saveSecret, deleteSecret, secretFromFile,
-} from '../../sdk/index.js';
-import './stack-panel.js';
-import './layers-panel.js';
+import { Machine, Remote, hasMemory64, keptReleases, dropReleases, savedSecrets, saveSecret, deleteSecret, secretFromFile } from '../../sdk/index.js';
+import { all as everyVersion } from './releases-panel.js';
 import './secrets-panel.js';
 import './changes-panel.js';
 import './telemetry-panel.js';
@@ -10,9 +7,9 @@ import { Terminals } from './terminals.js';
 
 const $ = (id) => document.getElementById(id);
 const terminals = new Terminals($('terms'), $('panes'));
-// The views: the machine (set up before boot, a console after), the layers, and secrets.
+// The views: the machine (set up before boot, a console after), and secrets.
 function showView(name) {
-  for (const v of ['machine', 'layers', 'secrets']) {
+  for (const v of ['machine', 'secrets']) {
     $(`view-${v}`).classList.toggle('active', v === name);
     $(`tab-${v}`).setAttribute('aria-selected', String(v === name));
   }
@@ -22,23 +19,20 @@ function showScreen(name) {
   if (name === 'console') { terminals.fit(); terminals.focus(); }
 }
 $('tab-machine').onclick = () => showView('machine');
-$('tab-layers').onclick = () => { refreshKept(); showView('layers'); };
 $('tab-secrets').onclick = () => { loadSecrets(); showView('secrets'); };
 addEventListener('resize', () => terminals.fit());
 // Its room also changes without the window: the strip below wraps as chips are added.
 if (globalThis.ResizeObserver) new ResizeObserver(() => terminals.fit()).observe($('panes'));
 
 const app = document.querySelector('main'); // every panel's events end up here
-const builder = $('picker'), runningView = $('running'), layersView = $('layers'), changesView = $('changes'), secretsView = $('secrets');
-const HEX = /^[0-9a-f]{64}$/;
+const picker = $('picker'), changesView = $('changes'), secretsView = $('secrets');
 const options = new URLSearchParams(location.search); // ?wasm64, ?nojit, ?nothreads, ?netprivate
-// Where the `subimago-server` is that has the kernel, the layers and the network. This page comes from somewhere else.
-const server = new LayerServer((await fetch('config.json').then((r) => r.json())).server);
+// Where the `subimago-server` is that has the releases and the network. This page comes from somewhere else.
+const server = new Remote((await fetch('config.json').then((r) => r.json())).server);
 
 let machine = null;
 let running = false;
 
-const STACK = 'subimago.stackpane';
 function setStatus(text, err = false) {
   $('status').textContent = text;
   $('status').classList.toggle('err', err);
@@ -48,12 +42,9 @@ function setRunning(on) {
   running = on;
   $('boot').disabled = on;
   $('stop').disabled = !on;
-  if (!on) { booted = []; terminals.detach(); }
-  $('again').hidden = on;
-  if (!on) showStack(true);
-  else showStack(localStorage.getItem(STACK) === 'open');
+  if (!on) terminals.detach();
+  $('again').hidden = on || !$('console').classList.contains('active');
   renderSide();
-  renderPanel();
 }
 
 // ---- the side panels: they only mean something while a machine is up ----
@@ -77,18 +68,6 @@ function toggleSide(id) {
   renderSide();
   if (openPanel === 'changes') askChanges();
 }
-// The running stack, on the left. It starts collapsed; opening it is remembered; it opens by itself when it has something to say.
-function showStack(open) {
-  $('left').hidden = !open;
-  $('stacktoggle').setAttribute('aria-pressed', String(open));
-  terminals.fit();
-}
-$('stacktoggle').onclick = () => {
-  const open = $('left').hidden;
-  localStorage.setItem(STACK, open ? 'open' : 'closed');
-  showStack(open);
-};
-showStack(localStorage.getItem(STACK) === 'open');
 $('machinetoggle').onclick = () => toggleSide('machine');
 $('changestoggle').onclick = () => toggleSide('changes');
 
@@ -122,6 +101,7 @@ function renderFeatures() {
   const m64 = hasMemory64();
   chips.push(chip('engine memory64', m64 ? 'yes' : 'no', m64 ? 'on' : 'off', 'whether this browser can run the 64-bit build'));
   if (r) {
+    chips.push(chip('release', `${machine.release.name}@${machine.release.version}`, 'on'));
     chips.push(chip('guest memory', `${r.bits}-bit`, r.bits === 64 ? 'on' : 'off', `${build.file}${build.why ? ` (${build.why})` : ''}: ${r.bits === 64 ? 'RAM can exceed 4 GiB' : 'RAM limited to under 4 GiB'}`));
     chips.push(chip('RAM', r.ramMib >= 1024 ? `${(r.ramMib / 1024).toFixed(1)} GiB` : `${r.ramMib} MiB`));
     chips.push(chip('cores', `${r.cores}${r.cores > 1 ? (r.threads ? ' at once' : ' taking turns') : ''}`, r.threads ? 'on' : '', r.cores > 1 && !r.threads ? 'no faster than one: this needs subimago-mt.wasm (make web) and a page that may share memory (localhost or https)' : ''));
@@ -130,7 +110,7 @@ function renderFeatures() {
     chips.push(chip('firmware', 'built-in', 'on', 'the emulator answers firmware calls (PSCI: starting cores, shutdown)'));
     chips.push(chip('root', 'layered 9p', 'on', 'layered content-addressed filesystem over virtio-9p'));
     chips.push(chip('network', network ? 'on' : 'none', network ? 'on' : '', network ? `through ${network}` : 'no network card: the guest cannot reach anything'));
-    chips.push(chip('layer data', $('load').value === 'ahead' ? 'loaded ahead' : 'streamed as needed', 'on'));
+    chips.push(chip('files', $('load').value === 'ahead' ? 'loaded ahead' : 'streamed as needed', 'on'));
   } else {
     chips.push(chip('build', build.file ?? (m64 && options.has('wasm64') ? 'subimago64.wasm' : 'subimago.wasm'), '', build.why));
     chips.push(chip('JIT', options.has('nojit') ? 'off (?nojit)' : 'on at boot', options.has('nojit') ? 'off' : 'on'));
@@ -141,33 +121,25 @@ function renderFeatures() {
 renderFeatures();
 
 // ---- health: the machine depends on several services; one indicator says whether they are all there ----
-const SERVICES = [['bootablestate', 'kernels and bases'], ['storestate', 'layer store'], ['networkstate', 'network']];
+const SERVICES = [['releasestate', 'releases'], ['networkstate', 'network']];
 function setService(id, text, state, title = '') {
   const el = $(id);
   el.className = `chip ${state}`;
   el.textContent = text;
   el.title = title;
-  // Without a kernel, a base or the store nothing boots; without the network a machine still runs.
-  const failed = (ids) => SERVICES.filter(([s]) => ids.includes(s) && $(s).classList.contains('bad')).map(([, name]) => name);
-  const down = failed(['bootablestate', 'storestate']), degraded = failed(['networkstate']);
-  const waiting = ['bootablestate', 'storestate'].some((s) => $(s).textContent === 'checking');
+  // Without releases nothing boots; without the network a machine still runs.
+  const failed = SERVICES.filter(([s]) => $(s).classList.contains('bad')).map(([, name]) => name);
+  const down = failed.includes('releases'), waiting = $('releasestate').textContent === 'checking';
   const sum = $('healthsummary');
-  sum.className = `chip ${down.length ? 'bad' : degraded.length ? 'off' : waiting ? '' : 'on'}`;
-  sum.textContent = down.length ? `services down: ${down.join(', ')}` : degraded.length ? `degraded: ${degraded.join(', ')}` : waiting ? 'checking services' : 'services ok';
+  sum.className = `chip ${down ? 'bad' : failed.length ? 'off' : waiting ? '' : 'on'}`;
+  sum.textContent = down ? `services down: ${failed.join(', ')}` : failed.length ? `degraded: ${failed.join(', ')}` : waiting ? 'checking services' : 'services ok';
 }
 async function checkServices() {
   try {
-    const r = await fetch(`${server.url}bootable`);
-    setService('bootablestate', r.ok ? 'up' : `error ${r.status}`, r.ok ? 'on' : 'bad');
-  } catch {
-    setService('bootablestate', 'unreachable', 'bad');
-  }
-  // Ask for a blob a boot needs, so this checks that the store serves data, not just that it answers.
-  try {
-    const r = await fetch(baseDigest ? server.blobUrl(baseDigest) : `${server.url}layers`, { method: baseDigest ? 'HEAD' : 'GET' });
-    setService('storestate', r.ok ? 'up' : r.status === 404 ? 'base layer missing' : `error ${r.status}`, r.ok ? 'on' : 'bad');
-  } catch {
-    setService('storestate', 'unreachable', 'bad');
+    await server.releases();
+    setService('releasestate', 'up', 'on');
+  } catch (e) {
+    setService('releasestate', e.status ? `error ${e.status}` : 'unreachable', 'bad');
   }
 }
 setInterval(() => { checkServices(); checkNetwork(); }, 5000);
@@ -209,87 +181,38 @@ async function checkNetwork() {
 $('network').onchange = () => { localStorage.setItem(NETWORK, $('network').checked ? 'on' : 'off'); return checkNetwork(); };
 $('token').onchange = checkNetwork;
 
-// ---- what the server offers to boot. The page adds nothing of its own. ----
-let bootable = { kernels: [], initramfs: null, bases: [] };
-const KERNEL = 'subimago.kernel';
-const size = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MiB` : `${Math.round(n / 1024)} KiB`);
-
-/** List the kernels, keeping the user's choice while the server still offers it. */
-function fillKernels() {
-  const list = bootable.kernels;
-  $('kernel').replaceChildren(...list.map((k) => {
-    const o = document.createElement('option');
-    o.value = k.id;
-    o.textContent = `${k.name} · ${size(k.bytes)}`;
-    return o;
-  }));
-  const want = localStorage.getItem(KERNEL);
-  $('kernel').value = (list.find((k) => k.id === want) ?? list.find((k) => k.id === 'Image') ?? list[0])?.id ?? '';
-}
-$('kernel').onchange = () => localStorage.setItem(KERNEL, $('kernel').value);
-
-async function loadBootable() {
-  bootable = await server.bootable();
-  bases = bootable.bases.filter((b) => HEX.test(b.digest)).map((b) => ({ ...b, key: b.id === 'alpine' ? 'subimago.layers' : `subimago.layers.${b.id}` }));
-  fillKernels();
-  layersView.kernels = bootable.kernels;
-  // The same base keeps the stack on screen (which may hold a layer the server no longer has).
-  const same = bases.find((b) => b.id === chosen?.id);
-  if (!same) return selectBase(localStorage.getItem(BASE));
-  chosen = same;
-  baseDigest = same.digest;
-  renderBases();
-}
-function renderBases() {
-  builder.bases = runningView.bases = layersView.bases = bases;
-}
-
-// ---- the layer stack: what is in it, and whether it can be trusted ----
-//
-// Rule: a layer is usable only if its own manifest is intact AND everything below it is usable (LayerServer.inspect).
-
-// The base is the bottom layer of a stack. The backend says which exist; each keeps its own stack on top.
-const BASE = 'subimago.base';
-let bases = [];        // from the server
-let chosen = null;     // the one selected
-let baseDigest = null;
-let extra = [];
-const savedStack = (b) => JSON.parse(localStorage.getItem(b.key) ?? '[]').filter((d) => HEX.test(d));
+// ---- the releases: what the server offers to boot. The page adds nothing of its own. ----
+const RELEASE = 'subimago.release';
+let releases = null;  // from the server
+let chosen = localStorage.getItem(RELEASE); // 'acme/python@0.1.0'
+let release = null;   // the chosen one, from server.release()
 let lastStatus = null; // previous status report from the machine, for the current speed
-let booted = [];       // [base, ...layers] the running guest has active
-let ran = [];          // the same, kept after it stops so the console still says what it was
-let info = null;       // the stack on screen, from LayerServer.inspect
-let listing = [];      // what the store holds, with each layer's dependencies
-let dataBad = new Map(); // chunk digest -> 'missing' | 'corrupt' (kept up to date by LayerServer.inspect, and "Verify all data")
-let refreshing = Promise.resolve();
 
-const saveExtra = () => chosen && localStorage.setItem(chosen.key, JSON.stringify(extra));
-const isBase = (digest) => bases.some((b) => b.digest === digest);
-
-function selectBase(id) {
-  chosen = bases.find((b) => b.id === id) ?? bases[0] ?? null;
-  baseDigest = chosen?.digest ?? null;
-  extra = chosen ? savedStack(chosen) : [];
-  renderBases();
+async function loadReleases() {
+  releases = await server.releases();
+  picker.releases = releases;
+  const offered = everyVersion(releases);
+  // One that is gone from the server is not taken for another version without the user seeing it: the picker shows which.
+  await choose(offered.includes(chosen) ? chosen : offered[0] ?? null);
 }
 
-function refreshStack() {
-  refreshing = refreshing.then(doRefresh, doRefresh);
-  return refreshing;
+/** Get the chosen release. `dev` may be another one each time. */
+async function choose(which) {
+  picker.chosen = chosen = which;
+  release = null;
+  const got = which && await server.release(which);
+  if (chosen !== which) return; // another was picked while this waited
+  release = got;
+  renderParams();
 }
 
-async function doRefresh() {
-  if (!baseDigest) { info = null; return renderPanel(); }
-  const digests = [baseDigest, ...extra];
-  const now = await server.inspect(digests, { bad: dataBad });
-  // Another stack may have been picked while this waited.
-  if (digests.join() !== [baseDigest, ...extra].join()) return doRefresh();
-  info = now;
-  const notice = info.dataError && { kind: 'error', text: `Could not check that the data is in the store (${info.dataError.message}).` };
-  renderPanel(notice);
-}
+app.addEventListener('release-use', async ({ detail: { which } }) => {
+  localStorage.setItem(RELEASE, which);
+  await choose(which).catch((e) => setStatus(e.message, true));
+});
+app.addEventListener('refresh-releases', () => loadReleases().catch((e) => setStatus(e.message, true)));
 
-// ---- secrets: the values for the stack's templates ----
+// ---- secrets: the values for the release's templates ----
 //
 // Typed ones stay in this page's memory; those the user saves are kept in this browser (local.js) and fill in by
 // name. Both go to the machine at boot, and never to the server.
@@ -297,9 +220,9 @@ async function doRefresh() {
 const typed = new Map(); // name -> string, or bytes from a file. Goes before a saved one
 let saved = new Map();   // the same, from this browser
 let asked = '';          // what is on screen, so that typing is not disturbed by a refresh
-const neededParams = () => paramsOf(info?.parsed ?? []);
+const neededParams = () => release?.secrets ?? [];
 const hasSecret = (name) => typed.has(name) || saved.has(name);
-const secrets = () => Object.fromEntries([...saved, ...typed]); // the machine gets only those its stack asks for
+const secrets = () => Object.fromEntries([...saved, ...typed]); // the machine gets only those its release asks for
 
 async function loadSecrets() {
   saved = await savedSecrets();
@@ -321,13 +244,13 @@ function renderParams() {
   asked = now;
   $('params').hidden = !names.length;
   const el = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
-  $('params').replaceChildren(el('span', { textContent: 'Secrets for this stack:', title: 'Files in its layers are completed with these values, and the machine can read them. They are never sent to the server.' }), ...names.map((name) => {
+  $('params').replaceChildren(el('span', { textContent: 'Secrets for this release:', title: 'Files in it are completed with these values, and the machine can read them. They are never sent to the server.' }), ...names.map((name) => {
     const v = typed.get(name);
     const unset = saved.has(name) ? 'saved' : '';
     const input = el('input', { type: 'password', autocomplete: 'off', value: typeof v === 'string' ? v : '', placeholder: v && typeof v !== 'string' ? 'from a file' : unset });
     input.dataset.param = name;
     if (unset) input.title = `the ${name} saved under Secrets is used; type here to use another value this time`;
-    const save = el('button', { type: 'button', className: 'secondary', textContent: 'Save', disabled: !v, title: `keep this value in this browser, for every stack that asks for ${name}` });
+    const save = el('button', { type: 'button', className: 'secondary', textContent: 'Save', disabled: !v, title: `keep this value in this browser, for every release that asks for ${name}` });
     save.onclick = () => keepSecret(name, typed.get(name)).then(() => setStatus(`saved ${name} in this browser`), (e) => setStatus(`could not save ${name}: ${e.message}`, true));
     input.oninput = () => { if (input.value) typed.set(name, input.value); else typed.delete(name); input.placeholder = unset; save.disabled = !input.value; };
     const file = el('input', { type: 'file', title: `read ${name} from a file (for keys of several lines)` });
@@ -363,127 +286,37 @@ app.addEventListener('secret-delete', async ({ detail: { name } }) => {
   }
 });
 
-// ---- copies of layers in this browser ----
+// ---- copies of releases in this browser ----
 
-let caching = null; // AbortController while layers are being copied
+let keeping = null; // AbortController while a release is downloaded
 
-async function refreshKept() {
-  const layers = await keptLayers();
-  layersView.kept = layers;
-  builder.kept = runningView.kept = new Set(layers.filter((l) => l.complete).map((l) => l.digest));
-}
+const refreshKept = async () => { picker.kept = await keptReleases(); };
 
-app.addEventListener('cache-add', async ({ detail: { digest } }) => {
-  if (caching) return;
-  caching = new AbortController();
-  layersView.caching = { done: 0, total: 0 };
+app.addEventListener('release-keep', async ({ detail: { which } }) => {
+  if (keeping) return;
+  keeping = new AbortController();
+  const { signal } = keeping;
+  picker.keeping = { which, done: 0, total: 0 };
   try {
     navigator.storage?.persist?.().catch(() => {}); // or the browser may drop it when space is short
-    const chain = listing.find((l) => l.digest === digest)?.chain ?? [];
-    await server.keep([...chain, digest], { signal: caching.signal, progress: (done, total) => { layersView.caching = { done, total }; } });
-    setStatus(`cached layer ${digest.slice(0, 12)}… in this browser`);
+    await (await server.release(which)).keep({ signal, progress: (done, total) => { picker.keeping = { which, done, total }; } });
+    setStatus(`${which} is in this browser`);
   } catch (e) {
-    setStatus(caching.signal.aborted ? 'caching cancelled: what arrived is kept' : `not cached: ${e.message}`, !caching.signal.aborted);
+    setStatus(signal.aborted ? 'cancelled: what arrived is kept' : `not kept: ${e.message}`, !signal.aborted);
   }
-  caching = null;
+  keeping = null;
   await refreshKept();
-  layersView.caching = null;
+  picker.keeping = null;
 });
-app.addEventListener('cache-cancel', () => caching?.abort());
-
-async function uncache(digests) {
-  try { await dropLayers(digests); } catch (e) { setStatus(`could not remove the copy: ${e.message}`, true); }
+app.addEventListener('keep-cancel', () => keeping?.abort());
+app.addEventListener('release-drop', async ({ detail: { name, version } }) => {
+  try { await dropReleases([{ name, version }]); } catch (e) { setStatus(`could not remove the copy: ${e.message}`, true); }
   await refreshKept();
-  await refreshStack(); // data the store lacks may have been here
-}
-app.addEventListener('cache-remove', ({ detail: { digest } }) => uncache([digest]));
-app.addEventListener('cache-clear', () => { if (confirm('Remove every layer cached in this browser?\n\nThey stay in the store.')) uncache(); });
-
-function renderPanel(notice) {
-  renderParams();
-  if (notice !== undefined) builder.notice = runningView.notice = notice;
-  const layers = (info?.report.layers ?? []).map((l, i) => ({
-    ...l,
-    role: i === 0 ? 'base' : 'layer',
-    parsed: info.parsed[i],
-    running: running && booted.includes(l.digest),
-  }));
-  builder.stack = layers;
-  runningView.stack = layers.filter((l) => ran.includes(l.digest));
-}
-
-async function refreshKnown() {
-  const list = await server.layers().catch(() => []); // shown as empty
-  builder.known = runningView.known = layersView.layers = listing = list;
-}
-
-layersView.fetchBlob = async (d) => {
-  const r = await server.get(d);
-  if (r.status !== 'ok') throw new Error(r.status === 'corrupt' ? 'data failed verification' : 'data is not in the store');
-  return r.bytes;
-};
-
-app.addEventListener('layer-add', async ({ detail: { digest } }) => {
-  if (!HEX.test(digest)) return setStatus('a layer digest is 64 hex characters', true);
-  if (isBase(digest)) return setStatus('that is a base layer: pick it as the base instead', true);
-  if (extra.includes(digest)) return setStatus('that layer is already in the stack');
-  await refreshKnown();
-  if (extra.includes(digest)) return; // clicked twice
-  if (!compatibleStack([baseDigest, ...extra, digest], listing)) return setStatus('that layer was built on a different stack: select it in the tree instead', true);
-  extra.push(digest);
-  saveExtra();
-  await refreshStack();
-  setStatus(info?.report.ok ? `added ${digest.slice(0, 12)}…` : 'that layer cannot be used (see the stack)', !info?.report.ok);
 });
-
-app.addEventListener('layer-remove', async ({ detail: { digest } }) => {
-  // Whatever was built on it goes with it (out of the stack, not out of the store).
-  const rest = extra.filter((d) => d !== digest);
-  const kept = [];
-  for (const d of rest) if (compatibleStack([baseDigest, ...kept, d], listing)) kept.push(d);
-  extra = kept;
-  saveExtra();
-  await refreshStack();
-  if (rest.length > kept.length) setStatus(`also took off ${rest.length - kept.length} layer(s) built on it`);
-});
-
-app.addEventListener('layer-use', async ({ detail: { digest } }) => {
-  if (running) return setStatus('stop the machine first', true);
-  if (!listing.some((l) => l.digest === digest)) await refreshKnown();
-  const layer = listing.find((l) => l.digest === digest);
-  const stack = [...(layer?.chain ?? []), digest]; // a base has no chain: just itself
-  const base = bases.find((b) => b.digest === stack[0]);
-  if (!layer || !base) return setStatus('it was built on a base the server no longer offers', true);
-  selectBase(base.id);
-  localStorage.setItem(BASE, base.id);
-  extra = stack.slice(1);
-  saveExtra();
-  renderBases();
-  dataBad.clear();
-  builder.notice = null;
-  await refreshStack();
-});
-
-app.addEventListener('refresh-known', refreshKnown);
 
 /** The answers arrive as events (see watchMachine), and so do failures. */
 const askChanges = () => machine?.changes().catch(() => {});
 app.addEventListener('refresh-changes', askChanges);
-
-/** Download every data chunk the stack names and check its hash. Slow on big stacks, but it is the only way to
- *  know the data itself is intact (the store is not trusted, and neither is a disk). */
-app.addEventListener('verify-data', async () => {
-  if (!info?.readable[0]) return setStatus('there is no valid base layer to verify', true);
-  // Judge by the manifests, not by earlier data results, so a damaged chunk that was repaired can be re-checked.
-  const chunks = [...new Set(info.readable.flatMap((p) => (p ? p.entries.flatMap((e) => e.chunks.map((c) => c.digest)) : [])))];
-  const found = await server.verify(chunks, {
-    progress: (done, total) => { if (done % 10 === 0 || done === total) builder.notice = { kind: 'info', text: `verifying data: ${done} / ${total} chunks…` }; },
-  });
-  for (const d of chunks) if (found.has(d)) dataBad.set(d, found.get(d)); else dataBad.delete(d);
-  const bad = chunks.filter((d) => dataBad.has(d)).length;
-  await refreshStack();
-  renderPanel(bad ? { kind: 'error', text: `${bad} of ${chunks.length} chunks are missing or damaged.` } : { kind: 'info', text: `All ${chunks.length} chunks verified.` });
-});
 
 // ---- the machine ----
 
@@ -526,14 +359,12 @@ function show(started) {
   machine = started;
   watchMachine();
   build = { file: machine.build.file, why: WHY[machine.build.why] };
-  booted = [...machine.stack];
-  ran = [...booted];
   changesView.changes = null;
   $('machine').reset();
-  $('machine').stackBytes = builder.stack.filter((l) => booted.includes(l.digest)).reduce((n, l) => n + (l.bytes || 0), 0);
-  setRunning(true);
+  $('machine').releaseBytes = machine.release.bytes;
   showView('machine');
   showScreen('console');
+  setRunning(true);
   terminals.attach(machine); // once it can be seen, so that the terminals open at the right size
 }
 
@@ -546,57 +377,41 @@ function stop() {
   setRunning(false);
 }
 
-function machineOptions() {
-  const kernel = bootable.kernels.find((k) => k.id === $('kernel').value);
-  if (!kernel) throw new Error('the server has no kernel: `subimago init` gets it');
-  if (!bootable.initramfs) throw new Error('the server has no initramfs: `subimago init` gets it');
-  return {
-    server, kernel: kernel.url, initramfs: bootable.initramfs.url, cores: +$('cores').value, memoryMib: +$('ram').value, cmdline: $('cmdline').value, loadAhead: $('load').value === 'ahead',
-    jit: !options.has('nojit'), wide: options.has('wasm64'), threads: !options.has('nothreads'),
-  };
-}
-
 $('boot').onclick = async () => {
   try {
     setStatus('loading…');
-    await loadBootable();
-    await refreshStack();
-    if (!baseDigest) return setStatus('the server has no base layer: `subimago init` gets them', true);
-    // Never boot a stack that is not entirely valid: a bad layer would otherwise surface as odd guest errors.
-    if (!info?.report.ok) {
-      const bad = info?.report.layers.find((l) => !l.usable);
-      return setStatus(`the layer stack is not valid${bad ? `: layer ${bad.index} is ${bad.status}` : ''}. Fix or remove it in the stack.`, true);
-    }
-    const misfit = info.report.layers.find((l) => l.builtOn === false);
-    if (misfit) return setStatus(`layer ${misfit.index} was built on a different stack: pick another layer, or remove it`, true);
+    await loadReleases();
+    if (!release) return setStatus('the server has no releases: `subimago push` in a project sends one', true);
     await loadSecrets(); // another tab may have changed them
-    const needed = neededParams();
-    const missing = needed.filter((n) => !hasSecret(n));
+    const missing = neededParams().filter((n) => !hasSecret(n));
     if (missing.length) {
       $('params').querySelector(`[data-param="${missing[0]}"]`)?.focus();
       return setStatus(`enter a value for ${missing.join(', ')}`, true);
     }
     await checkNetwork();
-    show(await Machine.boot({ ...machineOptions(), stack: info, spaceMib: +$('disk').value, network: networkFound && { token: $('token').value || undefined, allowPrivate: options.has('netprivate') }, secrets: secrets() }));
+    show(await Machine.boot({
+      release, secrets: secrets(), cores: +$('cores').value, memoryMib: +$('ram').value, spaceMib: +$('disk').value, cmdline: $('cmdline').value,
+      network: networkFound && { token: $('token').value || undefined, allowPrivate: options.has('netprivate') },
+      loadAhead: $('load').value === 'ahead', jit: !options.has('nojit'), wide: options.has('wasm64'), threads: !options.has('nothreads'),
+    }));
     setStatus('booting…');
   } catch (e) {
     setStatus(e.message, true);
   }
 };
 
-$('stop').onclick = () => { stop(); setStatus('stopped'); showScreen('setup'); };
-$('again').onclick = () => showScreen('setup');
+const setUp = () => { showScreen('setup'); $('again').hidden = true; };
+$('stop').onclick = () => { stop(); setStatus('stopped'); setUp(); };
+$('again').onclick = setUp;
 
-// ---- start: ask the backend what there is, and validate the stack so it can be explored before booting ----
+// ---- start ----
 (async () => {
+  await loadSecrets();
   try {
-    await loadBootable();
+    await loadReleases();
   } catch (e) {
     setStatus(`the server does not say what can be booted (${e.message})`, true);
   }
-  await loadSecrets();
-  await refreshStack();
-  refreshKnown();
   refreshKept();
   checkServices();
   checkNetwork();
