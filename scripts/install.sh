@@ -1,10 +1,12 @@
 #!/bin/sh
-# Install the Subimago command line:
+# Install the Subimago command line, which makes layers and releases:
 #
 #   curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh
 #
-# It puts one file, `subimago`, in ~/.local/bin, or in $SUBIMAGO_BIN. Nothing needs root, and deleting that file undoes it.
-# `| sh -s -- --server` instead of `| sh` puts `subimago-server` next to it, which web apps need.
+# or, with `| sh -s -- --server` instead of `| sh`, the server that web apps get their machines from. They are two programs, for two jobs:
+# the server does not need the command line, nor the other way round.
+#
+# It puts one file, `subimago` or `subimago-server`, in ~/.local/bin, or in $SUBIMAGO_BIN. Nothing needs root, and deleting that file undoes it.
 # This is version @VERSION@, and the checksums are those of its downloads: scripts/build-downloads.py wrote them here.
 set -eu
 
@@ -46,11 +48,11 @@ put() {
 
 # In a function, so that a download of this file that is cut short does nothing.
 main() {
-  programs=subimago
+  program=subimago
   for option in "$@"; do
     case "$option" in
-      --server) programs="subimago subimago-server" ;;
-      *) fail "unknown option $option. There is one: --server, to install subimago-server too" ;;
+      --server) program=subimago-server ;;
+      *) fail "unknown option $option. There is one: --server, to install subimago-server instead of the command line" ;;
     esac
   done
   for tool in curl tar; do
@@ -72,20 +74,23 @@ main() {
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   trap 'exit 1' HUP INT TERM
-  # All of them before the first is installed.
-  for program in $programs; do get "$program"; done
+  get "$program"
   mkdir -p "$bin"
-  for program in $programs; do put "$program"; done
+  put "$program"
 
   case ":$PATH:" in
-    *":$bin:"*) next=subimago ;;
+    *":$bin:"*) next=$program ;;
     *)
-      next="$bin/subimago"
+      next="$bin/$program"
       echo "$bin is not in your PATH. To call what is in it by its name, add this line to your shell's settings (~/.profile, ~/.zshrc):"
       echo "  export PATH=\"$bin:\$PATH\""
       ;;
   esac
-  echo "next, start a project, with the Linux kernel and the base layers: $next init my-app"
+  if [ $program = subimago ]; then
+    echo "next, start a project, with the Linux kernel and the base layers: $next init my-app"
+  else
+    echo "next, make the server's folder and the token for pushing to it: $next init"
+  fi
 }
 
 main "$@"
