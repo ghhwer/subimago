@@ -168,7 +168,7 @@ fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
 }
 
 /// Subimago's own repository, if this is in it.
-pub fn repository() -> Option<PathBuf> {
+fn repository() -> Option<PathBuf> {
     std::env::current_dir().ok()?.ancestors().find(|d| d.join("scripts/build-layer.sh").is_file() && d.join("crates/cli/Cargo.toml").is_file()).map(PathBuf::from)
 }
 

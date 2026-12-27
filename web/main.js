@@ -32,7 +32,7 @@ const app = document.querySelector('main'); // every panel's events end up here
 const builder = $('picker'), runningView = $('running'), layersView = $('layers'), changesView = $('changes'), secretsView = $('secrets');
 const HEX = /^[0-9a-f]{64}$/;
 const options = new URLSearchParams(location.search); // ?wasm64, ?nojit, ?nothreads, ?netprivate
-const server = new LayerServer(); // the server this page came from (`subimago serve`), see docs/STORAGE.md
+const server = new LayerServer(); // the server this page came from (scripts/serve.py), see docs/STORAGE.md
 
 let machine = null;
 let known = [];        // blobs the page already sent to the store this session (a commit only returns new ones)

@@ -49,7 +49,7 @@ Not yet:
 flowchart LR
   recipe["A recipe"] -- "subimago build" --> layer["A layer"]
   layer -- "subimago run" --> terminal["Linux in your terminal"]
-  layer -- "subimago serve and the SDK" --> page["Linux in your web page"]
+  layer -- "the SDK" --> page["Linux in your web page"]
 ```
 
 On Linux and macOS, without this repository or a compiler:
@@ -134,7 +134,7 @@ subimago layer list                        # the layers on this computer
 
 A layer goes by its name, its digest or the first characters of that. The page shows the
 same names, and can give them in its **Layers** view: they are `names/NAME.digest` files in the store,
-which the server and the command line share (`subimago serve` in this repository serves the page, without a relay). `subimago help` lists every option.
+which the server of `make serve` and the command line share. `subimago help` lists every option.
 
 Settings you would repeat go in `subimago.toml`, in the project's directory or any above it, or in
 `~/.config/subimago/config.toml` for all projects:
@@ -198,7 +198,7 @@ An Alpine base built before networking existed needs `make linux layer` again.
 
 ### The SDK
 
-`sdk/index.js` is what the page is built on. It needs a server for the layers and the kernel, such as `subimago serve`:
+`sdk/index.js` is what the page is built on. It needs a server for the layers and the kernel, such as `make serve`:
 
 ```js
 import { Machine, LayerServer } from '/sdk/index.js';
@@ -296,13 +296,13 @@ count. For full coverage run `make programs linux layer` first, and
 | `crates/machine` | RAM, interrupt controller, timer, UART, virtio, firmware calls, device tree |
 | `crates/vfs` | layered content-addressed filesystem and 9P server |
 | `crates/web` | the WebAssembly interface |
-| `crates/cli` | the command line: runs machines, builds layers, and serves them to a page |
+| `crates/cli` | the command line: runs machines and builds layers |
 | `crates/agent` | runs in the guest: starts commands and terminals and handles files for the host |
 | `crates/net` | the guest's gateway (DHCP, DNS, TCP) and the relay wire format |
 | `crates/relay` | network relay service |
 | `sdk/` | the JavaScript SDK: machines in a Worker, the layer store client, the emulator's wrapper and wasm modules |
 | `web/` | the page, which is built on the SDK |
-| `scripts/` | kernel, initramfs, base layer and download builds, and the installer |
+| `scripts/` | kernel, initramfs, base layer and download builds, the installer, and the dev server |
 | `tests/` | bare-metal programs and Node tests |
 
 ## Design goals

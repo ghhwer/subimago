@@ -1,22 +1,28 @@
-// `subimago serve`: the layer store, content addressed and verified on write, and the page's files.
+// The dev layer store served by scripts/serve.py: content addressed, verified on write.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import http from 'node:http';
-import net from 'node:net';
 import { createHash } from 'node:crypto';
 import { mkdirSync, existsSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, unlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { serve } from './serve.mjs';
 
+const root = new URL('..', import.meta.url).pathname;
+const root_ = root;
 const sha = (b) => createHash('sha256').update(b).digest('hex');
-let server, dir, base;
+let proc, dir, base;
 
 before(async () => {
   dir = mkdtempSync(`${tmpdir()}/subimago-store-`);
-  server = await serve({ store: dir });
-  base = server.url;
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  proc = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: dir }, stdio: 'ignore' });
+  base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 50; i++) {
+    try { await fetch(`${base}/layers`); return; } catch { await new Promise((r) => setTimeout(r, 100)); }
+  }
+  throw new Error('server did not start');
 });
-after(() => server.stop());
+after(() => proc.kill());
 
 const put = (d, body, headers = {}) => fetch(`${base}/blob/${d}`, { method: 'PUT', body, headers });
 
@@ -27,7 +33,7 @@ test('PUT stores a blob only under its own digest', async () => {
   assert.deepEqual(readFileSync(`${dir}/${sha(data)}`), data);
   const bad = await put(sha('something else'), data);
   assert.equal(bad.status, 400, 'digest mismatch is refused');
-  assert.equal((await put('..%2F..%2Fetc%2Fpasswd', data)).status, 400, 'names must be sha256 hex');
+  assert.equal((await put('../../etc/passwd', data)).status, 400, 'names must be sha256 hex');
   assert.deepEqual(readdirSync(dir).filter((n) => n.startsWith('.tmp')), [], 'no partial files left');
 });
 
@@ -94,11 +100,13 @@ test('/unused counts and removes only what no layer refers to, and never what is
   const baseLayer = add(`subimago-layer 1\nbuilt_on -\nsealed 0\nF f 644 0 0 0 4 ${used}:4\n`);
   const [orphan, wanted, fresh] = [add('orphan'), add('wanted'), add('fresh', false)];
   writeFileSync(`${store}/notes.txt`, 'not ours');
-  mkdirSync(`${store}/names`);
-  writeFileSync(`${store}/names/alpine.digest`, `${baseLayer}\n`);
-  const p = await serve({ store }), { url } = p;
+  writeFileSync(`${store}.base`, `${baseLayer}\n`);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store, SUBIMAGO_BASE: `${store}.base` }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
   const unused = (method = 'GET', headers = {}) => fetch(`${url}/unused`, { method, headers });
   try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
     await fetch(`${url}/have`, { method: 'POST', body: JSON.stringify([wanted]) }); // an upload that counts on it
     assert.deepEqual(await (await unused()).json(), { blobs: 1, bytes: 6, recent: 2 });
     assert.ok(existsSync(`${store}/${orphan}`), 'counting removes nothing');
@@ -108,11 +116,11 @@ test('/unused counts and removes only what no layer refers to, and never what is
     assert.equal((await unused('DELETE')).status, 409, 'a damaged manifest may refer to anything');
     unlinkSync(`${store}/${damaged}`);
     assert.equal((await (await unused('DELETE')).json()).blobs, 1);
-    assert.deepEqual(readdirSync(store).sort(), [used, baseLayer, wanted, fresh, 'notes.txt', 'names'].sort());
+    assert.deepEqual(readdirSync(store).sort(), [used, baseLayer, wanted, fresh, 'notes.txt'].sort());
     unlinkSync(`${store}/${baseLayer}`);
     assert.equal((await unused('DELETE')).status, 409, 'without the base its data looks unused');
   } finally {
-    p.stop();
+    p.kill();
   }
 });
 
@@ -124,11 +132,13 @@ test('DELETE /layers removes a layer and only the data nothing else uses; the ba
   const baseLayer = add(layer(shared, baseOnly));
   // names the base and its data as chunks, to try to have them swept
   const top = add(layer(shared, own, baseLayer));
-  mkdirSync(`${store}/names`);
-  writeFileSync(`${store}/names/alpine.digest`, `${baseLayer}\n`);
-  const p = await serve({ store }), { url } = p;
+  writeFileSync(`${store}.base`, `${baseLayer}\n`);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store, SUBIMAGO_BASE: `${store}.base` }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
   const del = (d, headers = {}) => fetch(`${url}/layers/${d}`, { method: 'DELETE', headers });
   try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
     const list = await (await fetch(`${url}/layers`)).json();
     assert.deepEqual(list.filter((l) => l.base).map((l) => l.digest), [baseLayer]);
     assert.equal((await del(baseLayer)).status, 403);
@@ -137,7 +147,7 @@ test('DELETE /layers removes a layer and only the data nothing else uses; the ba
     assert.equal((await del('not-hex')).status, 404);
     const r = await del(top);
     assert.deepEqual([r.status, (await r.json()).chunks], [200, 1]);
-    assert.deepEqual(readdirSync(store).sort(), [baseLayer, shared, baseOnly, 'names'].sort());
+    assert.deepEqual(readdirSync(store).sort(), [baseLayer, shared, baseOnly].sort());
 
     // with a damaged manifest around, references cannot be trusted: keep the data
     const other = add(layer(add('kept')));
@@ -145,7 +155,7 @@ test('DELETE /layers removes a layer and only the data nothing else uses; the ba
     assert.equal((await (await del(other)).json()).swept, false);
     assert.ok(existsSync(`${store}/${sha('kept')}`));
   } finally {
-    p.stop();
+    p.kill();
   }
 });
 
@@ -171,17 +181,20 @@ test('/layers says what each layer was built on, and a layer others depend on ca
   const a = layer(on(root), 'a');
   const b = layer(on(root, a), 'b');
   const orphan = layer(on(sha('gone')), 'orphan');
-  const p = await serve({ store }), { url } = p;
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root_}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store, SUBIMAGO_BASE: `${store}.none` }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
   try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
     const chains = Object.fromEntries((await (await fetch(`${url}/layers`)).json()).map((l) => [l.digest, l.chain]));
     assert.deepEqual([chains[root], chains[a], chains[b], chains[orphan]], [null, [root], [root, a], null]);
     const del = (d) => fetch(`${url}/layers/${d}`, { method: 'DELETE' });
     const refused = await del(a);
-    assert.deepEqual([refused.status, /made on it/.test((await refused.json()).error)], [409, true]);
+    assert.deepEqual([refused.status, /built on it/.test((await refused.json()).error)], [409, true]);
     assert.equal((await del(b)).status, 200);
     assert.equal((await del(a)).status, 200);
   } finally {
-    p.stop();
+    p.kill();
   }
 });
 
@@ -190,8 +203,11 @@ test('/bootable offers the kernels and bases the server has, and nothing else', 
   for (const n of ['Image', 'Image-test', 'initramfs.cpio.gz', 'initramfs-9p.cpio.gz', 'build.log', 'rootfs.tar.gz']) writeFileSync(`${kernels}/${n}`, 'x');
   mkdirSync(`${kernels}/store/names`, { recursive: true });
   writeFileSync(`${kernels}/store/names/alpine.digest`, `${sha('a base')}\n`);
-  const p = await serve({ store: `${kernels}/store`, kernels }), { url } = p;
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: `${kernels}/store`, SUBIMAGO_KERNELS: kernels }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
   try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
     const c = await (await fetch(`${url}/bootable`)).json();
     assert.deepEqual(c.kernels.map((k) => k.id), ['Image', 'Image-test']);
     assert.equal(c.initramfs.url, 'guest/initramfs-9p.cpio.gz', 'only the one that mounts layers');
@@ -199,7 +215,7 @@ test('/bootable offers the kernels and bases the server has, and nothing else', 
     assert.deepEqual(c.bases.map((b) => [b.id, b.digest]), [['alpine', sha('a base')]]);
     assert.equal(await (await fetch(`${url}/${c.kernels[0].url}`)).text(), 'x');
   } finally {
-    p.stop();
+    p.kill();
   }
 });
 
@@ -212,10 +228,13 @@ test('layers have names, which move, and go with the layer', async () => {
   writeFileSync(`${dir}/alpine.digest`, `${root_}\n`);
   writeFileSync(`${dir}/python.digest`, `${b}\n`); // as the command line leaves it
   writeFileSync(`${dir}/Bad Name.digest`, `${b}\n`);
-  const p = await serve({ store }), { url } = p;
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: store }, stdio: 'ignore' });
+  const url = `http://127.0.0.1:${port}`;
   const name = (n, digest, headers = {}) => fetch(`${url}/names/${n}`, digest ? { method: 'PUT', body: JSON.stringify({ digest }), headers } : { method: 'DELETE', headers }).then((r) => r.status);
   const names = async () => Object.fromEntries((await (await fetch(`${url}/layers`)).json()).map((l) => [l.digest, l.names]));
   try {
+    for (let i = 0; i < 50 && !(await fetch(`${url}/layers`).catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
     assert.deepEqual(await names(), { [root_]: [], [a]: [], [b]: ['python'] });
     assert.equal(await name('tools', a), 200);
     assert.equal(readFileSync(`${dir}/tools.digest`, 'utf8'), `${a}\n`);
@@ -228,7 +247,7 @@ test('layers have names, which move, and go with the layer', async () => {
     assert.equal((await fetch(`${url}/layers/${a}`, { method: 'DELETE' })).status, 200);
     assert.deepEqual(readdirSync(dir).sort(), ['Bad Name.digest', 'alpine.digest'], 'its name went with it');
   } finally {
-    p.stop();
+    p.kill();
   }
 });
 
@@ -252,7 +271,8 @@ test('/relay/ forwards to the configured relay with its token, for our own page 
     });
   });
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-  const p = await serve({ store: dir, args: ['--relay', `http://127.0.0.1:${upstream.address().port}`], env: { SUBIMAGO_RELAY_TOKEN: 't0k' } }), { port } = new URL(p.url);
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: dir, SUBIMAGO_RELAY_URL: `http://127.0.0.1:${upstream.address().port}`, SUBIMAGO_RELAY_TOKEN: 't0k' }, stdio: 'ignore' });
   try {
     const call = (method, path, headers = {}, body = '') => new Promise((res, rej) => {
       const req = http.request({ port, method, path, headers: { 'Content-Length': body.length, ...headers } }, (r) => {
@@ -263,6 +283,8 @@ test('/relay/ forwards to the configured relay with its token, for our own page 
       req.on('error', rej);
       req.end(body);
     });
+    for (let i = 0; i < 50 && !(await call('GET', '/relay/v1/health').catch(() => null)); i++) await new Promise((r) => setTimeout(r, 100));
+    seen.length = 0;
     assert.deepEqual(await call('POST', '/relay/v1/session/a/exchange?wait=0', {}, 'abc'), [200, 'got abc', '7']);
     assert.equal((await call('DELETE', '/relay/v1/session/a'))[0], 200);
     assert.deepEqual(seen, [['POST', '/v1/session/a/exchange?wait=0', 'Bearer t0k', 'abc'], ['DELETE', '/v1/session/a', 'Bearer t0k', '']]);
@@ -273,53 +295,7 @@ test('/relay/ forwards to the configured relay with its token, for our own page 
     upstream.close();
     assert.equal((await call('GET', '/relay/v1/health'))[0], 502);
   } finally {
-    p.stop();
+    p.kill();
     upstream.close();
   }
-});
-
-test('the page is served from its folder, other folders under their paths, and nothing from outside or hidden', async () => {
-  const site = mkdtempSync(`${tmpdir()}/subimago-site-`), sdk = mkdtempSync(`${tmpdir()}/subimago-sdk-`);
-  mkdirSync(`${site}/sub`);
-  for (const [f, text] of [[`${site}/index.html`, 'top'], [`${site}/sub/index.html`, 'sub'], [`${site}/.env`, 'secret'], [`${sdk}/a b.js`, 'js'], [`${sdk}/x.wasm`, 'wasm']]) writeFileSync(f, text);
-  const p = await serve({ store: dir, args: [site, '--mount', `/sdk/=${sdk}`] });
-  try {
-    const get = async (path, o) => { const r = await fetch(`${p.url}${path}`, o); return [r.status, r.headers.get('content-type'), await r.text()]; };
-    assert.deepEqual(await get('/?x=1'), [200, 'text/html; charset=utf-8', 'top']);
-    assert.deepEqual((await get('/sub'))[2], 'sub', 'a folder is redirected to, so that relative addresses work');
-    assert.deepEqual(await get('/sdk/a%20b.js'), [200, 'text/javascript; charset=utf-8', 'js']);
-    assert.equal((await get('/sdk/x.wasm'))[1], 'application/wasm');
-    assert.deepEqual((await get('/sdk/x.wasm', { method: 'HEAD' })).slice(0, 3), [200, 'application/wasm', '']);
-    for (const bad of ['/.env', '/sdk/..%2f..%2fetc/passwd', '/%2e%2e/x', '/nope', '/sdk']) assert.equal((await get(bad))[0], 404, bad);
-    assert.equal((await fetch(p.url)).headers.get('cross-origin-embedder-policy'), 'require-corp');
-  } finally {
-    p.stop();
-  }
-});
-
-test('without a page it says what to do, and in this repository it has one', async () => {
-  const empty = mkdtempSync(`${tmpdir()}/subimago-empty-`);
-  const p = await serve({ store: dir, args: [empty] }), own = await serve({ store: dir });
-  try {
-    const r = await fetch(p.url);
-    assert.deepEqual([r.status, /no index\.html[\s\S]*subimago serve DIR/.test(await r.text())], [404, true]);
-    assert.match(await (await fetch(own.url)).text(), /<title>/);
-    assert.equal((await fetch(`${own.url}/sdk/index.js`)).status, 200);
-  } finally {
-    await Promise.all([p.stop(), own.stop()]);
-  }
-});
-
-test('requests that are no good end in an answer, not in silence', async () => {
-  const { port } = new URL(base);
-  const raw = (text) => new Promise((res, rej) => {
-    const s = net.connect(port, '127.0.0.1', () => s.write(text));
-    let got = '';
-    s.on('data', (d) => (got += d)).on('end', () => res(got.split('\r\n')[0])).on('error', rej);
-  });
-  assert.match(await raw('junk\r\n\r\n'), / 400 /);
-  assert.match(await raw('PUT /blob/x HTTP/1.1\r\n\r\n'), / 411 /);
-  assert.match(await raw('POST /blobs HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n'), / 411 /);
-  assert.match(await raw('POST /blobs HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n'), / 413 /);
-  assert.match(await raw('GET /layers HTTP/1.1\r\nConnection: close\r\n\r\n'), / 200 /);
 });

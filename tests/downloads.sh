@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Use the downloads the way someone does who has nothing else: install, set up, build a layer, run it, serve it.
+# Use the downloads the way someone does who has nothing else: install, set up, build a layer, run it.
 # Everything goes into a new home, in a temporary folder. Usage: tests/downloads.sh [DIR], the folder with the downloads
 set -euo pipefail
 D="$(cd "${1:-$(dirname "$0")/../image/cache/downloads}" && pwd)"
 T="$(mktemp -d)"
-SERVER=
-trap 'if [ -n "$SERVER" ]; then kill "$SERVER" 2>/dev/null || true; fi; rm -rf "$T"' EXIT
+trap 'rm -rf "$T"' EXIT
 export HOME="$T/home" PATH="$T/home/.local/bin:$PATH"
 unset SUBIMAGO_KERNELS SUBIMAGO_STORE XDG_CONFIG_HOME
 mkdir -p "$HOME" "$T/project"
@@ -34,16 +33,6 @@ subimago build hello.recipe --no-net --name greeting
 subimago run greeting --until "userspace is up" --fast-forward --stats </dev/null
 (sleep 5; echo "cat /etc/greeting; poweroff -f") | subimago run greeting | tee "$T/out"
 grep "^made in a build" "$T/out"
-
-echo "== serve it"
-echo "<p>hi" > index.html
-subimago serve --port 0 > "$T/served" 2>/dev/null &
-SERVER=$!
-for _ in $(seq 50); do grep -q http "$T/served" && break; sleep 0.1; done
-URL="$(grep -o 'http://[0-9.:]*' "$T/served")"
-[ "$(curl -fsS "$URL/")" = "<p>hi" ]
-curl -fsS "$URL/layers" | grep -q '"greeting"'
-curl -fsS "$URL/guest/Image" | cmp - "$HOME/.subimago/Image"
 
 echo "== a download that is not the right one is refused"
 mkdir "$T/bad"

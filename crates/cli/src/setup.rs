@@ -14,7 +14,7 @@ use subimago_machine::vfs::{hex, parse_hex};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXPECTED: Option<&str> = option_env!("SUBIMAGO_KERNEL_SHA256");
 const DOWNLOADS: &str = "https://github.com/ghhwer/subimago/releases/download";
-pub const INITRAMFS: &str = "initramfs-9p.cpio.gz";
+const INITRAMFS: &str = "initramfs-9p.cpio.gz";
 /// Next to the kernel: the checksum of the archive it came from. Without it, the kernel is one that somebody built.
 const MARK: &str = "download.sha256";
 

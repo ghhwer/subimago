@@ -1,4 +1,4 @@
-// A server that has layers (docs/STORAGE.md; `subimago serve` is one). It is not trusted: what it sends is
+// A server that has layers (docs/STORAGE.md; the dev one is scripts/serve.py). It is not trusted: what it sends is
 // checked against its digest, and copies kept in this browser are used first.
 import { applyDataChecks, parseManifest, sha256hex } from './layers.js';
 import { keepLayers, keptBlobs, keptDigests } from './local.js';

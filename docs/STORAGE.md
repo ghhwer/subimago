@@ -36,7 +36,7 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   from the store make a layer `incomplete`, chunks that fail their hash make it `corrupt`
   (`Verify all data` downloads and hashes everything). The page refuses to boot a stack that is
   not entirely valid. `built_on` mismatches stay advisory (a warning chip).
-- **Store server** (`subimago serve`, `crates/cli/src/serve.rs`): `GET/HEAD/PUT /blob/<digest>` (PUT recomputes the
+- **Dev store server** (`scripts/serve.py`): `GET/HEAD/PUT /blob/<digest>` (PUT recomputes the
   hash and refuses a mismatch, writes atomically, same-origin only), plus `/layers` (manifest
   listing, flagging damaged ones), `POST /have` (which digests are missing) and `POST /blobs` (many blobs
   in one request). A request costs a round trip whatever its size, and a layer is mostly small files, so

@@ -3,11 +3,13 @@
 // are stubbed; everything else (wasm validator, fetch, hashing, DOM) is real.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { fakeAgent } from './fake-agent.mjs';
-import { serve } from './serve.mjs';
 
 const root = new URL('..', import.meta.url).pathname;
 const linux = `${root}image/cache/linux/`;
@@ -47,8 +49,13 @@ before(async () => {
   storeDir = mkdtempSync(`${tmpdir()}/subimago-page-`);
   cpSync(`${linux}store`, storeDir, { recursive: true });
   for (const f of readdirSync(`${storeDir}/names`)) if (!['alpine.digest', 'hello.digest'].includes(f)) rmSync(`${storeDir}/names/${f}`); // yours are not the tests'
-  server = await serve({ store: storeDir, kernels: linux, args: [`${root}web`, '--mount', `/sdk/=${root}sdk`] });
-  base = server.url;
+  const free = createServer().listen(0, '127.0.0.1');
+  await once(free, 'listening');
+  const { port } = free.address();
+  await new Promise((r) => free.close(r));
+  server = spawn('python3', ['-I', `${root}scripts/serve.py`, String(port)], { env: { ...process.env, SUBIMAGO_STORE: storeDir }, stdio: 'ignore' });
+  base = `http://127.0.0.1:${port}`;
+  await wait(() => fetch(`${base}/layers`).then((r) => r.ok, () => false), 'server');
 
   const html = readFileSync(`${root}web/index.html`, 'utf8');
   const dom = new JSDOM(html, { url: `${base}/`, pretendToBeVisual: true });
@@ -73,7 +80,11 @@ before(async () => {
 });
 
 after(async () => {
-  await server?.stop();
+  if (server && server.exitCode === null) {
+    const ended = once(server, 'exit');
+    server.kill();
+    await ended;
+  }
   if (storeDir) rmSync(storeDir, { recursive: true }); // a copy of the whole store
 });
 
@@ -354,7 +365,7 @@ test('layers are given names, which every view shows', async (t) => {
   await ask(second, 'rename', '');
   await wait(() => !of(listing, second), 'removed');
   await ask(second, 'name', 'alpine');
-  await wait(() => /could not name the layer: alpine is the name of a base/.test($('status').textContent), () => $('status').textContent);
+  await wait(() => /could not name the layer: a name is/.test($('status').textContent), () => $('status').textContent);
   for (const d of [second, first]) { click(button(card(listing, d), 'delete')); await wait(() => !card(listing, d), 'deleted'); }
   assert.equal((await called()).size, 0);
 });

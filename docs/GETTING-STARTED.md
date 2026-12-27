@@ -5,7 +5,7 @@ From nothing to a Linux machine with a layer of your own. You need Linux or macO
 
 ```mermaid
 flowchart LR
-  install["Install"] --> setup["subimago setup"] --> run["subimago run alpine"] --> build["subimago build"] --> own["Run your layer"] --> serve["Use it in a page"]
+  install["Install"] --> setup["subimago setup"] --> run["subimago run alpine"] --> build["subimago build"] --> own["Run your layer"]
 ```
 
 ## 1. Install
@@ -91,20 +91,10 @@ subimago layer remove hello-python
 All of this stays on your computer. What a recipe can do is in the
 [README](../README.md#building-layers-from-a-recipe), and `subimago help` lists every command.
 
-## 6. Use it in a page
+## 6. See it in a page
 
-A page runs machines with the [SDK](../README.md#the-sdk). There is no package of it yet: it is the folder `sdk/` of the repository, after
-`make web`. In a folder with your `index.html` and a copy of `sdk/`:
-
-```sh
-subimago serve
-```
-
-This serves the folder at http://127.0.0.1:8000, to your computer only, with the kernel and your layers for the SDK. A machine in a page
-starts without a network, which needs a relay: see [Services](SERVICES.md).
-
-To see a finished page first, the one of this project: clone the repository and run `make serve`
-([from source](../README.md#the-page-from-source)).
+A page runs machines with the [SDK](../README.md#the-sdk). Neither is in the downloads yet. To see the page of this project with your browser,
+clone the repository and run `make serve` ([from source](../README.md#the-page-from-source)).
 
 ## From source
 

@@ -58,7 +58,6 @@ serve: ## The web UI at http://127.0.0.1:8000 with networking: build what is mis
 
 test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), SDK, layer explorer, store server; page test needs `npm i --no-save jsdom fake-indexeddb`, layered-root tests need `make layer`
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
-	$(CARGO) build --release -p subimago-cli
 	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/guest.test.mjs tests/sdk.test.mjs tests/layers.test.mjs tests/store-server.test.mjs tests/page.test.mjs
 	@if $(WASM64); then WASM_TARGET=wasm64-unknown-unknown $(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs tests/guest.test.mjs; else echo "note: skipped the wasm64 tests (needs the rust-src component)"; fi
 

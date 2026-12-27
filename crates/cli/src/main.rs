@@ -12,7 +12,6 @@ mod cache;
 mod config;
 mod layer;
 mod net;
-mod serve;
 mod setup;
 mod store;
 
@@ -37,7 +36,6 @@ usage:
   subimago build RECIPE [options]           make a layer from a recipe, and print its digest
   subimago build [NAME...] [options]        make the project's layers, or some and what they start from
   subimago layer COMMAND                    list, show, name and remove the layers on this computer: `subimago layer help`
-  subimago serve [DIR] [options]            a web server on this computer, to try a page that runs machines
   subimago config show                      the settings, and where each is set
   subimago config set KEY VALUE [--user]    in the project's subimago.toml, or for all projects
   subimago --version
@@ -69,14 +67,6 @@ build:
   --mem MiB, --disk MiB, --cores N, --timeout SECONDS
                                             the machine that builds; they win over the recipe's BUILD line
   --param NAME[=@FILE], --no-net
-
-serve:
-  --port N                                  8000 if not given; 0 for any that is free
-  --mount /PATH/=DIR                        serve another folder under a path; can be repeated
-  --relay http://HOST:PORT                  a relay for the page's machines, as /relay/. SUBIMAGO_RELAY_TOKEN is its token
-It serves DIR, or this folder, to this computer only, with the kernel and the layers for the SDK. DIR has your page
-(index.html) and the SDK. In Subimago's repository, without a DIR, it serves the page that is there; `make serve` does that
-with a relay.
 
 The project's layers are listed in subimago.toml:
   [layers]
@@ -161,7 +151,6 @@ fn main() {
         Some("layer") => return layer_command(args),
         Some("config") => return config_command(args),
         Some("setup") => return setup_command(args),
-        Some("serve") => return serve_command(args),
         Some("version" | "--version" | "-V") => return println!("subimago {}", env!("CARGO_PKG_VERSION")),
         Some("help" | "--help" | "-h") => return println!("{USAGE}"),
         _ => die(USAGE),
@@ -554,46 +543,6 @@ fn setup_command(mut args: impl Iterator<Item = String>) {
     }
     let (kernels, store) = places.dirs();
     println!("{}", setup::setup(from.as_deref(), &kernels, &store, force).unwrap_or_else(|e| die(&e)));
-}
-
-fn serve_command(mut args: impl Iterator<Item = String>) {
-    let (mut places, mut dir, mut port, mut mounts, mut relay) = (Places::default(), None, 8000, Vec::new(), None);
-    while let Some(a) = args.next() {
-        let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
-        match a.as_str() {
-            "--kernels" => places.kernels = Some(val().into()),
-            "--store" => places.store = Some(val().into()),
-            "--port" => port = val().parse().unwrap_or_else(|_| die("bad --port")),
-            "--mount" => {
-                let mount = val();
-                let (path, dir) = mount.split_once('=').filter(|(p, _)| p.len() > 2 && p.starts_with('/') && p.ends_with('/')).unwrap_or_else(|| die("--mount takes /PATH/=DIR"));
-                mounts.push((path.to_string(), PathBuf::from(dir)));
-            }
-            "--relay" => {
-                let url = val();
-                let address = url.strip_prefix("http://").map(|a| a.trim_end_matches('/')).filter(|a| a.contains(':') && !a.contains('/'));
-                relay = Some((address.unwrap_or_else(|| die("--relay takes http://HOST:PORT")).to_string(), std::env::var("SUBIMAGO_RELAY_TOKEN").ok()));
-            }
-            _ if !a.starts_with('-') && dir.is_none() => dir = Some(PathBuf::from(a)),
-            _ => unknown(&a),
-        }
-    }
-    let (kernels, store) = places.dirs();
-    // In our own repository, the page that is there.
-    let dir = dir.unwrap_or_else(|| match config::repository() {
-        Some(r) => {
-            mounts.push(("/sdk/".into(), r.join("sdk")));
-            if !r.join("sdk/subimago.wasm").is_file() {
-                eprintln!("subimago: the page's modules are not built, so it cannot start a machine: run `make web`");
-            }
-            r.join("web")
-        }
-        None => ".".into(),
-    });
-    if let Some(d) = mounts.iter().map(|m| &m.1).chain([&dir]).find(|d| !d.is_dir()) {
-        die(&format!("{} is not a folder", d.display()));
-    }
-    serve::serve(serve::Options { dir, kernels, store, port, mounts, relay }).unwrap_or_else(|e| die(&e));
 }
 
 fn config_command(args: impl Iterator<Item = String>) {
