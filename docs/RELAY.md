@@ -6,13 +6,13 @@ A sandboxed page can't open sockets, but it can `fetch()`. The relay turns HTTP 
 
 ## Who may use it
 
-Whoever can use it has a way onto the network, with the server's address. So reading layers does not give the right to it:
+Whoever can use it has a way onto the network, with the server's address. So reading releases does not give the right to it, and neither does the token for pushing:
 
 | Option | Lets in | Protects against |
 |---|---|---|
 | none | web pages on this computer (`localhost`), and programs that can reach the server | any other site that is open in your browser |
 | `--app https://app.example`, one or more | pages of that app | other sites that use your server for their machines |
-| `--token T` | whoever sends `Authorization: Bearer T` | everything without the token, also programs that are not browsers |
+| `--network-token T` | whoever sends `Authorization: Bearer T` | everything without the token, also programs that are not browsers |
 | `--no-network` | nobody | |
 
 `--app` goes by the `Origin` that browsers send, which a program can make up. A token in a public web app can be read by its

@@ -19,7 +19,7 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
 - **Loading ahead.** On its own, lazy streaming costs a round trip for almost every file a program opens. So the
   page's worker also downloads the rest of the stack in the background, 2 MiB to a request (`POST
   /blobs/get`, hashed on arrival like any chunk). At 0.37 s a request, importing five Python modules took 10 s
-  with it, and had not finished after 80 s without. *Load layers: as needed* turns it off, for less memory and traffic.
+  with it, and had not finished after 80 s without. *Load files: as needed* turns it off, for less memory and traffic.
 - **Writable space** is a quota (`Quota`): 256 MiB, 1 GiB for a build. `--disk MiB` in the CLI, *writable disk*
   in the page. `df` in the guest shows it, and writing beyond it fails with "No space left on device".
 - **Lazy streaming.** Only manifests are needed to boot. A read (or copy-up) that needs a
@@ -29,17 +29,17 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
   because every operation reads before it mutates. A chunk the host gives up on
   (`fs_fail`) becomes `EIO`; a tampered blob never matches its digest, so it is rejected
   the same way. Booting to a shell and a few commands touched 25 of 189 chunks.
-- **Stack validity** (`vfs::check`, also exposed to the page): a layer is usable only if its
+- **Stack validity** (`vfs::check`): a layer is usable only if its
   manifest is present, hashes to its digest, passes every manifest rule, merges onto the layers
   below it, **and every layer below it is usable**. The first bad layer blocks everything above
-  it; nothing is listed or browsable on top of one. The page adds the data check: chunks absent
-  from the store make a layer `incomplete`, chunks that fail their hash make it `corrupt`
-  (`Verify all data` downloads and hashes everything). The page refuses to boot a stack that is
-  not entirely valid. `built_on` mismatches stay advisory (a warning chip).
-- **`subimago-server`** (`crates/server/src/packages.rs`), only reading: `GET /bootable` (kernels, bases and the initramfs),
-  `GET /blob/<digest>`, `GET /layers` (the listing, flagging damaged ones), `POST /have` (which digests are missing) and
-  `POST /blobs/get` (many blobs in one reply). A request costs a round trip whatever its size, and a layer is mostly small
-  files, so the page asks for 2 MiB at a time, four at once (`sdk/transfer.js`). Every web app may read all of it.
+  it. The command line checks this before it pushes a release, and the server before it accepts one. `built_on` mismatches stay
+  advisory in the emulator, and are refused in a release.
+- **Releases** (`crates/store/src/release.rs`, which describes the format): a small text that pins the kernel, the initramfs and a stack by digest,
+  with a name, a version, the user's folders and the secrets it needs. It is all that `subimago push`, `subimago-server` and the SDK have in common.
+- **`subimago-server`** (`crates/server/src/releases.rs`, which lists the requests) keeps releases and, by digest, the files they refer to. A push asks what is
+  lacking, sends that, and sends the release last: it is accepted only when every file is there, has the right digest and is on the
+  disk. Anyone may read. A request costs a round trip whatever its size, and a layer is mostly small
+  files, so the page asks for 2 MiB at a time, four at once (`sdk/transfer.js`).
 - **Deleting layers** (`subimago layer remove`, `crates/store`): removes the manifest and the
   chunks no other layer refers to. Base layers (named `alpine` and
   `hello`) are refused, and so is a layer others were built on. If any remaining manifest is damaged, or a base is missing, chunks are kept.
@@ -49,29 +49,14 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
 - **Unused data** (`subimago layer prune`): blobs no manifest refers to, left by a build that did not
   finish. Kept: anything written in the last ten minutes, since its manifest may still be on its way, and everything
   while a manifest is damaged or a base is missing.
-- **Base layers**: Alpine, and a busybox-only "hello" base. The page picks one before boot and keeps
-  a separate stack for each.
-- **In the page**, two separate experiences. The *Machine* view (`<subimago-stack>`) shows the store as
-  a tree by dependency; picking a layer takes everything under it, and layers with no `built_on` are
-  added on top. While a machine runs it shows that stack read-only (a pane that starts collapsed), and a
-  side panel lists what the machine changed (`<subimago-changes>`, from `Vfs::changes`). The *Layers*
-  view (`<subimago-layers>`) shows what the server holds: look through
-  a layer's stack (pick the layer to look at; *merged* shows the
-  files as they are up to it, off shows only what it changed), and see the kernels.
-- **Dependencies**: the server works out from `built_on` which stack each layer was committed on.
-  The page only composes a layer onto exactly that stack (a layer with no `built_on` fits anywhere) and
-  will not boot a mismatch.
-- **Cached layers** (`sdk/local.js`): *cache* in that view keeps a copy of a layer, and of what it was built on,
-  in the browser's IndexedDB. The page and its worker look there before they ask the store, and check the digest
-  either way, so a damaged copy only costs a download. *Verify all data* always asks the store. An interrupted
-  copy resumes where it was. Nothing is cached unless asked for, and it is no offline mode: the listing, the
-  kernel and the initramfs still come from the server.
-- **Health**: one indicator for what can be booted, the layer store and the network.
+- **Base layers**: Alpine, and a busybox-only "hello" base.
+- **Releases kept in the browser** (`sdk/local.js`): `release.keep()` keeps a copy of all a release refers to in IndexedDB. The SDK and its worker look
+  there before they ask the server, and check the digest either way, so a damaged copy only costs a download. An interrupted
+  copy resumes where it was, and what two releases share is there once. Nothing is kept unless asked for, and it is no offline mode: which release a name stands
+  for still comes from the server.
 
 - **Template layers**: a public layer can hold files with placeholders that whoever mounts it fills in;
   the values never reach the store. See "Template layers".
-- **Making layers with the SDK**: from files, commands or both, on top of any layer, see "Making layers with
-  the SDK". The page has no view for it: `subimago build` makes its layers.
 
 Not yet (deliberately):
 
@@ -145,7 +130,7 @@ stack_id = H(base, h1, …, hn)            order is part of the identity
 
 Layers are mixins, not a strict chain: a client picks them independently.
 `built_on` records the stack a layer was committed against. To the emulator it is advisory:
-a mismatch warns, it does not fail the mount (the page is stricter, see below), because a layer built on
+a mismatch warns, it does not fail the mount (a release is stricter, see above), because a layer built on
 `base+python` may be harmless on `base+node`, or not (package db drift). A
 layer may opt into strict mode and require its exact `built_on`.
 
@@ -229,40 +214,16 @@ T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:AP
   trust, and limit the network (`--net-allow-ports`) if the guest has one.
 
 - **In the page** the values are called *secrets*. Fields for them appear above the boot button when the chosen
-  stack asks for any. A typed value stays in the page's memory unless it is saved. A saved one (*Save* next to
-  the field, or the *Secrets* view) is kept in this browser's IndexedDB and fills in by name for every stack that
+  release asks for any. A typed value stays in the page's memory unless it is saved. A saved one (*Save* next to
+  the field, or the *Secrets* view) is kept in this browser's IndexedDB and fills in by name for every release that
   asks for it; a typed value goes before it. None of them is in localStorage or in any request.
   - They are not encrypted: whoever can use the browser profile, or run a script on the page's origin, can read them.
-  - Any layer can ask for any name. The boot bar names what a stack is about to get.
-  A refused commit leaves
-  the machine running, so the file in the way can be removed. In the CLI a commit happens as the machine
-  goes away, so a refused one loses the session.
+  - Any release can ask for any name. The boot bar names what it is about to get.
+- A commit happens as the machine goes away, so a refused one loses the session.
 
 - **In a recipe**, `TEMPLATE src /dest` lines come last. The files are checked before the machine boots and go
   into the manifest at the commit (`Vfs::commit_with`), over whatever the commands left at those paths, so
   building needs no value. Missing folders on the way are added.
-
-## Making layers with the SDK
-
-`buildLayer` in `sdk/layers.js` makes a layer of files, folders, links and deletions, on top of a base or another layer. No
-machine runs:
-
-- `built_on` is the chosen stack, so the layer shows up under it.
-- Folders missing on the way to a file are added; which ones exist is read from the stack's manifests, so
-  the mode of an existing folder (`/root` is 700) is not touched.
-- Everything belongs to root, with time 0, so the same files give the same digest.
-- Paths under `/tmp`, `/run`, `/dev`, `/proc` and `/sys` are refused: the guest mounts over them.
-- A file marked `template` has its `{{subimago:NAME}}` placeholders filled in at boot; `placeholders` finds them.
-
-`runCommands` in `sdk/recipe.js` runs commands in a machine and commits, as `subimago build` does (`crates/cli/src/build.rs`):
-
-- Give `Machine.boot` the files as its `draft` (`Vfs::mount_draft`): they are in place for the commands, but still count as
-  changes, so the commit is one layer on the chosen stack. If a command fails, nothing is saved.
-- `joinLayers` adds templates to the result. Commands do not see them, and building
-  needs no value for them. Templates in the stack underneath do need theirs.
-- Every command runs each time: only the command line saves steps.
-
-`checkLayer` runs the Rust validator on the result; do that before uploading it.
 
 ## What builds save
 

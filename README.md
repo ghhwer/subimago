@@ -28,7 +28,7 @@ Working:
   write its files, without going through its console.
 - **Layered filesystem**: an immutable base plus content-addressed diff layers, served
   over virtio-9p. File data streams in as the guest reads it, and a session's changes
-  can be committed as a new layer. See [docs/STORAGE.md](docs/STORAGE.md).
+  can be committed as a new layer in the terminal. See [docs/STORAGE.md](docs/STORAGE.md).
 - **Speed**: a block-cached interpreter and a WebAssembly JIT for the page. The CLI only interprets. See
   [docs/DESIGN.md](docs/DESIGN.md#execution-engine) for measurements and limits.
 - **Python and Node** run unmodified from Alpine's packages, `npm` included: see the two example
@@ -49,7 +49,8 @@ Not yet:
 flowchart LR
   recipe["A recipe"] -- "subimago build" --> layer["A layer"]
   layer -- "subimago run" --> terminal["Linux in your terminal"]
-  layer -- "the SDK" --> page["Linux in your web page"]
+  layer -- "subimago push" --> release["A release on your server"]
+  release -- "the SDK" --> page["Linux in your web page"]
 ```
 
 On Linux and macOS, without this repository or a compiler:
@@ -65,7 +66,9 @@ The first version is not out yet. Until then, [build it from source](docs/GETTIN
 | Page | Answers |
 |---|---|
 | [Getting started](docs/GETTING-STARTED.md) | how do I get from nothing to a layer of my own that runs? |
-| [Concepts](docs/CONCEPTS.md) | what are a kernel, a layer, a base, a recipe and a name? |
+| [Concepts](docs/CONCEPTS.md) | what are a kernel, a layer, a base, a recipe and a release? |
+| [Make a release](docs/RELEASES.md) | how do my layers get into a web app? |
+| [Run a server](docs/SERVER.md) | how do I install and run what web apps get their machines from? |
 | [Services](docs/SERVICES.md) | what must I run, what does it see, and what if it is down? |
 
 How it works inside: [DESIGN](docs/DESIGN.md), [STORAGE](docs/STORAGE.md), [RELAY](docs/RELAY.md) and [SMP](docs/SMP.md).
@@ -84,9 +87,9 @@ make serve       # http://127.0.0.1:8000, with networking
 
 `make serve` builds whatever is missing (the first time it downloads about 200 MB and takes
 10+ minutes), then runs two programs until Ctrl-C: the demo app of [`examples/demo`](examples/demo), at the address above, and
-a [`subimago-server`](#a-server-for-your-web-app) for it. On the **Machine** view,
-select what to boot (the Alpine userland, a busybox-only hello, or a layer made on one of them), then press
-**Boot Linux**. The page shows **services ok** when the server gives it all it needs. The demo's machines have a network; turn it
+a [`subimago-server`](#a-server-for-your-web-app) for it, to which it pushes a release with Alpine. On the **Machine** view,
+select a release, then press
+**Boot Linux**. The script says how to push one of your own projects to it. The page shows **services ok** when the server gives it all it needs. The demo's machines have a network; turn it
 off under **Boot options**.
 
 The page shows the boot on the machine's console and then opens a terminal. **+** opens more, and closing one ends
@@ -94,9 +97,8 @@ what runs in it. **Console**, on the right, goes back to the serial console, whi
 powers the machine off. The environment variable `PORT` changes the
 page's port, `SERVER_PORT` the server's, and `SERVER_ARGS` passes options to the server (see [networking](#networking)).
 
-Everything the page offers to boot comes from the server: kernels (`Image*` in
-`image/cache/linux/`) and base layers. The page always boots them through
-`initramfs-9p.cpio.gz`, which only mounts the layers. It only reads: layers are made, named and removed on the command line.
+Everything the page offers to boot comes from the server, as whole releases. It only reads: layers are made, named and removed in a project, with
+the command line.
 
 ### The standalone initramfs (testing and development)
 
@@ -121,8 +123,8 @@ To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
 ### The command line
 
-The command line works on this computer. It builds, keeps and runs layers in a folder here, with no server running, and sends them
-nowhere. `subimago layer help` lists what it can do with them.
+The command line works on this computer. It builds, keeps and runs layers in a folder here, with no server running. Only `subimago push` sends anything:
+[a release](docs/RELEASES.md). `subimago layer help` lists what it can do with them.
 
 ```sh
 eval "$(make alias)"                       # in this repository: builds it, and calls it `subimago` in this shell only
@@ -132,9 +134,8 @@ subimago run python --mem 1024 --net
 subimago layer list                        # the layers on this computer
 ```
 
-A layer goes by its name, its digest or the first characters of that. The demo shows the
-same names: they are `names/NAME.digest` files in the store,
-which `subimago-server` and the command line share. `subimago help` lists every option.
+A layer goes by its name, its digest or the first characters of that. Names are `names/NAME.digest` files in the
+project's store. `subimago help` lists every option.
 
 `subimago init` starts a project. It writes a `subimago.toml`, which also counts in the directories below it:
 
@@ -156,7 +157,7 @@ Without `state` they are in `.subimago`, next to the file. That folder has a `.g
 bases, change `kernel` in `subimago.toml` and run `subimago sync`, which updates the lock file. Nothing else downloads them.
 
 This repository has a `subimago.toml` too, with `image/cache/linux`.
-`~/.config/subimago/config.toml` can have a `[build]` for all projects.
+`~/.config/subimago/config.toml` can have a `[build]` and a `remote` for all projects.
 
 `subimago config set build.cores 4` writes a setting (`--user` for all projects) and `subimago config show` tells where each comes
 from. `--state DIR` wins over the environment (`SUBIMAGO_STATE`), which wins over the files.
@@ -205,35 +206,31 @@ An Alpine base built before networking existed needs `make linux layer` again.
 
 ### A server for your web app
 
-**To serve Subimago in a web application you need `subimago-server`, for both the network and the layers.** Your app itself comes from
-wherever you host it.
+**To serve Subimago in a web application you need `subimago-server`, for both the network and the releases.** It is a program of its own, installed by
+itself, on a server or on your computer. Your app itself comes from wherever you host it.
 
 ```sh
 curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh -s -- --server
-cd my-app                                      # a project of yours: `subimago init my-app` starts one
-subimago-server                                # for pages on this computer
-subimago-server --app https://app.example      # for a web app of yours
+subimago-server init                                # its folder, and the token for `subimago push`
+subimago-server serve                               # for pages on this computer
+subimago-server serve --app https://app.example     # for a web app of yours
 ```
 
-Until the first version is out, build it in this repository with `cargo build --release -p subimago-server`, and start
-`target/release/subimago-server --kernels image/cache/linux`.
+Until the first version is out, build it in this repository with `cargo build --release -p subimago-server`.
 
-It listens on http://127.0.0.1:8787, reads the project's `.subimago`, and changes nothing in it. Any web app may read
-the kernel and the layers; only the apps you name may use the network. `--help` lists the rest.
-[docs/SERVICES.md](docs/SERVICES.md#in-a-web-app) says what to think of before others can reach it.
+Any web app may read the releases; only the apps you name may use the network, and only who has the token may push. [Run a server](docs/SERVER.md) has the
+rest, also what to do before others can reach it.
 
 ### The SDK
 
 `sdk/index.js` is what the demo is built on, and all that an app needs besides a server:
 
 ```js
-import { Machine, LayerServer } from '/sdk/index.js';
+import { Machine, Remote } from '/sdk/index.js';
 
-const server = new LayerServer('http://127.0.0.1:8787'), { bases, kernels, initramfs } = await server.bootable();
-const machine = await Machine.boot({
-  server, stack: await server.inspect([bases[0].digest]), kernel: kernels[0].url, initramfs: initramfs.url,
-  network: true, // off if left out
-});
+const remote = new Remote('http://127.0.0.1:8787');
+const release = await remote.release('acme/python'); // the newest version; or acme/python@0.1.0, or acme/python@dev
+const machine = await Machine.boot({ release, network: true }); // no network if left out
 await machine.writeFile('/root/data.txt', 'b\na\n');
 const { stdout, stderr, exitCode } = await machine.exec('sort data.txt', { timeoutMs: 10_000 });
 
@@ -243,8 +240,8 @@ machine.stop();
 ```
 
 Commands run as root in root's home folder unless told otherwise, and may be asked for right after `boot()`. The comments in
-`sdk/machine.js` describe every call. An initramfs built before this existed needs `make linux layer` again; until then
-its console still works. See [docs/DESIGN.md](docs/DESIGN.md#commands-terminals-and-files).
+`sdk/machine.js` describe every call. `remote.releases()` lists what the server has, `release.secrets` names the
+values that `boot({ secrets })` needs, and `release.keep()` keeps a copy in the browser. See [docs/DESIGN.md](docs/DESIGN.md#commands-terminals-and-files).
 
 ### Building layers from a recipe
 
@@ -270,12 +267,8 @@ Git ignores everything in `recipes/` that is not named `example_...`, so your ow
 More cores help commands that do several things at once, such as `make -j`; a package install is no faster.
 `--mem`, `--disk`, `--cores` and `--timeout` win over it.
 
-The layer goes into the command line's store unless you choose another, so it appears on the demo's **Machine**
-view under its base. A recipe has networking unless you pass `--no-net`. Two layers built separately
+The layer goes into the project's store and stays there until you [release](docs/RELEASES.md) it. A recipe has networking unless you pass `--no-net`. Two layers built separately
 on `alpine` cannot be stacked on each other; to get both, begin the second recipe with `FROM` and the first one's name.
-
-The page does not build layers: press **Refresh list** in its **Layers** view to see a new one. An app can, with `buildLayer` and
-`runCommands` of the SDK.
 
 ### Layers that need a key
 
@@ -291,7 +284,7 @@ A recipe does it with `TEMPLATE app.conf /etc/app.conf`. The file is added after
 needs no key, and the commands do not see the file. To run a program with its key, boot the finished layer.
 `recipes/example_template.recipe` is a small one to start from.
 
-In the page, select such a layer: it asks for the value above **Boot Linux** and keeps it in
+In the page, select a release with such a layer: it asks for the value above **Boot Linux** and keeps it in
 memory unless you save it.
 
 Saving a session is refused if it would put the value in a layer.
@@ -326,9 +319,9 @@ count. For full coverage run `make programs linux layer` first, and
 | `crates/cli` | the command line: runs machines and builds layers |
 | `crates/agent` | runs in the guest: starts commands and terminals and handles files for the host |
 | `crates/net` | the guest's gateway (DHCP, DNS, TCP) and the wire format of a browser's network |
-| `crates/store` | the folder with the kernel and the layers: its format and rules |
-| `crates/server` | `subimago-server`: the kernel, the layers and a network for web apps |
-| `sdk/` | the JavaScript SDK: machines in a Worker, the layer store client, the emulator's wrapper and wasm modules |
+| `crates/store` | a project's layers, and the format of a release: what the command line and the server share |
+| `crates/server` | `subimago-server`: keeps releases, and gives web apps those and a network |
+| `sdk/` | the JavaScript SDK: machines in a Worker, the client of a server, the emulator's wrapper and wasm modules |
 | `examples/demo` | the demo app, which is built on the SDK |
 | `scripts/` | kernel, initramfs, base layer and download builds, and the installer |
 | `tests/` | bare-metal programs and Node tests |
