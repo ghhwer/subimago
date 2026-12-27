@@ -31,8 +31,9 @@ A project is a folder with a file `subimago.toml`, which says what the project i
 needs for it goes into the folder `.subimago` next to that file: the Linux kernel and the two bases, `alpine` and `hello`, which `init`
 downloads (9 MB) and checks, and later the layers you build. So two projects never get in each other's way.
 
-Put `subimago.toml` in git. `.subimago` has a `.gitignore` of its own that keeps it out. You can delete it: `subimago init` gets the kernel and the
-bases again, from a copy in `~/.cache/subimago`, and `subimago build` makes your layers again.
+Put `subimago.toml` in git, and `subimago.lock` too: it says exactly which kernel and bases the project uses. `.subimago` has a `.gitignore` of
+its own that keeps it out. Whoever clones the project runs `subimago sync`, which gets the same kernel and bases, and then `subimago build` for the layers.
+So you can delete `.subimago` too: `sync` fills it again, from a copy in `~/.cache/subimago`.
 
 ## 3. Run Linux
 

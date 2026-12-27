@@ -149,8 +149,13 @@ memory = 1024
 cores = 4
 ```
 
-Without `state` they are in `.subimago`, next to the file. That folder has a `.gitignore` that ignores all of it, and `subimago init`
-makes it again when it is gone, without the layers you built. This repository has a `subimago.toml` too, with `image/cache/linux`.
+Without `state` they are in `.subimago`, next to the file. That folder has a `.gitignore` that ignores all of it.
+
+`init` also writes `subimago.lock`, which has the checksums of the kernel and the bases. Put both files in git. After a clone,
+`subimago sync` gets exactly those into `.subimago`, and `subimago build` makes the layers. To move the project to another version's kernel and
+bases, change `kernel` in `subimago.toml` and run `subimago sync`, which updates the lock file. Nothing else downloads them.
+
+This repository has a `subimago.toml` too, with `image/cache/linux`.
 `~/.config/subimago/config.toml` can have a `[build]` for all projects.
 
 `subimago config set build.cores 4` writes a setting (`--user` for all projects) and `subimago config show` tells where each comes

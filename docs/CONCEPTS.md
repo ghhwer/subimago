@@ -22,6 +22,7 @@ flowchart LR
 | **Recipe** | a text file that says how to make a layer: what to start from, which files to copy, which commands to run |
 | **Name** | what you call a layer in a project, such as `python`. It can point to another layer tomorrow; a digest cannot |
 | **Project** | a folder with a `subimago.toml`. It has a kernel, a store and names of its own, in its `.subimago` |
+| **Lock file** | `subimago.lock`, which says exactly which kernel and bases a project uses, so that everybody who has it gets the same |
 | **Store** | the folder that has a project's layers and their names |
 
 ## What to know about layers

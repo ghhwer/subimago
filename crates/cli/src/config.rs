@@ -41,7 +41,7 @@ const BUILD: [&str; 4] = ["build.memory", "build.disk", "build.cores", "build.ti
 
 /// Numbers are kept as they were written.
 #[derive(Debug, Clone, PartialEq)]
-enum Value {
+pub enum Value {
     One(String),
     List(Vec<String>),
 }
@@ -154,7 +154,7 @@ pub fn check_project_name(name: &str) -> Result<(), String> {
     owner.map_or(Ok(()), check_name).and_then(|_| check_name(own)).map_err(|e| format!("the project's name is written python or acme/python: {e}"))
 }
 
-fn check_version(key: &str, v: &str) -> Result<(), String> {
+pub fn check_version(key: &str, v: &str) -> Result<(), String> {
     let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (p == "0" || !p.starts_with('0')) && p.parse::<u32>().is_ok();
     if v.split('.').count() == 3 && v.split('.').all(number) { Ok(()) } else { Err(format!("{key} is three numbers, such as \"0.1.0\"")) }
 }
@@ -209,30 +209,36 @@ fn check_file(key: &str, user: bool) -> Result<(), String> {
     if user && !BUILD.contains(&key) { Err(format!("{key} belongs in a project's {PROJECT_FILE}")) } else { Ok(()) }
 }
 
-fn parse(text: &str, file: &Path, user: bool) -> Result<Vec<Found>, String> {
-    let (mut section, mut out) = (String::new(), Vec::<Found>::new());
-    let mut released = None;
+/// What a file says: the number of the line, `section.key` and the value.
+pub fn pairs(text: &str, file: &Path) -> Result<Vec<(usize, String, Value)>, String> {
+    let (mut section, mut out) = (String::new(), Vec::new());
     for (i, line) in text.lines().enumerate() {
-        let bad = |e: String| format!("{}:{}: {e}", file.display(), i + 1);
-        match parse_line(line).map_err(bad)? {
+        match parse_line(line).map_err(|e| format!("{}:{}: {e}", file.display(), i + 1))? {
             Line::Section(name) => section = name + ".",
-            Line::Pair(key, value) => {
-                let key = section.clone() + &key;
-                check(&key, &value).and_then(|_| check_file(&key, user)).map_err(bad)?;
-                if out.iter().any(|f| f.key == key) {
-                    return Err(bad(format!("{key} is set twice")));
-                }
-                let value = match value {
-                    Value::One(v) if is_path(&key) => Value::One(file.parent().unwrap_or(Path::new("")).join(v).display().to_string()),
-                    v => v,
-                };
-                if key == "release.layer" {
-                    released = Some((i + 1, value.to_string()));
-                }
-                out.push(Found { key, value, from: file.display().to_string() });
-            }
+            Line::Pair(key, value) => out.push((i + 1, section.clone() + &key, value)),
             Line::Nothing => {}
         }
+    }
+    Ok(out)
+}
+
+fn parse(text: &str, file: &Path, user: bool) -> Result<Vec<Found>, String> {
+    let mut out = Vec::<Found>::new();
+    let mut released = None;
+    for (line, key, value) in pairs(text, file)? {
+        let bad = |e: String| format!("{}:{line}: {e}", file.display());
+        check(&key, &value).and_then(|_| check_file(&key, user)).map_err(bad)?;
+        if out.iter().any(|f| f.key == key) {
+            return Err(bad(format!("{key} is set twice")));
+        }
+        let value = match value {
+            Value::One(v) if is_path(&key) => Value::One(file.parent().unwrap_or(Path::new("")).join(v).display().to_string()),
+            v => v,
+        };
+        if key == "release.layer" {
+            released = Some((line, value.to_string()));
+        }
+        out.push(Found { key, value, from: file.display().to_string() });
     }
     if let Some((line, name)) = released.filter(|(_, n)| !BASES.contains(&n.as_str()) && !out.iter().any(|f| f.key == format!("layers.{n}"))) {
         return Err(format!("{}:{line}: release.layer is {name:?}, which is not in [layers]", file.display()));
