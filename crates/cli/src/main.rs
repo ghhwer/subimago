@@ -12,6 +12,7 @@ mod cache;
 mod config;
 mod init;
 mod layer;
+mod lock;
 mod net;
 
 use std::io::{Read, Write};
@@ -26,12 +27,14 @@ use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vf
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
 const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a project's folder. No server has to run, and nothing
-is sent to one. Only two things reach out: init, which downloads, and a guest with a network: during a build (unless
+is sent to one. Only two things reach out: init and sync, which download, and a guest with a network: during a build (unless
 --no-net), or with run --net.
 
 usage:
   subimago init [DIR] [options]             start a project here or in DIR, with the kernel and the bases, alpine and hello:
                                             the first thing to do, as the other commands work in a project
+  subimago sync [options]                   get the kernel and the bases in subimago.lock, as after a clone, or those of
+                                            another version when `kernel` in subimago.toml has changed
   subimago run LAYER [options]              boot a layer by its name or digest (Ctrl-A x quits)
   subimago build RECIPE [options]           make a layer from a recipe, and print its digest
   subimago build [NAME...] [options]        make the project's layers, or some and what they start from
@@ -42,12 +45,14 @@ usage:
 
 A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
 
-everywhere but config:
+run, build and layer:
   --state DIR                               the folder with the kernel and the layers; default .subimago in the project,
                                             which git ignores and which can be deleted: it has your layers until you build again
 
 init:
   --name NAME                               the project's name, such as acme/python; default: the directory's
+  --state DIR                               where the kernel and the layers go, if not in .subimago
+init and sync:
   --from DIR|ADDRESS                        where the archive is, if not at GitHub
   --force                                   replace a kernel and bases that you built, or repair them
 
@@ -156,6 +161,7 @@ fn main() {
         Some("layer") => return layer_command(args),
         Some("config") => return config_command(args),
         Some("init") => return init_command(args),
+        Some("sync") => return sync_command(args),
         Some("version" | "--version" | "-V") => return println!("subimago {}", env!("CARGO_PKG_VERSION")),
         Some("help" | "--help" | "-h") => return println!("{USAGE}"),
         _ => die(USAGE),
@@ -378,11 +384,9 @@ impl State {
         if dir.to_string_lossy().contains("://") {
             die(&format!("{}: the kernel and the layers are in a folder on this computer, not an address", dir.display()));
         }
-        // After a clone there is none yet. A folder given with --state may have layers only: `make layer` starts one so.
-        if let Some(file) = config.as_ref().and_then(|_| init::missing(&dir)) {
-            let project = config.as_ref().and_then(|c| c.project()).filter(|p| std::env::current_dir().map_or(true, |here| here != *p));
-            let place = project.map_or(String::new(), |p| format!(" {}", p.display()));
-            die(&format!("{} is not there: `subimago init{place}` gets the kernel and the bases", file.display()));
+        // A folder given with --state may have layers only: `make layer` starts one so.
+        if let Some(why) = config.and_then(|c| init::problem(&dir, &c).unwrap_or_else(|e| die(&e))) {
+            die(&why);
         }
         dir
     }
@@ -552,6 +556,18 @@ fn init_command(mut args: impl Iterator<Item = String>) {
         }
     }
     println!("{}", init::init(Path::new(dir.as_deref().unwrap_or(".")), &o).unwrap_or_else(|e| die(&e)));
+}
+
+fn sync_command(mut args: impl Iterator<Item = String>) {
+    let (mut from, mut force) = (None, false);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--from" => from = Some(args.next().unwrap_or_else(|| die("--from needs a value"))),
+            "--force" => force = true,
+            _ => unknown(&a),
+        }
+    }
+    println!("{}", init::sync(from.as_deref(), force).unwrap_or_else(|e| die(&e)));
 }
 
 fn config_command(args: impl Iterator<Item = String>) {

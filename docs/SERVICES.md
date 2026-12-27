@@ -18,7 +18,7 @@ flowchart LR
     page["The web app, with the SDK and the machine"]
   end
   net(("Internet"))
-  downloads -- "subimago init" --> cli
+  downloads -- "subimago init, sync" --> cli
   cli <--> store
   store --> server
   host --> page
@@ -29,7 +29,7 @@ flowchart LR
 
 | Service | Needed for | What it sees | Without it |
 |---|---|---|---|
-| **Downloads**, on GitHub | installing, and the first `subimago init` of a version | that someone at your address downloads | [build from source](GETTING-STARTED.md#from-source). Nothing else ever asks them |
+| **Downloads**, on GitHub | installing, and the first `subimago init` or `sync` with a version | that someone at your address downloads | [build from source](GETTING-STARTED.md#from-source). Nothing else ever asks them |
 | **`subimago-server`** | web apps: the kernel, the layers, and a network for the machines | which layers are loaded, never the values of [layers that need a key](../README.md#layers-that-need-a-key). With a network: where machines connect to, and all traffic that is not encrypted | a web app cannot start a machine, unless its files come from [elsewhere](#without-subimago-server). The command line works |
 | **A host for the web app** | the app itself, as for any other app | what it sees of any app | no app |
 

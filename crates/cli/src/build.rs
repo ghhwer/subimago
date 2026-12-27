@@ -325,7 +325,7 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
                 }
                 while let Some((kind, data)) = records.next()? {
                     match kind {
-                        agent::HELLO if data != [agent::VERSION] => return Err("the kernel and its initramfs do not go with this program: run `make linux layer`".into()),
+                        agent::HELLO if data != [agent::VERSION] => return Err("the kernel and its initramfs are of a version that does not go with this one: use the version of Subimago that `kernel` in subimago.toml says, or change that and run `subimago sync`. If you built them, run `make linux layer`".into()),
                         agent::STDOUT | agent::STDERR => drop(std::io::stderr().write_all(&data)),
                         agent::EXIT if data.len() == 5 => {
                             self.send(proto::RESET, b"");

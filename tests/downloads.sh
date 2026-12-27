@@ -18,7 +18,7 @@ subimago --version
 [ ! -e "$HOME/.local/bin/subimago-server" ] # only for who asks
 
 echo "== start a project"
-for command in "run alpine" "build" "layer list" "config set build.cores 2"; do
+for command in "run alpine" "build" "layer list" "config set build.cores 2" "sync"; do
   # shellcheck disable=SC2086 # several words
   if subimago $command </dev/null 2>"$T/err"; then echo "$command worked without a project" >&2; exit 1; fi
   grep "subimago init" "$T/err"
@@ -26,23 +26,29 @@ done
 [ -z "$(ls -A)" ]
 subimago init --from "$D"
 [ -s .subimago/Image ]
-subimago init --from /nowhere | grep "were already in"
+subimago sync --from /nowhere | grep "were already in"
+if subimago init --from "$D" 2>"$T/err"; then exit 1; fi
+grep "subimago sync" "$T/err"
 git init -q .
-[ "$(git status --porcelain)" = "?? subimago.toml" ] # and nothing of .subimago
+[ "$(git status --porcelain | tr '\n' ' ')" = "?? subimago.lock ?? subimago.toml " ] # and nothing of .subimago
+cp subimago.lock "$T/lock"
 rm -r .subimago
 echo "== a project that was cloned has no kernel and no layers yet"
 mkdir sub
 for command in "run alpine" "build" "layer list" "layer build sub" "layer prune --builds"; do
   # shellcheck disable=SC2086 # several words
   if subimago $command </dev/null 2>"$T/err"; then echo "$command worked without a kernel" >&2; exit 1; fi
-  grep "subimago init" "$T/err"
+  grep "subimago sync" "$T/err"
 done
-if (cd sub && subimago layer list 2>"$T/err"); then exit 1; fi
-grep "subimago init /" "$T/err" # not a new project in sub
-rmdir sub
 [ ! -e .subimago ]
-subimago init --from /nowhere # the download was kept
-[ "$(git status --porcelain)" = "?? subimago.toml" ]
+(cd sub && subimago sync --from /nowhere) # the download was kept, and the project is the one above
+rmdir sub
+[ "$(git status --porcelain | tr '\n' ' ')" = "?? subimago.lock ?? subimago.toml " ]
+cmp subimago.lock "$T/lock"
+sed -i.bak 's/^archive = "./&0/; s/^\(archive = ".\{64\}\)./\1/' subimago.lock
+if subimago sync --from "$D" 2>"$T/err"; then echo "another checksum was accepted" >&2; exit 1; fi
+grep "from git" "$T/err"
+mv subimago.lock.bak subimago.lock
 [ ! -e "$HOME/.subimago" ]
 subimago layer show alpine --verify
 subimago layer show hello --verify
