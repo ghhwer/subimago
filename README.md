@@ -201,10 +201,14 @@ An Alpine base built before networking existed needs `make linux layer` again.
 wherever you host it.
 
 ```sh
-cargo build --release -p subimago-server     # in this repository
-target/release/subimago-server --kernels image/cache/linux                              # for pages on this computer
-target/release/subimago-server --kernels image/cache/linux --app https://app.example    # for a web app of yours
+curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh -s -- --server
+subimago setup                                 # if you have no kernel yet
+subimago-server                                # for pages on this computer
+subimago-server --app https://app.example      # for a web app of yours
 ```
+
+Until the first version is out, build it in this repository with `cargo build --release -p subimago-server`, and start
+`target/release/subimago-server --kernels image/cache/linux`.
 
 It listens on http://127.0.0.1:8787, reads the folder that the command line writes, and changes nothing in it. Any web app may read
 the kernel and the layers; only the apps you name may use the network. `--help` lists the rest.

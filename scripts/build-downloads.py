@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Pack what is offered for download into image/cache/downloads. .github/workflows/downloads.yml runs this.
 
-  build-downloads.py kernel       the kernel, its initramfs and the base layers, and an archive with the source of all
-                                  that is in them (needs `make linux layer`)
-  build-downloads.py cli TARGET   the command line for a Rust target. It knows the checksum of the `kernel` archive,
-                                  which must be here already
-  build-downloads.py finish       the installer and SHA256SUMS, when everything else is here
+  build-downloads.py kernel            the kernel, its initramfs and the base layers, and an archive with the source of
+                                       all that is in them (needs `make linux layer`)
+  build-downloads.py programs TARGET   the command line and subimago-server for a Rust target. The command line knows the
+                                       checksum of the `kernel` archive, which must be here already
+  build-downloads.py finish            the installer and SHA256SUMS, when everything else is here
 
 The same input gives the same archives, whoever builds them and when.
 """
@@ -40,7 +40,12 @@ def setting(script, name):
     return re.search(r"^%s=(\S+)$" % name, read(ROOT, "scripts", script), re.M)[1]
 
 
-VERSION = re.search(r'^version = "(.+)"$', read(ROOT, "crates/cli/Cargo.toml"), re.M)[1]
+# What has a download of its own for each system: the program, and its folder in crates/. They share one version.
+PROGRAMS = {"subimago": "cli", "subimago-server": "server"}
+VERSIONS = {p: re.search(r'^version = "(.+)"$', read(ROOT, "crates", d, "Cargo.toml"), re.M)[1] for p, d in PROGRAMS.items()}
+VERSION = VERSIONS["subimago"]
+if set(VERSIONS.values()) != {VERSION}:
+    sys.exit(f"the programs must have the same version: {VERSIONS}")
 KERNEL = f"subimago-kernel-and-bases-{VERSION}.tar.gz"
 
 
@@ -247,7 +252,7 @@ of Subimago's folder first. A package of Alpine is built with `abuild` in its fo
     })
 
 
-def cli(target):
+def programs(target):
     system = {t: s for s, t in TARGETS.items()}.get(target) or sys.exit(f"no download is made for {target}")
     archive = os.path.join(OUT, KERNEL)
     if not os.path.exists(archive):
@@ -258,18 +263,22 @@ def cli(target):
         flags += ["-C linker=rust-lld", "-C link-self-contained=yes", "-C target-feature=+crt-static"]
     env["RUSTFLAGS"] = " ".join(flags)
     built = os.path.join(ROOT, "target/downloads")
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "subimago-cli", "--target", target, "--target-dir", built], check=True, cwd=ROOT, env=env)
-    files = {"subimago": os.path.join(built, target, "release/subimago"), **own_licenses(), **rust_licenses("subimago-cli", target)}
+    musl = {}
     if "linux-musl" in target:
-        with tarfile.open(archive) as tar:  # the same C library is in the program
+        with tarfile.open(archive) as tar:  # the same C library is in the programs
             for m in tar:
                 if "/licenses/musl/" in m.name:
-                    files["licenses/musl/" + os.path.basename(m.name)] = tar.extractfile(m).read()
-    pack(f"subimago-{VERSION}-{system}.tar.gz", files)
+                    musl["licenses/musl/" + os.path.basename(m.name)] = tar.extractfile(m).read()
+    for program, folder in PROGRAMS.items():
+        package = f"subimago-{folder}"
+        subprocess.run(["cargo", "build", "--locked", "--release", "-p", package, "--target", target, "--target-dir", built], check=True, cwd=ROOT, env=env)
+        pack(f"{program}-{VERSION}-{system}.tar.gz", {
+            program: os.path.join(built, target, "release", program), **own_licenses(), **rust_licenses(package, target), **musl,
+        })
 
 
 def finish():
-    names = [KERNEL, KERNEL.replace(".tar.gz", "-source.tar"), *(f"subimago-{VERSION}-{s}.tar.gz" for s in TARGETS)]
+    names = [KERNEL, KERNEL.replace(".tar.gz", "-source.tar"), *(f"{p}-{VERSION}-{s}.tar.gz" for p in PROGRAMS for s in TARGETS)]
     missing = [n for n in names if not os.path.exists(os.path.join(OUT, n))]
     if missing:
         sys.exit("missing: " + ", ".join(missing))
@@ -287,8 +296,8 @@ if __name__ == "__main__":
     match sys.argv[1:]:
         case ["kernel"]:
             kernel()
-        case ["cli", target]:
-            cli(target)
+        case ["programs", target]:
+            programs(target)
         case ["finish"]:
             finish()
         case _:
