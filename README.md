@@ -45,6 +45,33 @@ Not yet:
 
 ## Getting started
 
+```mermaid
+flowchart LR
+  recipe["A recipe"] -- "subimago build" --> layer["A layer"]
+  layer -- "subimago run" --> terminal["Linux in your terminal"]
+  layer -- "the SDK" --> page["Linux in your web page"]
+```
+
+On Linux and macOS, without this repository or a compiler:
+
+```sh
+curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh
+subimago setup          # gets the Linux kernel and the Alpine base
+subimago run alpine
+```
+
+The first version is not out yet. Until then, [build it from source](docs/GETTING-STARTED.md#from-source).
+
+| Page | Answers |
+|---|---|
+| [Getting started](docs/GETTING-STARTED.md) | how do I get from nothing to a layer of my own that runs? |
+| [Concepts](docs/CONCEPTS.md) | what are a kernel, a layer, a base, a recipe and a name? |
+| [Services](docs/SERVICES.md) | what must I run, what does it see, and what if it is down? |
+
+How it works inside: [DESIGN](docs/DESIGN.md), [STORAGE](docs/STORAGE.md), [RELAY](docs/RELAY.md) and [SMP](docs/SMP.md).
+
+### The page, from source
+
 You need Linux (the guest build scripts assume a Debian or Ubuntu host), Rust via
 `rustup`, a host C compiler, Python 3 and Node (tested with 25).
 
@@ -98,7 +125,7 @@ The command line works on this computer. It builds, keeps and runs layers in a f
 nowhere. `subimago layer help` lists what it can do with them.
 
 ```sh
-eval "$(make alias)"                       # builds it, and calls it `subimago` in this shell only
+eval "$(make alias)"                       # in this repository: builds it, and calls it `subimago` in this shell only
 subimago run alpine --net                  # boot in the terminal; Ctrl-A x quits
 subimago build recipes/example_python.recipe --name python
 subimago run python --mem 1024 --net
@@ -107,19 +134,21 @@ subimago layer list                        # the layers on this computer
 
 A layer goes by its name, its digest or the first characters of that. The page shows the
 same names, and can give them in its **Layers** view: they are `names/NAME.digest` files in the store,
-which the server and the command line share. `subimago help` lists every option.
+which the server of `make serve` and the command line share. `subimago help` lists every option.
 
 Settings you would repeat go in `subimago.toml`, in the project's directory or any above it, or in
 `~/.config/subimago/config.toml` for all projects:
 
 ```toml
-kernels = "image/cache/linux"  # the folder with the kernel and its initramfs; relative to this file
+kernels = "kernels"            # the folder with the kernel and its initramfs; relative to this file
 store = "/srv/layers"          # the folder with the layers; `store` in `kernels` if left out
 
 [build]                        # what a recipe's BUILD line does not say
 memory = 1024
 cores = 4
 ```
+
+Without a setting, both are in `~/.subimago`, or in `image/cache/linux` inside this repository.
 
 `subimago config set build.cores 4` writes them (`--user` for all projects) and `subimago config show` tells where each comes
 from. Options win over the environment (`SUBIMAGO_KERNELS`, `SUBIMAGO_STORE`), which wins over the files.
@@ -196,7 +225,6 @@ its console still works. See [docs/DESIGN.md](docs/DESIGN.md#commands-terminals-
 changed as one new layer:
 
 ```sh
-eval "$(make alias)"                                      # needs `make linux layer` first
 subimago build recipes/example_python.recipe --name python  # prints the new layer's digest
 ```
 
@@ -260,9 +288,6 @@ Tests that need something you haven't built are skipped, not failed, so read the
 count. For full coverage run `make programs linux layer` first, and
 `npm i --no-save jsdom fake-indexeddb` for the page tests.
 
-GitHub runs all of them for every pull request to `main` ([tests.yml](.github/workflows/tests.yml)), where a skipped test
-counts as a failure.
-
 ## Layout
 
 | Path | Contents |
@@ -271,13 +296,13 @@ counts as a failure.
 | `crates/machine` | RAM, interrupt controller, timer, UART, virtio, firmware calls, device tree |
 | `crates/vfs` | layered content-addressed filesystem and 9P server |
 | `crates/web` | the WebAssembly interface |
-| `crates/cli` | native runner and layer builder |
+| `crates/cli` | the command line: runs machines and builds layers |
 | `crates/agent` | runs in the guest: starts commands and terminals and handles files for the host |
 | `crates/net` | the guest's gateway (DHCP, DNS, TCP) and the relay wire format |
 | `crates/relay` | network relay service |
 | `sdk/` | the JavaScript SDK: machines in a Worker, the layer store client, the emulator's wrapper and wasm modules |
 | `web/` | the page, which is built on the SDK |
-| `scripts/` | kernel, initramfs and base layer builds, and the dev server |
+| `scripts/` | kernel, initramfs, base layer and download builds, the installer, and the dev server |
 | `tests/` | bare-metal programs and Node tests |
 
 ## Design goals
@@ -310,6 +335,6 @@ Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in this project by you, as defined in the Apache-2.0 license, shall
 be dual licensed as above, without any additional terms or conditions.
 
-The vendored [xterm.js](web/vendor/xterm) is MIT licensed by its own authors. The
+Each download of the kernel and the bases has the license texts in it and the complete source next to it. The vendored [xterm.js](web/vendor/xterm) is MIT licensed by its own authors. The
 kernels and base layers you build contain third-party software, such as the Linux kernel and
 BusyBox (both GPL-2.0), which keeps its own licenses.

@@ -12,6 +12,7 @@ mod cache;
 mod config;
 mod layer;
 mod net;
+mod setup;
 mod store;
 
 use std::io::{Read, Write};
@@ -26,20 +27,27 @@ use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vf
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
 const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a folder here. No server has to run, and nothing
-is sent to one. Only a guest with a network reaches out: during a build (unless --no-net), or with run --net.
+is sent to one. Only two things reach out: setup, which downloads, and a guest with a network: during a build (unless
+--no-net), or with run --net.
 
 usage:
+  subimago setup                            get the kernel and the bases, alpine and hello: the first thing to do
   subimago run LAYER [options]              boot a layer by its name or digest (Ctrl-A x quits)
   subimago build RECIPE [options]           make a layer from a recipe, and print its digest
   subimago build [NAME...] [options]        make the project's layers, or some and what they start from
   subimago layer COMMAND                    list, show, name and remove the layers on this computer: `subimago layer help`
   subimago config show                      the settings, and where each is set
   subimago config set KEY VALUE [--user]    in the project's subimago.toml, or for all projects
+  subimago --version
 
 A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
 
 everywhere but config:
   --kernels DIR, --store DIR                where the kernel and the layers are, if not where the settings say
+
+setup:
+  --from DIR|ADDRESS                        where the archive is, if not at GitHub
+  --force                                   replace a kernel and bases that you built, or repair them
 
 run:
   --mem MiB, --disk MiB                     memory, and how much the guest can write (256 each)
@@ -142,6 +150,8 @@ fn main() {
         Some("build") => return recipe_build(args),
         Some("layer") => return layer_command(args),
         Some("config") => return config_command(args),
+        Some("setup") => return setup_command(args),
+        Some("version" | "--version" | "-V") => return println!("subimago {}", env!("CARGO_PKG_VERSION")),
         Some("help" | "--help" | "-h") => return println!("{USAGE}"),
         _ => die(USAGE),
     }
@@ -201,7 +211,12 @@ fn main() {
     } else if base.is_none() && (commit || !layers.is_empty() || places.store.is_some() || params.names().next().is_some()) {
         die("--store, --layer, --param and --commit need a LAYER or --base");
     }
-    let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+    let read = |p: &str| {
+        std::fs::read(p).unwrap_or_else(|e| {
+            let hint = if what.is_some() && e.kind() == std::io::ErrorKind::NotFound { " (`subimago setup` gets the kernel and the bases)" } else { "" };
+            die(&format!("{p}: {e}{hint}"))
+        })
+    };
 
     let mut m = Machine::new(MachineConfig { ram_mib: mem, firmware: bare.is_none(), fast_forward: fast_forward && !processes, cores: cores.unwrap_or(if processes { std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) } else { 1 }), quantum, processes, ..Default::default() });
     if let [base, layers @ ..] = &stack[..] {
@@ -512,6 +527,22 @@ fn show(l: &Layers, what: &str, verify: bool) {
         die(&format!("of its data, {missing} pieces are missing and {damaged} damaged"));
     }
     println!("data      {}", if verify { "complete and verified" } else { "complete" });
+}
+
+fn setup_command(mut args: impl Iterator<Item = String>) {
+    let (mut places, mut from, mut force) = (Places::default(), None, false);
+    while let Some(a) = args.next() {
+        let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
+        match a.as_str() {
+            "--kernels" => places.kernels = Some(val().into()),
+            "--store" => places.store = Some(val().into()),
+            "--from" => from = Some(val()),
+            "--force" => force = true,
+            _ => unknown(&a),
+        }
+    }
+    let (kernels, store) = places.dirs();
+    println!("{}", setup::setup(from.as_deref(), &kernels, &store, force).unwrap_or_else(|e| die(&e)));
 }
 
 fn config_command(args: impl Iterator<Item = String>) {

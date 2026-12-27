@@ -1,7 +1,7 @@
 //! The layers in a directory: what is there, by what name, and removing it. The rules for removing are those of
 //! `scripts/serve.py`, whose store this may be.
 //!
-//! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `make layer` names.
+//! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `subimago setup` or `make layer` names.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -63,7 +63,10 @@ impl Layers {
             names.insert(stem.to_string(), d);
         }
         let mut all = BTreeMap::new();
-        let dir = std::fs::read_dir(&store).map_err(|e| format!("the store {}: {e}", store.display()))?;
+        let dir = std::fs::read_dir(&store).map_err(|e| {
+            let hint = if e.kind() == std::io::ErrorKind::NotFound { " (`subimago setup` gets the kernel and the bases)" } else { "" };
+            format!("the store {}: {e}{hint}", store.display())
+        })?;
         for e in dir {
             let e = e.map_err(|e| e.to_string())?;
             let Some(digest) = e.file_name().to_str().and_then(parse_hex) else { continue };

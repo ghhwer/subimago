@@ -9,6 +9,7 @@
 #   store/names/hello.digest    manifest digest of the "hello" base: busybox only, greets and opens a shell
 #   initramfs-9p.cpio.gz   busybox + the agent + /init: mount 9p "root", tmpfs scratch, start the agent, switch_root
 set -euo pipefail
+umask 022 # permissions are part of a layer: they must not depend on who builds it
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 L="$ROOT/image/cache/linux"
 [ -d "$L/rootfs/bin" ] || { echo "no rootfs: run 'make linux' first" >&2; exit 1; }
@@ -23,7 +24,7 @@ RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes -C opt-level=s -C strip
 # so it can be replaced by a later layer.
 cat > "$L/rootfs/sbin/subimago-init" <<'INIT'
 #!/bin/sh
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=linux
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=linux
 /sbin/subimago-net
 echo "subimago: userspace is up on a layered 9p root (busybox $(/bin/busybox | head -1 | cut -d' ' -f2))"
 # Not exec: PID 1 must never exit (the kernel would panic). When the shell ends, power off.

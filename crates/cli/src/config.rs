@@ -3,7 +3,7 @@
 //! and the defaults.
 //!
 //! ```toml
-//! kernels = "image/cache/linux"  # the folder with the kernel and its initramfs
+//! kernels = "kernels"            # the folder with the kernel and its initramfs
 //! store = "/srv/layers"          # the layers and their names; `store` in `kernels` if left out
 //!
 //! [build]                        # as in a recipe's BUILD line, which wins over this
@@ -13,6 +13,8 @@
 //! [layers]                       # what the project consists of: `subimago build` makes them all
 //! python = "recipes/python.recipe"
 //! ```
+//!
+//! Without a setting they are in `~/.subimago`, or in `image/cache/linux` inside Subimago's own repository, where `make` puts them.
 //!
 //! Relative paths start at the file's own directory. The files are a small part of TOML: strings and whole numbers.
 
@@ -165,6 +167,20 @@ fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
     Ok(lines.join("\n") + "\n")
 }
 
+/// Subimago's own repository, if this is in it.
+fn repository() -> Option<PathBuf> {
+    std::env::current_dir().ok()?.ancestors().find(|d| d.join("scripts/build-layer.sh").is_file() && d.join("crates/cli/Cargo.toml").is_file()).map(PathBuf::from)
+}
+
+/// Where the kernel and the layers are, if nothing says so.
+fn default_kernels() -> PathBuf {
+    match (repository(), std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())) {
+        (Some(d), _) => d.join("image/cache/linux"),
+        (None, Some(home)) => home.join(".subimago"),
+        (None, None) => ".subimago".into(),
+    }
+}
+
 fn project_file() -> Option<PathBuf> {
     std::env::current_dir().ok()?.ancestors().map(|d| d.join(PROJECT_FILE)).find(|f| f.is_file())
 }
@@ -199,7 +215,7 @@ impl Config {
     }
 
     pub fn kernels(&self) -> PathBuf {
-        self.get("kernels").map_or("image/cache/linux", |f| &f.value).into()
+        self.get("kernels").map_or_else(default_kernels, |f| f.value.clone().into())
     }
 
     /// The store, given where the kernel is.

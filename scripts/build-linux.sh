@@ -16,6 +16,10 @@ echo "$KSHA256  $L/$TARBALL" | sha256sum -c -
 [ -d "$L/src" ] || { mkdir -p "$L/src.tmp" && tar -C "$L/src.tmp" --strip-components=1 -xf "$L/$TARBALL" && mv "$L/src.tmp" "$L/src"; }
 M="make -C $L/src ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=$L/build"
 mkdir -p "$L/build"
+# The kernel names who built it and when: the same for everyone, and the date of its source.
+export KBUILD_BUILD_USER=subimago KBUILD_BUILD_HOST=subimago KBUILD_BUILD_VERSION=1
+KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C date -u -r "$L/src/Makefile")"
+export KBUILD_BUILD_TIMESTAMP
 $M KCONFIG_ALLCONFIG="$ROOT/scripts/kernel.config" allnoconfig
 LOG="$L/build.log"
 $M -j"$(nproc)" Image >"$LOG" 2>&1 || { grep -nE "error:|undefined reference|not found" "$LOG" | head -30 >&2; tail -5 "$LOG" >&2; exit 1; }

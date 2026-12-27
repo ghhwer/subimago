@@ -1,7 +1,7 @@
 # Working on Subimago
 
 Read [README.md](README.md) for what this is and how to build it,
-[docs/DESIGN.md](docs/DESIGN.md) for the architecture,
+[docs/CONCEPTS.md](docs/CONCEPTS.md) for the words to use, [docs/DESIGN.md](docs/DESIGN.md) for the architecture,
 [docs/STORAGE.md](docs/STORAGE.md) and [docs/RELAY.md](docs/RELAY.md) for the
 filesystem and the relay.
 
@@ -17,6 +17,8 @@ filesystem and the relay.
 
 - `cargo build` and `make test-web` do **not** update `sdk/*.wasm`. Run `make web`
   before trying a change in the browser.
+- What is offered for download is built by `scripts/build-downloads.py` in `.github/workflows/downloads.yml`. `tests/downloads.sh` uses it as a new
+  user would. A version is a tag `v` and the version in `crates/cli/Cargo.toml`.
 - `crates/agent` runs in the guest: after a change to it, run `make layer`. Its own tests run on this machine.
 - Keep builds free of compiler warnings, on native and on both wasm targets.
 - The code is not `rustfmt`-clean. Don't run `make fmt`: it would bury your change
