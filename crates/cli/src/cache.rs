@@ -287,7 +287,9 @@ mod tests {
         fs::remove_file(dir.join(".build").join(hex(&s.put(b"data")))).unwrap();
         assert_eq!(c.step(&k1), None);
         drop(c);
-        assert!(clear(&dir).unwrap() > 0);
+        // A program that another test starts right now holds our files, and so the lock, until it runs.
+        let freed = (0..500).find_map(|_| clear(&dir).map_err(|_| std::thread::sleep(std::time::Duration::from_millis(10))).ok());
+        assert!(freed.expect("the lock is free") > 0);
         assert_eq!(fs::read_dir(dir.join(".build")).unwrap().count(), 1, "the lock");
     }
 }
