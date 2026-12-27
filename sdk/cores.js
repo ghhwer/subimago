@@ -1,5 +1,5 @@
 // Cores at once, each on a Worker of its own (docs/SMP.md). Needs subimago-mt.wasm, the build with shared
-// memory, and a page that may share memory (cross-origin isolated: see the headers in scripts/serve.py).
+// memory, and a page that may share memory (cross-origin isolated: `subimago serve` sends the headers for it).
 // The machine's own Worker keeps the devices, the console and the network, and calls run() as ever.
 import { Subimago } from './emulator.js';
 

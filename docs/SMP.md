@@ -60,7 +60,7 @@ The same loop, built with shared memory and atomics (`make web-threads`, which n
 - Sleeping is `memory.atomic.wait32`/`notify`. No clock can be read (the module imports no functions), so guest time is the
   busiest core's retired instructions plus the idle time that is skipped.
 - Serving the page needs `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`;
-  `scripts/serve.py` sends both. The page must also be a secure context: localhost or https.
+  `subimago serve` sends both. The page must also be a secure context: localhost or https.
 
 In the page (`sdk/cores.js`, `sdk/core-worker.js`), *cores* under Boot options picks 1, 2, 4 or 8. More than one
 uses `sdk/subimago-mt.wasm` (built by `make web` if the toolchain can); without that module or shared memory, or with

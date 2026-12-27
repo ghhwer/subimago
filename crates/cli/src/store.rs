@@ -1,7 +1,6 @@
-//! The layers in a directory: what is there, by what name, and removing it. The rules for removing are those of
-//! `scripts/serve.py`, whose store this may be.
+//! The layers in a directory: what is there, by what name, and removing it. The commands and `subimago serve` both use this.
 //!
-//! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `make layer` names.
+//! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `subimago setup` or `make layer` names.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,6 +18,8 @@ pub struct Layer {
     /// `None`: damaged.
     pub manifest: Option<Manifest>,
     pub saved: SystemTime,
+    /// Of the manifest, in bytes.
+    pub size: u64,
     /// The stack it was made on, base first, when that can be worked out.
     pub chain: Option<Vec<Digest>>,
 }
@@ -42,6 +43,11 @@ pub struct Freed {
     pub recent: usize,
 }
 
+/// What each file of a store was found to be, while its size and time stay the same, so that a server need not read them all
+/// for every request. `None`: not a manifest.
+#[derive(Default)]
+pub struct Seen(HashMap<Digest, ((SystemTime, u64), Option<Option<Manifest>>)>);
+
 pub struct Layers {
     pub store: DirStore,
     /// By digest.
@@ -55,6 +61,10 @@ fn valid_name(name: &str) -> bool {
 
 impl Layers {
     pub fn open(store: PathBuf) -> Result<Self, String> {
+        Self::open_seen(store, &mut Seen::default())
+    }
+
+    pub fn open_seen(store: PathBuf, seen: &mut Seen) -> Result<Self, String> {
         let mut names = BTreeMap::new();
         for e in std::fs::read_dir(store.join("names")).into_iter().flatten().flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
@@ -63,16 +73,31 @@ impl Layers {
             names.insert(stem.to_string(), d);
         }
         let mut all = BTreeMap::new();
-        let dir = std::fs::read_dir(&store).map_err(|e| format!("the store {}: {e}", store.display()))?;
+        let dir = std::fs::read_dir(&store).map_err(|e| {
+            let hint = if e.kind() == std::io::ErrorKind::NotFound { " (`subimago setup` gets the kernel and the bases)" } else { "" };
+            format!("the store {}: {e}{hint}", store.display())
+        })?;
+        let mut now = HashMap::new();
         for e in dir {
             let e = e.map_err(|e| e.to_string())?;
             let Some(digest) = e.file_name().to_str().and_then(parse_hex) else { continue };
             // It may be gone by now.
-            let Ok(Some(data)) = read_manifest(&e.path()) else { continue };
-            let manifest = if sha256_of(&data) == digest { Manifest::decode(&data, &Limits::default()).ok() } else { None };
-            let saved = e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            all.insert(digest, Layer { digest, manifest, saved, chain: None });
+            let Ok(md) = e.metadata() else { continue };
+            let saved = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let state = (saved, md.len());
+            let found = match seen.0.remove(&digest).filter(|s| s.0 == state) {
+                Some((_, found)) => found,
+                None => {
+                    let Ok(data) = read_manifest(&e.path()) else { continue };
+                    data.map(|data| if sha256_of(&data) == digest { Manifest::decode(&data, &Limits::default()).ok() } else { None })
+                }
+            };
+            if let Some(manifest) = &found {
+                all.insert(digest, Layer { digest, manifest: manifest.clone(), saved, size: md.len(), chain: None });
+            }
+            now.insert(digest, (state, found));
         }
+        seen.0 = now;
         let mut layers = Self { store: DirStore(store), all, names };
         layers.add_chains();
         Ok(layers)
@@ -214,6 +239,11 @@ impl Layers {
 
     /// Count, and with `delete` remove, what no layer refers to: an upload or a build that did not finish leaves it.
     pub fn prune(&self, delete: bool) -> Result<Freed, String> {
+        self.prune_except(delete, &HashSet::new())
+    }
+
+    /// The same, but `wanted` counts as recent.
+    pub fn prune_except(&self, delete: bool, wanted: &HashSet<Digest>) -> Result<Freed, String> {
         if !self.intact() {
             return Err("the store has a damaged layer or lacks a base, so what is unused cannot be told".into());
         }
@@ -223,7 +253,8 @@ impl Layers {
             let file = e.file_name().to_string_lossy().into_owned();
             let unused = parse_hex(&file).map_or(file.starts_with(".tmp-"), |d| !used.contains(&d));
             let Some(md) = unused.then(|| e.metadata().ok()).flatten().filter(|m| m.is_file()) else { continue };
-            if !md.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= RECENT) {
+            let wanted = parse_hex(&file).is_some_and(|d| wanted.contains(&d));
+            if wanted || !md.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age >= RECENT) {
                 freed.recent += 1;
                 continue;
             }
