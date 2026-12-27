@@ -9,6 +9,7 @@
 #   store/names/hello.digest    manifest digest of the "hello" base: busybox only, greets and opens a shell
 #   initramfs-9p.cpio.gz   busybox + the agent + /init: mount 9p "root", tmpfs scratch, start the agent, switch_root
 set -euo pipefail
+umask 022 # permissions are part of a layer: they must not depend on who builds it
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 L="$ROOT/image/cache/linux"
 [ -d "$L/rootfs/bin" ] || { echo "no rootfs: run 'make linux' first" >&2; exit 1; }

@@ -2,6 +2,7 @@
 # Build image/cache/linux/initramfs.cpio.gz: Alpine's aarch64 minirootfs (musl +
 # busybox) plus a tiny /init. ~3 MB download, sha256-pinned.
 set -euo pipefail
+umask 022 # permissions are part of a layer: they must not depend on who builds it
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 L="$ROOT/image/cache/linux"
 VER=3.25.1
@@ -16,7 +17,7 @@ echo "$SHA256  $L/$TARBALL" | sha256sum -c -
 
 rm -rf "$L/rootfs" && mkdir -p "$L/rootfs"
 # Device nodes can't be created as a normal user; mkinitramfs.py adds the few we need.
-tar -C "$L/rootfs" --no-same-owner --exclude='./dev/*' -xzf "$L/$TARBALL"
+tar -C "$L/rootfs" -p --no-same-owner --exclude='./dev/*' -xzf "$L/$TARBALL"
 
 # Network setup, shared by both inits: nothing to do without a card. The host passes the
 # date on the command line because the machine has no clock of its own.

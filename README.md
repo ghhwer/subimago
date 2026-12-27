@@ -260,9 +260,6 @@ Tests that need something you haven't built are skipped, not failed, so read the
 count. For full coverage run `make programs linux layer` first, and
 `npm i --no-save jsdom fake-indexeddb` for the page tests.
 
-GitHub runs all of them for every pull request to `main` ([tests.yml](.github/workflows/tests.yml)), where a skipped test
-counts as a failure.
-
 ## Layout
 
 | Path | Contents |
