@@ -1,5 +1,5 @@
-//! `subimago layer build DIR --store STORE [--exclude PATH]... [--template PATH]...`: turn a host directory
-//! into a layer in a dev store and print its digest. Deterministic: ownership is
+//! `subimago layer build DIR [--exclude PATH]... [--template PATH]...`: turn a host directory
+//! into a layer in the store and print its digest. Deterministic: ownership is
 //! forced to root and mtimes to 0, so the same tree always gives the same digest.
 //! Device nodes, sockets and fifos are skipped; setuid/setgid bits are dropped.
 //! A `--template` file has `{{subimago:NAME}}` placeholders, filled in by whoever mounts the layer.

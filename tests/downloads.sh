@@ -7,7 +7,7 @@ T="$(mktemp -d)"
 SERVER=
 trap '[ -z "$SERVER" ] || kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
 export HOME="$T/home" PATH="$T/home/.local/bin:$PATH"
-unset SUBIMAGO_KERNELS SUBIMAGO_STORE SUBIMAGO_SERVER_TOKEN SUBIMAGO_BIN XDG_CONFIG_HOME
+unset SUBIMAGO_STATE SUBIMAGO_KERNELS SUBIMAGO_STORE SUBIMAGO_SERVER_TOKEN SUBIMAGO_BIN XDG_CONFIG_HOME
 mkdir -p "$HOME" "$T/project"
 cd "$T/project"
 
@@ -66,6 +66,6 @@ if SUBIMAGO_DOWNLOADS="file://$T/bad" SUBIMAGO_BIN="$T/none" sh "$T/bad/install.
 [ ! -e "$T/none/subimago" ]
 if SUBIMAGO_DOWNLOADS="file://$D" SUBIMAGO_BIN="$T/none" sh "$D/install.sh" --sever; then exit 1; fi
 [ ! -e "$T/none/subimago" ]
-if subimago setup --from "$T/bad" --kernels "$T/other"; then exit 1; fi
+if subimago setup --from "$T/bad" --state "$T/other"; then exit 1; fi
 [ ! -e "$T/other/Image" ]
 echo "== all good"

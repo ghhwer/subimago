@@ -42,7 +42,7 @@ usage:
 A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
 
 everywhere but config:
-  --kernels DIR, --store DIR                where the kernel and the layers are, if not where the settings say
+  --state DIR                               the folder with the kernel and the layers, if not where the settings say
 
 setup:
   --from DIR|ADDRESS                        where the archive is, if not at GitHub
@@ -67,7 +67,10 @@ build:
                                             the machine that builds; they win over the recipe's BUILD line
   --param NAME[=@FILE], --no-net
 
-The project's layers are listed in subimago.toml:
+A project is described in subimago.toml:
+  [project]
+  name = \"acme/python\"
+  version = \"0.1.0\"
   [layers]
   python = \"recipes/python.recipe\"
   tools = \"recipes/tools.recipe\"            which may say FROM python";
@@ -87,7 +90,7 @@ usage:
                                             make a layer from a directory
 
 A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
-The folder is `store` in the settings (`subimago config show`), or --store DIR. Names are kept in it too.";
+They are in the folder `store` of the project's state (`subimago config show`), or of --state DIR. Names are kept there too.";
 
 enum Event {
     Input(Vec<u8>),
@@ -156,7 +159,7 @@ fn main() {
     }
     let (mut kernel, mut initrd, mut bare, mut mem) = (None, None, None, 256usize);
     let (mut until, mut fast_forward, mut stats) = (None::<String>, false, false);
-    let (mut what, mut places) = (None::<String>, Places::default());
+    let (mut what, mut state) = (None::<String>, State::default());
     let (mut base, mut layers, mut commit) = (None::<String>, Vec::<String>::new(), false);
     let mut params = Params::default();
     let (mut networked, mut policy, mut allow_udp) = (false, Policy::default(), true);
@@ -179,8 +182,7 @@ fn main() {
             "--until" => until = Some(val()),
             "--fast-forward" => fast_forward = true,
             "--stats" => stats = true,
-            "--kernels" => places.kernels = Some(val().into()),
-            "--store" => places.store = Some(val().into()),
+            "--state" => state.0 = Some(val().into()),
             "--base" => base = Some(val()),
             "--layer" => layers.push(val()),
             "--param" => add_param(&mut params, &val()).unwrap_or_else(|e| die(&e)),
@@ -202,13 +204,13 @@ fn main() {
         if base.is_some() || !layers.is_empty() || bare.is_some() {
             die("give a LAYER, or choose the parts with --base, --layer and --bare");
         }
-        let l = places.layers();
+        let l = state.layers();
         stack = l.find(what).and_then(|layer| l.stack(layer)).unwrap_or_else(|e| die(&e));
-        let file = |name| places.dirs().0.join(name).display().to_string();
+        let file = |name| state.dir().join(name).display().to_string();
         initrd = initrd.or_else(|| kernel.is_none().then(|| file("initramfs-9p.cpio.gz")));
         kernel = kernel.or_else(|| Some(file("Image")));
-    } else if base.is_none() && (commit || !layers.is_empty() || places.store.is_some() || params.names().next().is_some()) {
-        die("--store, --layer, --param and --commit need a LAYER or --base");
+    } else if base.is_none() && (commit || !layers.is_empty() || state.0.is_some() || params.names().next().is_some()) {
+        die("--state, --layer, --param and --commit need a LAYER or --base");
     }
     let read = |p: &str| {
         std::fs::read(p).unwrap_or_else(|e| {
@@ -219,7 +221,7 @@ fn main() {
 
     let mut m = Machine::new(MachineConfig { ram_mib: mem, firmware: bare.is_none(), fast_forward: fast_forward && !processes, cores: cores.unwrap_or(if processes { std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) } else { 1 }), quantum, processes, ..Default::default() });
     if let [base, layers @ ..] = &stack[..] {
-        let store = Rc::new(DirStore(places.dirs().1));
+        let store = Rc::new(DirStore(state.store()));
         let fs = Vfs::mount_with(store, base, layers, params, quota, Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
         m.attach_fs("root", fs);
     }
@@ -362,25 +364,23 @@ fn main() {
     std::process::exit(if ok || code != 0 { code } else { 1 });
 }
 
-/// `--kernels` and `--store`, if given.
+/// `--state`, if given: the folder with the kernel, and with the layers and their names in `store`.
 #[derive(Default)]
-struct Places {
-    kernels: Option<PathBuf>,
-    store: Option<PathBuf>,
-}
+struct State(Option<PathBuf>);
 
-impl Places {
-    fn dirs(&self) -> (PathBuf, PathBuf) {
-        let config = load_config();
-        let kernels = self.kernels.clone().unwrap_or_else(|| config.kernels());
-        let store = self.store.clone().unwrap_or_else(|| config.store(&kernels));
-        if let Some(p) = [&kernels, &store].into_iter().find(|p| p.to_string_lossy().contains("://")) {
-            die(&format!("{}: the kernel and the store are in folders on this computer, not an address", p.display()));
+impl State {
+    fn dir(&self) -> PathBuf {
+        let dir = self.0.clone().unwrap_or_else(|| load_config().state());
+        if dir.to_string_lossy().contains("://") {
+            die(&format!("{}: the kernel and the layers are in a folder on this computer, not an address", dir.display()));
         }
-        (kernels, store)
+        dir
+    }
+    fn store(&self) -> PathBuf {
+        self.dir().join("store")
     }
     fn layers(&self) -> Layers {
-        Layers::open(self.dirs().1).unwrap_or_else(|e| die(&e))
+        Layers::open(self.store()).unwrap_or_else(|e| die(&e))
     }
 }
 
@@ -419,13 +419,12 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
         "push" | "pull" | "publish" => die("layer commands work on this computer only; there is no command that exchanges layers with a server"),
         _ => {}
     }
-    let (mut places, mut given, mut flags) = (Places::default(), Vec::new(), Vec::new());
+    let (mut state, mut given, mut flags) = (State::default(), Vec::new(), Vec::new());
     let (mut exclude, mut templates) = (Vec::new(), Vec::new());
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match (command.as_str(), a.as_str()) {
-            (_, "--kernels") => places.kernels = Some(val().into()),
-            (_, "--store") => places.store = Some(val().into()),
+            (_, "--state") => state.0 = Some(val().into()),
             ("build", "--exclude") => exclude.push(val()),
             ("build", "--template") => templates.push(val()),
             ("show", "--verify") | ("prune", "--dry-run" | "--builds") => flags.push(a),
@@ -435,27 +434,27 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
     }
     match (command.as_str(), &given[..]) {
         ("build", [dir]) => {
-            let store = DirStore(places.dirs().1);
+            let store = DirStore(state.store());
             match layer::build(&store, Path::new(dir), &exclude, &templates) {
                 Ok(d) => println!("{d}"),
                 Err(e) => die(&format!("{dir}: {e}")),
             }
         }
         ("list", []) => {
-            let l = places.layers();
-            let dir = places.dirs().1;
+            let l = state.layers();
+            let dir = state.store();
             eprintln!("On this computer, in {}:", dir.canonicalize().unwrap_or(dir).display()); // not part of the table
             list(&l);
         }
-        ("show", [what]) => show(&places.layers(), what, !flags.is_empty()),
+        ("show", [what]) => show(&state.layers(), what, !flags.is_empty()),
         ("name", [what, name]) => {
-            let mut l = places.layers();
+            let mut l = state.layers();
             let d = l.find(what).unwrap_or_else(|e| die(&e)).digest;
             l.set_name(name, &d).unwrap_or_else(|e| die(&e));
         }
-        ("unname", [name]) => places.layers().remove_name(name).unwrap_or_else(|e| die(&e)),
+        ("unname", [name]) => state.layers().remove_name(name).unwrap_or_else(|e| die(&e)),
         ("remove", [_, ..]) => {
-            let mut l = places.layers();
+            let mut l = state.layers();
             // All are looked up first: a mistake in one leaves everything as it is.
             let found: Vec<_> = given.iter().map(|what| (what, l.find(what).unwrap_or_else(|e| die(&e)).digest)).collect();
             for (what, d) in found {
@@ -470,11 +469,11 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
             if flags.len() > 1 {
                 die("--builds and --dry-run do not go together");
             }
-            println!("removed the saved steps, {}", size(cache::clear(&places.dirs().1).unwrap_or_else(|e| die(&e))));
+            println!("removed the saved steps, {}", size(cache::clear(&state.store()).unwrap_or_else(|e| die(&e))));
         }
         ("prune", []) => {
             let dry = !flags.is_empty();
-            let f = places.layers().prune(!dry).unwrap_or_else(|e| die(&e));
+            let f = state.layers().prune(!dry).unwrap_or_else(|e| die(&e));
             let kept = if f.recent > 0 { format!("; {} kept, being less than ten minutes old", f.recent) } else { String::new() };
             println!("{}{} unused files, {}{kept}", if dry { "" } else { "removed " }, f.blobs, size(f.bytes));
         }
@@ -529,19 +528,17 @@ fn show(l: &Layers, what: &str, verify: bool) {
 }
 
 fn setup_command(mut args: impl Iterator<Item = String>) {
-    let (mut places, mut from, mut force) = (Places::default(), None, false);
+    let (mut state, mut from, mut force) = (State::default(), None, false);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
-            "--kernels" => places.kernels = Some(val().into()),
-            "--store" => places.store = Some(val().into()),
+            "--state" => state.0 = Some(val().into()),
             "--from" => from = Some(val()),
             "--force" => force = true,
             _ => unknown(&a),
         }
     }
-    let (kernels, store) = places.dirs();
-    println!("{}", setup::setup(from.as_deref(), &kernels, &store, force).unwrap_or_else(|e| die(&e)));
+    println!("{}", setup::setup(from.as_deref(), &state.dir(), &state.store(), force).unwrap_or_else(|e| die(&e)));
 }
 
 fn config_command(args: impl Iterator<Item = String>) {
@@ -558,13 +555,12 @@ fn config_command(args: impl Iterator<Item = String>) {
 }
 
 fn recipe_build(mut args: impl Iterator<Item = String>) {
-    let (mut wanted, mut places, mut name) = (Vec::<String>::new(), Places::default(), None);
+    let (mut wanted, mut state, mut name) = (Vec::<String>::new(), State::default(), None);
     let (mut params, mut settings, mut network, mut force) = (Params::default(), build::Settings::default(), true, false);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
-            "--kernels" => places.kernels = Some(val().into()),
-            "--store" => places.store = Some(val().into()),
+            "--state" => state.0 = Some(val().into()),
             "--name" => name = Some(val()),
             "--mem" | "--disk" | "--cores" | "--timeout" => {
                 let name = if a == "--mem" { "memory" } else { &a[2..] };
@@ -581,8 +577,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         store::check_name(name).unwrap_or_else(|e| die(&e));
     }
     let config = load_config();
-    let (kernels, store) = places.dirs();
-    let mut o = build::Options { recipe: PathBuf::new(), kernels, store, params, settings, fallback: config.build(), network, force };
+    let mut o = build::Options { recipe: PathBuf::new(), kernels: state.dir(), store: state.store(), params, settings, fallback: config.build(), network, force };
     let project = config.layers();
     let named = wanted.iter().filter(|w| project.iter().any(|(n, _)| n == *w)).count();
 
@@ -601,7 +596,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
                 }
                 println!("{}", vfs::hex(&d));
                 if let Some(name) = name {
-                    places.layers().set_name(&name, &d).unwrap_or_else(|e| die(&e));
+                    state.layers().set_name(&name, &d).unwrap_or_else(|e| die(&e));
                 }
             }
             None => eprintln!("subimago: the recipe changed nothing"),
@@ -628,13 +623,13 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         o.recipe = project[i].1.clone();
         o.force = force && (wanted.is_empty() || wanted.contains(name));
         // Each gets the values that what it starts from needs.
-        let needs = build::needs(&places.layers(), recipe).unwrap_or_else(|e| die(&format!("{name}: FROM: {e}")));
+        let needs = build::needs(&state.layers(), recipe).unwrap_or_else(|e| die(&format!("{name}: FROM: {e}")));
         o.params = given.only(&needs);
         used.extend(needs);
         eprintln!("subimago: {name}");
         let built = build::build(&o).unwrap_or_else(|e| die(&format!("{name}: {e}")));
         let Some(d) = built.digest else { die(&format!("{name}: the recipe changes nothing, so there is no layer to name")) };
-        places.layers().set_name(name, &d).unwrap_or_else(|e| die(&e));
+        state.layers().set_name(name, &d).unwrap_or_else(|e| die(&e));
         println!("{}  {name}{}", vfs::hex(&d), if built.unchanged { "  (unchanged)" } else { "" });
     }
     for p in given.names().filter(|p| !used.contains(*p)) {

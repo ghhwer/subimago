@@ -15,7 +15,7 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
 - `commit`: diff against what was mounted, chunk (64 KiB) and store, emit a layer;
   restore is the same stack plus the new digest. Verified end to end in a booted guest.
 - 9P2000.L server and virtio-mmio v2 transport; dev store as a directory
-  (`subimago layer build`, `run --store --base --layer --commit`).
+  (`subimago layer build`, `run --state --base --layer --commit`).
 - **Loading ahead.** On its own, lazy streaming costs a round trip for almost every file a program opens. So the
   page's worker also downloads the rest of the stack in the background, 2 MiB to a request (`POST
   /blobs/get`, hashed on arrival like any chunk). At 0.37 s a request, importing five Python modules took 10 s

@@ -38,7 +38,7 @@ cargo build --release -p subimago-cli --manifest-path "$ROOT/Cargo.toml"
 CLI="$ROOT/target/release/subimago"
 N="$L/store/names"
 mkdir -p "$N"
-"$CLI" layer build "$L/rootfs" --store "$L/store" --exclude init > "$N/alpine.digest"
+"$CLI" layer build "$L/rootfs" --state "$L" --exclude init > "$N/alpine.digest"
 echo "base layer $(cat "$N/alpine.digest")"
 
 # --- the "hello" base: the smallest userland that boots to a shell ---
@@ -56,7 +56,7 @@ echo "hello from subimago"
 exec /bin/busybox poweroff -f
 INIT
 chmod 755 "$D/sbin/subimago-init"
-"$CLI" layer build "$D" --store "$L/store" > "$N/hello.digest"
+"$CLI" layer build "$D" --state "$L" > "$N/hello.digest"
 echo "hello base layer $(cat "$N/hello.digest")"
 
 # --- the boot initramfs: just enough to mount the layered root ---

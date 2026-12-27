@@ -27,7 +27,7 @@ subimago setup
 ```
 
 It downloads the Linux kernel and the two bases, `alpine` and `hello` (9 MB), checks them, and puts them in `~/.subimago`. The layers you
-build go there as well. Another folder: `subimago config set kernels DIR --user`.
+build go there as well. Another folder: `--state DIR`, or `SUBIMAGO_STATE` in the environment.
 
 ## 3. Run Linux
 
@@ -121,5 +121,5 @@ eval "$(make alias)"      # builds the command line, and calls it `subimago` in 
 In the repository, the kernel and the layers are in `image/cache/linux` instead of `~/.subimago`. To use them from any folder:
 
 ```sh
-subimago config set kernels image/cache/linux --user
+export SUBIMAGO_STATE="$PWD/image/cache/linux"
 ```
