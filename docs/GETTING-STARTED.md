@@ -32,7 +32,7 @@ needs for it goes into the folder `.subimago` next to that file: the Linux kerne
 downloads (9 MB) and checks, and later the layers you build. So two projects never get in each other's way.
 
 Put `subimago.toml` in git. `.subimago` has a `.gitignore` of its own that keeps it out. You can delete it: `subimago init` gets the kernel and the
-bases again, from a copy in `~/.subimago`, and `subimago build` makes your layers again.
+bases again, from a copy in `~/.cache/subimago`, and `subimago build` makes your layers again.
 
 ## 3. Run Linux
 

@@ -282,9 +282,19 @@ fn project_file() -> Option<PathBuf> {
     std::env::current_dir().ok()?.ancestors().map(|d| d.join(PROJECT_FILE)).find(|f| f.is_file())
 }
 
-fn user_file() -> Option<PathBuf> {
+/// Our folder in the one that the variable names, or else in this one of the home.
+fn user_dir(variable: &str, in_home: &str) -> Option<PathBuf> {
     let set = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    Some(set("XDG_CONFIG_HOME").or_else(|| Some(set("HOME")?.join(".config")))?.join("subimago/config.toml"))
+    Some(set(variable).or_else(|| Some(set("HOME")?.join(in_home)))?.join("subimago"))
+}
+
+fn user_file() -> Option<PathBuf> {
+    Some(user_dir("XDG_CONFIG_HOME", ".config")?.join("config.toml"))
+}
+
+/// Where downloads are kept for the next project.
+pub fn cache_dir() -> Option<PathBuf> {
+    user_dir("XDG_CACHE_HOME", ".cache")
 }
 
 impl Config {
@@ -322,6 +332,11 @@ impl Config {
     /// The folder with the kernel and the store. There is none outside a project, unless the environment names one.
     pub fn state(&self) -> Option<PathBuf> {
         self.get(STATE).map(|f| f.value.to_string().into()).or_else(|| Some(self.project.as_ref()?.join(STATE_DIR)))
+    }
+
+    /// The directory of the project, if this is one.
+    pub fn project(&self) -> Option<&Path> {
+        self.project.as_deref()
     }
 
     /// The version of Subimago whose kernel the project uses, if it says so.

@@ -7,7 +7,7 @@ T="$(mktemp -d)"
 SERVER=
 trap '[ -z "$SERVER" ] || kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
 export HOME="$T/home" PATH="$T/home/.local/bin:$PATH"
-unset SUBIMAGO_STATE SUBIMAGO_KERNELS SUBIMAGO_STORE SUBIMAGO_SERVER_TOKEN SUBIMAGO_BIN XDG_CONFIG_HOME
+unset SUBIMAGO_STATE SUBIMAGO_KERNELS SUBIMAGO_STORE SUBIMAGO_SERVER_TOKEN SUBIMAGO_BIN XDG_CONFIG_HOME XDG_CACHE_HOME
 mkdir -p "$HOME" "$T/project"
 cd "$T/project"
 
@@ -30,7 +30,20 @@ subimago init --from /nowhere | grep "were already in"
 git init -q .
 [ "$(git status --porcelain)" = "?? subimago.toml" ] # and nothing of .subimago
 rm -r .subimago
+echo "== a project that was cloned has no kernel and no layers yet"
+mkdir sub
+for command in "run alpine" "build" "layer list" "layer build sub" "layer prune --builds"; do
+  # shellcheck disable=SC2086 # several words
+  if subimago $command </dev/null 2>"$T/err"; then echo "$command worked without a kernel" >&2; exit 1; fi
+  grep '`subimago init`' "$T/err"
+done
+if (cd sub && subimago layer list 2>"$T/err"); then exit 1; fi
+grep "subimago init /" "$T/err" # not a new project in sub
+rmdir sub
+[ ! -e .subimago ]
 subimago init --from /nowhere # the download was kept
+[ "$(git status --porcelain)" = "?? subimago.toml" ]
+[ ! -e "$HOME/.subimago" ]
 subimago layer show alpine --verify
 subimago layer show hello --verify
 
@@ -78,7 +91,7 @@ if SUBIMAGO_DOWNLOADS="file://$T/bad" SUBIMAGO_BIN="$T/none" sh "$T/bad/install.
 [ ! -e "$T/none/subimago" ]
 if SUBIMAGO_DOWNLOADS="file://$D" SUBIMAGO_BIN="$T/none" sh "$D/install.sh" --sever; then exit 1; fi
 [ ! -e "$T/none/subimago" ]
-rm -r "$HOME/.subimago"
+rm -r "$HOME/.cache/subimago"
 if subimago init "$T/none" --from "$T/bad"; then exit 1; fi
 [ ! -e "$T/none" ]
 echo "== all good"

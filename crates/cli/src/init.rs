@@ -3,7 +3,7 @@
 //! A project is `subimago.toml` in its directory. The state is `.subimago` next to it, and has a `.gitignore` that ignores all of
 //! it. In a directory that is a project already, only a state that is missing is filled.
 //!
-//! The archive is kept in `~/.subimago`, so the next project needs no network.
+//! The archive is kept in `~/.cache/subimago`, so the next project needs no network.
 //!
 //! The command line of a download knows the checksum of the archive (`SUBIMAGO_KERNEL_SHA256` when it was built, see
 //! `scripts/build-downloads.py`), so where the archive comes from need not be trusted. One built from source does not, and
@@ -143,12 +143,16 @@ fn archive(from: &str, cache: Option<&Path>, temp: &Path) -> Result<(PathBuf, St
     Ok((file, expected))
 }
 
+/// The first file that a state needs and this one lacks.
+pub fn missing(state: &Path) -> Option<PathBuf> {
+    ["Image", INITRAMFS, "store/names/alpine.digest", "store/names/hello.digest"].iter().map(|f| state.join(f)).find(|f| !f.is_file())
+}
+
 /// Put the kernel and the bases of this version in `state`. False if they are there.
 fn fill(state: &Path, from: Option<&str>, cache: Option<&Path>, force: bool) -> Result<bool, String> {
     let (mark, store) = (state.join(MARK), state.join("store"));
     let have = std::fs::read_to_string(&mark).ok().map(|t| t.trim().to_string());
-    let complete = [state.join("Image"), state.join(INITRAMFS), store.join("names/alpine.digest"), store.join("names/hello.digest")].iter().all(|f| f.is_file());
-    if EXPECTED.is_some() && have.as_deref() == EXPECTED && complete && !force {
+    if EXPECTED.is_some() && have.as_deref() == EXPECTED && missing(state).is_none() && !force {
         return Ok(false);
     }
     let own = [state.join("Image"), store.join("names/alpine.digest")].into_iter().find(|f| f.exists());
@@ -160,6 +164,11 @@ fn fill(state: &Path, from: Option<&str>, cache: Option<&Path>, force: bool) -> 
     let new = !state.exists();
     at(state, std::fs::create_dir_all(state))?;
     let done: Result<(), String> = (|| {
+        // Only in a folder of our own: in another there may be files that belong in git. First, as we may be interrupted.
+        let ignore = state.join(".gitignore");
+        if (new || state.ends_with(STATE_DIR)) && !ignore.exists() {
+            at(&ignore, std::fs::write(&ignore, "# made by `subimago init`: this folder can be made again\n*\n"))?;
+        }
         let temp = Temp(state.join(format!(".init-{}", std::process::id())));
         at(&temp.0, std::fs::create_dir(&temp.0))?;
         let (archive, sum) = archive(&from, cache, &temp.0)?;
@@ -169,11 +178,6 @@ fn fill(state: &Path, from: Option<&str>, cache: Option<&Path>, force: bool) -> 
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!("{}: {e}", mark.display()));
             }
-        }
-        if new {
-            // Only in a folder of our own: in another there may be files that belong in git.
-            let ignore = state.join(".gitignore");
-            at(&ignore, std::fs::write(&ignore, "# made by `subimago init`: this folder can be made again\n*\n"))?;
         }
         install(&temp.0.join(archive_name().trim_end_matches(".tar.gz")), state, &store)?;
         at(&mark, std::fs::write(&mark, sum + "\n"))
@@ -203,8 +207,7 @@ fn name_of(dir: &Path) -> Result<String, String> {
 
 /// Returns what to tell the user.
 pub fn init(dir: &Path, o: &Options) -> Result<String, String> {
-    let cache = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).map(|home| home.join(".subimago"));
-    init_with(dir, o, cache.as_deref())
+    init_with(dir, o, config::cache_dir().as_deref())
 }
 
 fn init_with(dir: &Path, o: &Options, cache: Option<&Path>) -> Result<String, String> {
@@ -358,6 +361,16 @@ mod tests {
         assert_eq!(read("My App/subimago.toml"), text.clone() + "# mine\n");
         assert_eq!(read("My App/.subimago/Image"), "kernel");
         assert!(go("My App", &options(Some("other"), None)).unwrap_err().contains("already"));
+
+        // One that is there in part, as after an interruption, is completed, and git ignores it too.
+        let state = t.0.join("My App/.subimago");
+        assert_eq!(missing(&state), None);
+        std::fs::remove_dir_all(&state).unwrap();
+        std::fs::create_dir_all(state.join("store")).unwrap();
+        assert_eq!(missing(&state), Some(state.join("Image")));
+        go("My App", &options(None, None)).unwrap();
+        assert_eq!(missing(&state), None);
+        assert!(read("My App/.subimago/.gitignore").ends_with("\n*\n"));
 
         // The state elsewhere: in a folder with other things, those stay visible to git.
         std::fs::create_dir_all(t.0.join("shared")).unwrap();

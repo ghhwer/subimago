@@ -373,9 +373,16 @@ struct State(Option<PathBuf>);
 
 impl State {
     fn dir(&self) -> PathBuf {
-        let dir = self.0.clone().or_else(|| load_config().state()).unwrap_or_else(|| die(config::NO_PROJECT));
+        let config = if self.0.is_none() { Some(load_config()) } else { None };
+        let dir = self.0.clone().or_else(|| config.as_ref()?.state()).unwrap_or_else(|| die(config::NO_PROJECT));
         if dir.to_string_lossy().contains("://") {
             die(&format!("{}: the kernel and the layers are in a folder on this computer, not an address", dir.display()));
+        }
+        // After a clone there is none yet. A folder given with --state may have layers only: `make layer` starts one so.
+        if let Some(file) = config.as_ref().and_then(|_| init::missing(&dir)) {
+            let project = config.as_ref().and_then(|c| c.project()).filter(|p| std::env::current_dir().map_or(true, |here| here != *p));
+            let place = project.map_or(String::new(), |p| format!(" {}", p.display()));
+            die(&format!("{} is not there: `subimago init{place}` gets the kernel and the bases", file.display()));
         }
         dir
     }
