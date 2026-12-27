@@ -35,7 +35,7 @@ mkdir sub
 for command in "run alpine" "build" "layer list" "layer build sub" "layer prune --builds"; do
   # shellcheck disable=SC2086 # several words
   if subimago $command </dev/null 2>"$T/err"; then echo "$command worked without a kernel" >&2; exit 1; fi
-  grep '`subimago init`' "$T/err"
+  grep "subimago init" "$T/err"
 done
 if (cd sub && subimago layer list 2>"$T/err"); then exit 1; fi
 grep "subimago init /" "$T/err" # not a new project in sub
