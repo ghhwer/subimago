@@ -85,7 +85,7 @@ main() {
       echo "  export PATH=\"$bin:\$PATH\""
       ;;
   esac
-  echo "next, get the Linux kernel and the base layers: $next setup"
+  echo "next, start a project, with the Linux kernel and the base layers: $next init my-app"
 }
 
 main "$@"

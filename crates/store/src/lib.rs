@@ -1,7 +1,7 @@
 //! The layers in a directory: what is there, by what name, and removing it. The command line and `subimago-server` share this
 //! folder, and nothing else.
 //!
-//! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `subimago setup` or `make layer` names.
+//! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `subimago init` or `make layer` names.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -77,7 +77,7 @@ impl Layers {
         }
         let mut all = BTreeMap::new();
         let dir = std::fs::read_dir(&store).map_err(|e| {
-            let hint = if e.kind() == std::io::ErrorKind::NotFound { " (`subimago setup` gets the kernel and the bases)" } else { "" };
+            let hint = if e.kind() == std::io::ErrorKind::NotFound { " (`subimago init` gets the kernel and the bases)" } else { "" };
             format!("the store {}: {e}{hint}", store.display())
         })?;
         let mut now = HashMap::new();

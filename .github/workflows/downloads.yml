@@ -147,7 +147,8 @@ jobs:
           for image in debian:10-slim alpine:3.18; do
             docker run --rm -v "$PWD:/w:ro" "$image" sh -ec '
               /w/old/subimago-server --version
-              /w/old/subimago setup --from /w/downloads
+              /w/old/subimago init /project --from /w/downloads
+              cd /project
               /w/old/subimago run alpine --fast-forward --until "userspace is up" </dev/null | tail -1' 2>&1 || {
               echo "$image failed"; exit 1; }
           done
@@ -175,7 +176,7 @@ jobs:
 
           \`\`\`sh
           curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/install.sh | sh
-          subimago setup
+          subimago init my-app && cd my-app
           subimago run alpine
           \`\`\`
 

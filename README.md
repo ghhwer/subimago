@@ -56,7 +56,7 @@ On Linux and macOS, without this repository or a compiler:
 
 ```sh
 curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh
-subimago setup          # gets the Linux kernel and the Alpine base
+subimago init my-app && cd my-app    # a project, with the Linux kernel and the Alpine base
 subimago run alpine
 ```
 
@@ -136,7 +136,7 @@ A layer goes by its name, its digest or the first characters of that. The demo s
 same names: they are `names/NAME.digest` files in the store,
 which `subimago-server` and the command line share. `subimago help` lists every option.
 
-A project has a `subimago.toml` in its directory, which also counts in the ones below it:
+`subimago init` starts a project. It writes a `subimago.toml`, which also counts in the directories below it:
 
 ```toml
 [project]
@@ -149,7 +149,8 @@ memory = 1024
 cores = 4
 ```
 
-Without `state` they are in `~/.subimago`. This repository has a `subimago.toml` too, with `image/cache/linux`.
+Without `state` they are in `.subimago`, next to the file. That folder has a `.gitignore` that ignores all of it, and `subimago init`
+makes it again when it is gone, without the layers you built. This repository has a `subimago.toml` too, with `image/cache/linux`.
 `~/.config/subimago/config.toml` can have a `[build]` for all projects.
 
 `subimago config set build.cores 4` writes a setting (`--user` for all projects) and `subimago config show` tells where each comes
@@ -204,7 +205,7 @@ wherever you host it.
 
 ```sh
 curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh -s -- --server
-subimago setup                                 # if you have no kernel yet
+cd my-app                                      # a project of yours: `subimago init my-app` starts one
 subimago-server                                # for pages on this computer
 subimago-server --app https://app.example      # for a web app of yours
 ```
@@ -212,7 +213,7 @@ subimago-server --app https://app.example      # for a web app of yours
 Until the first version is out, build it in this repository with `cargo build --release -p subimago-server`, and start
 `target/release/subimago-server --kernels image/cache/linux`.
 
-It listens on http://127.0.0.1:8787, reads the folder that the command line writes, and changes nothing in it. Any web app may read
+It listens on http://127.0.0.1:8787, reads the project's `.subimago`, and changes nothing in it. Any web app may read
 the kernel and the layers; only the apps you name may use the network. `--help` lists the rest.
 [docs/SERVICES.md](docs/SERVICES.md#in-a-web-app) says what to think of before others can reach it.
 

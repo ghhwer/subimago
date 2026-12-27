@@ -5,7 +5,7 @@ From nothing to a Linux machine with a layer of your own. You need Linux or macO
 
 ```mermaid
 flowchart LR
-  install["Install"] --> setup["subimago setup"] --> run["subimago run alpine"] --> build["subimago build"] --> own["Run your layer"]
+  install["Install"] --> init["subimago init"] --> run["subimago run alpine"] --> build["subimago build"] --> own["Run your layer"]
 ```
 
 ## 1. Install
@@ -20,14 +20,19 @@ curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.s
 This puts one file, `subimago`, in `~/.local/bin`. If that is not in your `PATH`, the installer says what to add. To see what it does
 first, open the address in a browser: it is a short script. To undo it, delete the file.
 
-## 2. Get the kernel and the bases
+## 2. Start a project
 
 ```sh
-subimago setup
+subimago init my-app
+cd my-app
 ```
 
-It downloads the Linux kernel and the two bases, `alpine` and `hello` (9 MB), checks them, and puts them in `~/.subimago`. The layers you
-build go there as well. Another folder: `--state DIR`, or `SUBIMAGO_STATE` in the environment.
+A project is a folder with a file `subimago.toml`, which says what the project is called and what it is made of. Everything else Subimago
+needs for it goes into the folder `.subimago` next to that file: the Linux kernel and the two bases, `alpine` and `hello`, which `init`
+downloads (9 MB) and checks, and later the layers you build. So two projects never get in each other's way.
+
+Put `subimago.toml` in git. `.subimago` has a `.gitignore` of its own that keeps it out. You can delete it: `subimago init` gets the kernel and the
+bases again, from a copy in `~/.subimago`, and `subimago build` makes your layers again.
 
 ## 3. Run Linux
 
@@ -83,12 +88,12 @@ subimago run hello-python
 In the machine, type `hello`. It says `Hello from aarch64, Python 3...`: an ARM machine, whatever yours is.
 
 ```sh
-subimago layer list             # what is on this computer
+subimago layer list             # what the project has
 subimago layer show hello-python
 subimago layer remove hello-python
 ```
 
-All of this stays on your computer. What a recipe can do is in the
+`layer list` shows this project's layers. All of this stays on your computer. What a recipe can do is in the
 [README](../README.md#building-layers-from-a-recipe), and `subimago help` lists every command.
 
 ## 6. See it in a web app
@@ -98,10 +103,10 @@ brings the server if you ask for it:
 
 ```sh
 curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh -s -- --server
-subimago-server
+subimago-server            # in the project's folder
 ```
 
-It listens on http://127.0.0.1:8787 and gives web apps what is in `~/.subimago`, your own layers too. [Services](SERVICES.md#in-a-web-app) says who
+It listens on http://127.0.0.1:8787 and gives web apps what is in the project's `.subimago`, your own layers too. [Services](SERVICES.md#in-a-web-app) says who
 can use it, and what to think of before others can reach it.
 
 The SDK is not in the downloads yet. To see the demo app with your browser, clone the repository and run `make serve`
@@ -118,7 +123,7 @@ make linux layer          # the kernel and the bases: about 200 MB to download, 
 eval "$(make alias)"      # builds the command line, and calls it `subimago` in this shell
 ```
 
-In the repository, the kernel and the layers are in `image/cache/linux` instead of `~/.subimago`. To use them from any folder:
+In the repository, the kernel and the layers are in `image/cache/linux` instead of `.subimago`. To use them from any folder:
 
 ```sh
 export SUBIMAGO_STATE="$PWD/image/cache/linux"

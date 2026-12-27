@@ -28,7 +28,7 @@ before(async () => {
 after(async () => { await server?.stop(); rmSync(dir, { recursive: true }); });
 
 test('it says what is missing, and what can be booted', async () => {
-  assert.match(server.said(), /alpine\.digest is not there.*subimago setup/);
+  assert.match(server.said(), /alpine\.digest is not there.*subimago init/);
   assert.doesNotMatch(server.said(), /Image/);
   const root = layer('root');
   name('alpine', root);

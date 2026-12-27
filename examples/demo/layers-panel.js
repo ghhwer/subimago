@@ -110,7 +110,7 @@ class LayersPanel extends Panel {
     const group = (title, list) => list.length > 0 && [h('h4', {}, title), nest(list, children, card)];
     return [
       this.#renderKept(),
-      this.#store.length ? null : h('div', { class: 'dim' }, 'The server has no layers: `subimago setup` gets the bases.'),
+      this.#store.length ? null : h('div', { class: 'dim' }, 'The server has no layers: `subimago init` gets the bases.'),
       group('Bases and what was built on them', bases),
       group('No recorded dependency', loose),
       group('Built on something the store no longer has', orphans),
@@ -145,7 +145,7 @@ class LayersPanel extends Panel {
     return [
       h('h4', {}, 'Kernels'),
       this.#kernels.length ? this.#kernels.map((k) => h('div', { class: 'card', style: '--c:#30363d' }, h('b', { class: 'mono' }, k.name), h('div', { class: 'dim' }, fmtBytes(k.bytes))))
-        : h('div', { class: 'dim' }, 'The server has no kernel: `subimago setup` gets it.'),
+        : h('div', { class: 'dim' }, 'The server has no kernel: `subimago init` gets it.'),
       h('div', { class: 'dim', style: 'margin-top:.5rem' }, 'These are files on the server.'),
     ];
   }

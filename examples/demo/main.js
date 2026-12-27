@@ -548,8 +548,8 @@ function stop() {
 
 function machineOptions() {
   const kernel = bootable.kernels.find((k) => k.id === $('kernel').value);
-  if (!kernel) throw new Error('the server has no kernel: `subimago setup` gets it');
-  if (!bootable.initramfs) throw new Error('the server has no initramfs: `subimago setup` gets it');
+  if (!kernel) throw new Error('the server has no kernel: `subimago init` gets it');
+  if (!bootable.initramfs) throw new Error('the server has no initramfs: `subimago init` gets it');
   return {
     server, kernel: kernel.url, initramfs: bootable.initramfs.url, cores: +$('cores').value, memoryMib: +$('ram').value, cmdline: $('cmdline').value, loadAhead: $('load').value === 'ahead',
     jit: !options.has('nojit'), wide: options.has('wasm64'), threads: !options.has('nothreads'),
@@ -561,7 +561,7 @@ $('boot').onclick = async () => {
     setStatus('loading…');
     await loadBootable();
     await refreshStack();
-    if (!baseDigest) return setStatus('the server has no base layer: `subimago setup` gets them', true);
+    if (!baseDigest) return setStatus('the server has no base layer: `subimago init` gets them', true);
     // Never boot a stack that is not entirely valid: a bad layer would otherwise surface as odd guest errors.
     if (!info?.report.ok) {
       const bad = info?.report.layers.find((l) => !l.usable);

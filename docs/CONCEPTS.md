@@ -20,8 +20,9 @@ flowchart LR
 | **Base** | the layer at the bottom. There are two: `alpine`, a small Linux distribution with a package manager, and `hello`, which only has a shell |
 | **Stack** | a base and the layers on it, in order. This is the machine's disk |
 | **Recipe** | a text file that says how to make a layer: what to start from, which files to copy, which commands to run |
-| **Name** | what you call a layer on your computer, such as `python`. It can point to another layer tomorrow; a digest cannot |
-| **Store** | the folder on your computer that has the layers and their names |
+| **Name** | what you call a layer in a project, such as `python`. It can point to another layer tomorrow; a digest cannot |
+| **Project** | a folder with a `subimago.toml`. It has a kernel, a store and names of its own, in its `.subimago` |
+| **Store** | the folder that has a project's layers and their names |
 
 ## What to know about layers
 
