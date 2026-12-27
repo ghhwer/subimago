@@ -45,7 +45,8 @@ connections of its own, so a machine in a page sends its traffic through the ser
 computer's network and needs no server.
 
 The server reads the folder that `subimago` writes. It changes nothing in it, serves no web app and runs no machines: those run in the
-browsers of your users. `make serve`, in this repository, starts one together with the [demo app](../examples/demo).
+browsers of your users. The [installer](GETTING-STARTED.md#6-see-it-in-a-web-app) brings it if you ask for it, and it needs what `subimago setup`
+downloads. `make serve`, in this repository, starts one together with the [demo app](../examples/demo).
 
 - **Anybody who can reach the server can read every layer in its folder.** Give it a folder of its own if some are not for everybody.
 - **The network is off until the app asks for it** (`network: true` in the SDK), and the server only gives it to pages on its own computer

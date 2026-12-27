@@ -60,9 +60,9 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  cli:
-    name: Command line, ${{ matrix.target }}
-    needs: kernel # it knows the checksum
+  programs:
+    name: Programs, ${{ matrix.target }}
+    needs: kernel # the command line knows the checksum
     strategy:
       matrix:
         include:
@@ -87,18 +87,20 @@ jobs:
       - name: Test
         env:
           RUSTFLAGS: -D warnings
-        run: cargo test --locked -p subimago-cli --target-dir target/test
-      - run: scripts/build-downloads.py cli ${{ matrix.target }}
+        run: cargo test --locked -p subimago-cli -p subimago-server --target-dir target/test
+      - run: scripts/build-downloads.py programs ${{ matrix.target }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: part-${{ matrix.target }}
-          path: image/cache/downloads/subimago-[0-9]*.tar.gz
+          path: |
+            image/cache/downloads/subimago-[0-9]*.tar.gz
+            image/cache/downloads/subimago-server-[0-9]*.tar.gz
           compression-level: 0
           if-no-files-found: error
 
   finish:
     name: Installer and checksums
-    needs: cli
+    needs: programs
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -141,8 +143,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir old && tar -xzf downloads/subimago-[0-9]*-linux-"$(uname -m)".tar.gz -C old --strip-components=1
+          tar -xzf downloads/subimago-server-[0-9]*-linux-"$(uname -m)".tar.gz -C old --strip-components=1
           for image in debian:10-slim alpine:3.18; do
             docker run --rm -v "$PWD:/w:ro" "$image" sh -ec '
+              /w/old/subimago-server --version
               /w/old/subimago setup --from /w/downloads
               /w/old/subimago run alpine --fast-forward --until "userspace is up" </dev/null | tail -1' 2>&1 || {
               echo "$image failed"; exit 1; }
@@ -174,6 +178,8 @@ jobs:
           subimago setup
           subimago run alpine
           \`\`\`
+
+          For web apps, \`| sh -s -- --server\` in the first line also installs \`subimago-server\`.
 
           The kernel and the bases contain software under the GPL and other licenses. Its complete source is in the file that ends in \`-source.tar\`.
           NOTES
