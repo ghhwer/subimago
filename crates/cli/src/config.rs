@@ -7,7 +7,7 @@
 //! name = "acme/python"           # a name of its own, or with whose it is before a slash
 //! version = "0.1.0"
 //! kernel = "0.1.0"               # the kernel and bases of this version of Subimago
-//! state = "build/subimago"       # the folder with the kernel and, in `store`, the layers and their names
+//! state = "build/subimago"       # the folder with the kernel and, in `store`, the layers and their names; default .subimago
 //!
 //! [release]                      # what others get
 //! layer = "python"               # with all it was made on
@@ -21,8 +21,6 @@
 //! python = "recipes/python.recipe"
 //! ```
 //!
-//! Without a setting the state is in `~/.subimago`.
-//!
 //! Relative paths start at the file's own directory. The files are a small part of TOML: strings, whole numbers, and lists of
 //! strings on one line.
 
@@ -30,7 +28,11 @@ use super::build::Settings;
 use subimago_store::{check_name, BASES};
 use std::path::{Path, PathBuf};
 
-const PROJECT_FILE: &str = "subimago.toml";
+pub const PROJECT_FILE: &str = "subimago.toml";
+/// The state, in the project's directory, if nothing says so.
+pub const STATE_DIR: &str = ".subimago";
+/// What to tell who is not in a project.
+pub const NO_PROJECT: &str = "there is no project here, nor in a directory above: `subimago init` starts one in this directory, `subimago init DIR` in another";
 const STATE: &str = "project.state";
 const PROJECT: [&str; 6] = ["project.name", "project.version", "project.kernel", STATE, "release.layer", DATA];
 /// The only setting that is a list.
@@ -65,6 +67,8 @@ struct Found {
 pub struct Config {
     /// The first of a key counts.
     found: Vec<Found>,
+    /// The project's directory, if there is one.
+    project: Option<PathBuf>,
 }
 
 /// `key = value` of a line, or the `[section]` it starts, or neither.
@@ -145,7 +149,7 @@ fn is_path(key: &str) -> bool {
 }
 
 /// `python` or `acme/python`.
-fn check_project_name(name: &str) -> Result<(), String> {
+pub fn check_project_name(name: &str) -> Result<(), String> {
     let (owner, own) = name.split_once('/').map_or((None, name), |(a, b)| (Some(a), b));
     owner.map_or(Ok(()), check_name).and_then(|_| check_name(own)).map_err(|e| format!("the project's name is written python or acme/python: {e}"))
 }
@@ -274,22 +278,35 @@ fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
     Ok(lines.join("\n") + "\n")
 }
 
-/// Where the kernel and the layers are, if nothing says so.
-fn default_state() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).map_or(".subimago".into(), |home| home.join(".subimago"))
-}
-
 fn project_file() -> Option<PathBuf> {
     std::env::current_dir().ok()?.ancestors().map(|d| d.join(PROJECT_FILE)).find(|f| f.is_file())
 }
 
-fn user_file() -> Option<PathBuf> {
+/// Our folder in the one that the variable names, or else in this one of the home.
+fn user_dir(variable: &str, in_home: &str) -> Option<PathBuf> {
     let set = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    Some(set("XDG_CONFIG_HOME").or_else(|| Some(set("HOME")?.join(".config")))?.join("subimago/config.toml"))
+    Some(set(variable).or_else(|| Some(set("HOME")?.join(in_home)))?.join("subimago"))
+}
+
+fn user_file() -> Option<PathBuf> {
+    Some(user_dir("XDG_CONFIG_HOME", ".config")?.join("config.toml"))
+}
+
+/// Where downloads are kept for the next project.
+pub fn cache_dir() -> Option<PathBuf> {
+    user_dir("XDG_CACHE_HOME", ".cache")
 }
 
 impl Config {
+    /// The settings here: of the project this directory is in, if it is in one.
     pub fn load() -> Result<Self, String> {
+        Self::load_with(project_file())
+    }
+
+    /// The settings with this project file, if it is there.
+    pub fn load_with(file: Option<PathBuf>) -> Result<Self, String> {
+        let file = file.filter(|f| f.is_file());
+        let project = file.as_ref().and_then(|f| f.parent()).map(PathBuf::from);
         let mut found = Vec::new();
         const NAME: &str = "SUBIMAGO_STATE";
         if let Some(value) = std::env::var_os(NAME).filter(|v| !v.is_empty()) {
@@ -297,7 +314,7 @@ impl Config {
             check(STATE, &value).map_err(|e| format!("{NAME}: {e}"))?;
             found.push(Found { key: STATE.into(), value, from: NAME.into() });
         }
-        for (file, user) in [(project_file(), false), (user_file(), true)] {
+        for (file, user) in [(file, false), (user_file(), true)] {
             let Some(file) = file else { continue };
             match std::fs::read_to_string(&file) {
                 Ok(text) => found.extend(parse(&text, &file, user)?),
@@ -305,16 +322,26 @@ impl Config {
                 Err(e) => return Err(format!("{}: {e}", file.display())),
             }
         }
-        Ok(Self { found })
+        Ok(Self { found, project })
     }
 
     fn get(&self, key: &str) -> Option<&Found> {
         self.found.iter().find(|f| f.key == key)
     }
 
-    /// The folder with the kernel and the store.
-    pub fn state(&self) -> PathBuf {
-        self.get(STATE).map_or_else(default_state, |f| f.value.to_string().into())
+    /// The folder with the kernel and the store. There is none outside a project, unless the environment names one.
+    pub fn state(&self) -> Option<PathBuf> {
+        self.get(STATE).map(|f| f.value.to_string().into()).or_else(|| Some(self.project.as_ref()?.join(STATE_DIR)))
+    }
+
+    /// The directory of the project, if this is one.
+    pub fn project(&self) -> Option<&Path> {
+        self.project.as_deref()
+    }
+
+    /// The version of Subimago whose kernel the project uses, if it says so.
+    pub fn kernel(&self) -> Option<String> {
+        self.get("project.kernel").map(|f| f.value.to_string())
     }
 
     pub fn build(&self) -> Settings {
@@ -341,7 +368,7 @@ impl Config {
         for key in PROJECT.iter().chain(&BUILD) {
             let (value, from) = match self.get(key) {
                 Some(f) => (f.value.to_string(), f.from.as_str()),
-                None if *key == STATE => (self.state().display().to_string(), "default"),
+                None if *key == STATE => (self.state().map_or("-".into(), |s| s.display().to_string()), "default"),
                 None => ("-".into(), "default"),
             };
             out += &format!("{key:<15} {value}   ({from})\n");
@@ -354,6 +381,20 @@ impl Config {
     }
 }
 
+/// What `subimago init` writes.
+pub fn new_project(name: &str, kernel: &str, state: Option<&str>) -> Result<String, String> {
+    let text = format!(
+        "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nkernel = \"{kernel}\" # the Linux kernel and the bases of this version of Subimago\n\n\
+         # The layers that `subimago build` makes, and their recipes:\n# [layers]\n# python = \"recipes/python.recipe\"\n"
+    );
+    let text = match state {
+        Some(dir) => edit(&text, STATE, dir)?,
+        None => text,
+    };
+    parse(&text, Path::new(PROJECT_FILE), false)?;
+    Ok(text)
+}
+
 /// Set `key` in the project's file, or the user's, and return which file that is.
 pub fn set(key: &str, value: &str, user: bool) -> Result<PathBuf, String> {
     if key == DATA {
@@ -361,7 +402,7 @@ pub fn set(key: &str, value: &str, user: bool) -> Result<PathBuf, String> {
     }
     check(key, &Value::One(value.into())).and_then(|_| check_file(key, user))?;
     let here = std::env::current_dir().map_err(|e| e.to_string())?;
-    let file = if user { user_file().ok_or("there is no home directory")? } else { project_file().unwrap_or_else(|| here.join(PROJECT_FILE)) };
+    let file = if user { user_file().ok_or("there is no home directory")? } else { project_file().ok_or(NO_PROJECT)? };
     let dir = file.parent().expect("a file is in a directory");
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,
@@ -450,8 +491,10 @@ mod tests {
     #[test]
     fn the_first_place_that_sets_something_wins() {
         let project = "[project]\nstate = \"s\"\n[build]\ncores = 2\n[layers]\nb = \"r/b\"\na = \"/a\"";
-        let c = Config { found: [parse(project, Path::new("/p/f"), false).unwrap(), parse("[build]\ncores = 4\ndisk = 9", Path::new("/u/f"), true).unwrap()].concat() };
-        assert_eq!(c.state(), Path::new("/p/s"));
+        let c = Config { found: [parse(project, Path::new("/p/f"), false).unwrap(), parse("[build]\ncores = 4\ndisk = 9", Path::new("/u/f"), true).unwrap()].concat(), project: Some("/p".into()) };
+        assert_eq!(c.state(), Some("/p/s".into()));
+        assert_eq!(Config { found: vec![], project: Some("/p".into()) }.state(), Some("/p/.subimago".into()));
+        assert_eq!(Config::default().state(), None);
         assert_eq!(c.build(), Settings { cores: Some(2), disk: Some(9), ..Default::default() });
         assert_eq!(c.layers(), [("b".to_string(), PathBuf::from("/p/r/b")), ("a".to_string(), PathBuf::from("/a"))]);
         for only_a_project in ["[project]\nname = \"x\"", "[project]\nstate = \"x\"", "[layers]\nx = \"r\"", "[release]\ndata = []"] {

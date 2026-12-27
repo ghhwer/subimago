@@ -81,7 +81,7 @@ class StackPanel extends Panel {
     return [
       bad ? h('div', { class: 'notice error' }, `Layer ${this.#stack.indexOf(bad)} (${short(bad.digest)}) is ${bad.status}. Nothing above it can be used: select another layer.`)
         : misfit ? h('div', { class: 'notice error' }, `Layer ${this.#stack.indexOf(misfit)} (${short(misfit.digest)}) was built on a different stack. Select another layer.`)
-          : this.#stack.length ? null : h('div', { class: 'dim' }, 'The server has no base layer: `subimago setup` gets them.'),
+          : this.#stack.length ? null : h('div', { class: 'dim' }, 'The server has no base layer: `subimago init` gets them.'),
       group('Choose what to boot', nest(bases, children, card)),
       group('Extra layers', nest(loose, children, card)),
       group('In the stack, but not in the store', unlisted.map((l) => this.#card(l.digest, this.#button('remove', 'layer-remove', l.digest, 'take it off the stack')))),

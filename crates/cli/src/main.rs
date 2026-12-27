@@ -10,9 +10,9 @@
 mod build;
 mod cache;
 mod config;
+mod init;
 mod layer;
 mod net;
-mod setup;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,16 +25,17 @@ use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
-const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a folder here. No server has to run, and nothing
-is sent to one. Only two things reach out: setup, which downloads, and a guest with a network: during a build (unless
+const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a project's folder. No server has to run, and nothing
+is sent to one. Only two things reach out: init, which downloads, and a guest with a network: during a build (unless
 --no-net), or with run --net.
 
 usage:
-  subimago setup                            get the kernel and the bases, alpine and hello: the first thing to do
+  subimago init [DIR] [options]             start a project here or in DIR, with the kernel and the bases, alpine and hello:
+                                            the first thing to do, as the other commands work in a project
   subimago run LAYER [options]              boot a layer by its name or digest (Ctrl-A x quits)
   subimago build RECIPE [options]           make a layer from a recipe, and print its digest
   subimago build [NAME...] [options]        make the project's layers, or some and what they start from
-  subimago layer COMMAND                    list, show, name and remove the layers on this computer: `subimago layer help`
+  subimago layer COMMAND                    list, show, name and remove the project's layers: `subimago layer help`
   subimago config show                      the settings, and where each is set
   subimago config set KEY VALUE [--user]    in the project's subimago.toml, or for all projects
   subimago --version
@@ -42,9 +43,11 @@ usage:
 A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
 
 everywhere but config:
-  --state DIR                               the folder with the kernel and the layers, if not where the settings say
+  --state DIR                               the folder with the kernel and the layers; default .subimago in the project,
+                                            which git ignores and which can be deleted: it has your layers until you build again
 
-setup:
+init:
+  --name NAME                               the project's name, such as acme/python; default: the directory's
   --from DIR|ADDRESS                        where the archive is, if not at GitHub
   --force                                   replace a kernel and bases that you built, or repair them
 
@@ -75,7 +78,7 @@ A project is described in subimago.toml:
   python = \"recipes/python.recipe\"
   tools = \"recipes/tools.recipe\"            which may say FROM python";
 
-const LAYER_USAGE: &str = "The layers on this computer. These commands read and change a folder here and nothing else: no server is asked or told.
+const LAYER_USAGE: &str = "The project's layers, on this computer. These commands read and change a folder here and nothing else: no server is asked or told.
 A page served from the same folder shows the same layers and names.
 
 usage:
@@ -152,7 +155,7 @@ fn main() {
         Some("build") => return recipe_build(args),
         Some("layer") => return layer_command(args),
         Some("config") => return config_command(args),
-        Some("setup") => return setup_command(args),
+        Some("init") => return init_command(args),
         Some("version" | "--version" | "-V") => return println!("subimago {}", env!("CARGO_PKG_VERSION")),
         Some("help" | "--help" | "-h") => return println!("{USAGE}"),
         _ => die(USAGE),
@@ -214,7 +217,7 @@ fn main() {
     }
     let read = |p: &str| {
         std::fs::read(p).unwrap_or_else(|e| {
-            let hint = if what.is_some() && e.kind() == std::io::ErrorKind::NotFound { " (`subimago setup` gets the kernel and the bases)" } else { "" };
+            let hint = if what.is_some() && e.kind() == std::io::ErrorKind::NotFound { " (`subimago init` gets the kernel and the bases)" } else { "" };
             die(&format!("{p}: {e}{hint}"))
         })
     };
@@ -370,9 +373,16 @@ struct State(Option<PathBuf>);
 
 impl State {
     fn dir(&self) -> PathBuf {
-        let dir = self.0.clone().unwrap_or_else(|| load_config().state());
+        let config = if self.0.is_none() { Some(load_config()) } else { None };
+        let dir = self.0.clone().or_else(|| config.as_ref()?.state()).unwrap_or_else(|| die(config::NO_PROJECT));
         if dir.to_string_lossy().contains("://") {
             die(&format!("{}: the kernel and the layers are in a folder on this computer, not an address", dir.display()));
+        }
+        // After a clone there is none yet. A folder given with --state may have layers only: `make layer` starts one so.
+        if let Some(file) = config.as_ref().and_then(|_| init::missing(&dir)) {
+            let project = config.as_ref().and_then(|c| c.project()).filter(|p| std::env::current_dir().map_or(true, |here| here != *p));
+            let place = project.map_or(String::new(), |p| format!(" {}", p.display()));
+            die(&format!("{} is not there: `subimago init{place}` gets the kernel and the bases", file.display()));
         }
         dir
     }
@@ -527,18 +537,21 @@ fn show(l: &Layers, what: &str, verify: bool) {
     println!("data      {}", if verify { "complete and verified" } else { "complete" });
 }
 
-fn setup_command(mut args: impl Iterator<Item = String>) {
-    let (mut state, mut from, mut force) = (State::default(), None, false);
+fn init_command(mut args: impl Iterator<Item = String>) {
+    let mut o = init::Options::default();
+    let mut dir = None;
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
-            "--state" => state.0 = Some(val().into()),
-            "--from" => from = Some(val()),
-            "--force" => force = true,
+            "--state" => o.state = Some(val()),
+            "--name" => o.name = Some(val()),
+            "--from" => o.from = Some(val()),
+            "--force" => o.force = true,
+            _ if !a.starts_with('-') && dir.is_none() => dir = Some(a),
             _ => unknown(&a),
         }
     }
-    println!("{}", setup::setup(from.as_deref(), &state.dir(), &state.store(), force).unwrap_or_else(|e| die(&e)));
+    println!("{}", init::init(Path::new(dir.as_deref().unwrap_or(".")), &o).unwrap_or_else(|e| die(&e)));
 }
 
 fn config_command(args: impl Iterator<Item = String>) {

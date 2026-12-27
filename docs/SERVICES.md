@@ -18,7 +18,7 @@ flowchart LR
     page["The web app, with the SDK and the machine"]
   end
   net(("Internet"))
-  downloads -- "subimago setup" --> cli
+  downloads -- "subimago init" --> cli
   cli <--> store
   store --> server
   host --> page
@@ -29,7 +29,7 @@ flowchart LR
 
 | Service | Needed for | What it sees | Without it |
 |---|---|---|---|
-| **Downloads**, on GitHub | installing, and `subimago setup` | that someone at your address downloads | [build from source](GETTING-STARTED.md#from-source). Nothing else ever asks them |
+| **Downloads**, on GitHub | installing, and the first `subimago init` of a version | that someone at your address downloads | [build from source](GETTING-STARTED.md#from-source). Nothing else ever asks them |
 | **`subimago-server`** | web apps: the kernel, the layers, and a network for the machines | which layers are loaded, never the values of [layers that need a key](../README.md#layers-that-need-a-key). With a network: where machines connect to, and all traffic that is not encrypted | a web app cannot start a machine, unless its files come from [elsewhere](#without-subimago-server). The command line works |
 | **A host for the web app** | the app itself, as for any other app | what it sees of any app | no app |
 
@@ -44,9 +44,9 @@ connection.
 connections of its own, so a machine in a page sends its traffic through the server. In the terminal the machine uses the
 computer's network and needs no server.
 
-The server reads the folder that `subimago` writes. It changes nothing in it, serves no web app and runs no machines: those run in the
-browsers of your users. The [installer](GETTING-STARTED.md#6-see-it-in-a-web-app) brings it if you ask for it, and it needs what `subimago setup`
-downloads. `make serve`, in this repository, starts one together with the [demo app](../examples/demo).
+The server reads a folder that `subimago` writes, a project's `.subimago`. It changes nothing in it, serves no web app and runs no machines: those run in the
+browsers of your users. The [installer](GETTING-STARTED.md#6-see-it-in-a-web-app) brings it if you ask for it, and it serves the
+project it is started in. `make serve`, in this repository, starts one together with the [demo app](../examples/demo).
 
 - **Anybody who can reach the server can read every layer in its folder.** Give it a folder of its own if some are not for everybody.
 - **The network is off until the app asks for it** (`network: true` in the SDK), and the server only gives it to pages on its own computer

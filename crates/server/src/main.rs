@@ -8,7 +8,7 @@ What a web app needs from a server to run machines: the kernel, the layers, and 
 It serves no web app, and changes nothing in the store.
 
   --listen ADDR       default 127.0.0.1:8787 (0.0.0.0:PORT: other computers can reach it)
-  --kernels DIR       the folder with the kernel; default ~/.subimago, where `subimago setup` puts it (also: SUBIMAGO_KERNELS)
+  --kernels DIR       the folder with the kernel; default .subimago here, where `subimago init` puts it (also: SUBIMAGO_KERNELS)
   --store DIR         the folder with the layers; default `store` in that folder (also: SUBIMAGO_STORE)
 
 The network. A machine gets one only if its web app asks for it.
@@ -50,10 +50,10 @@ async fn main() {
             _ => die(&format!("unknown option {a}\n\n{USAGE}")),
         }
     }
-    let kernels = kernels.or_else(|| Some(PathBuf::from(env("HOME")?).join(".subimago"))).unwrap_or_else(|| die("there is no HOME: give --kernels DIR"));
+    let kernels = kernels.unwrap_or_else(|| ".subimago".into());
     let packages = Packages::new(kernels.clone(), store.unwrap_or_else(|| kernels.join("store")));
     for file in packages.lacking() {
-        eprintln!("subimago-server: {} is not there, so machines cannot start (`subimago setup` gets the kernel and the bases)", file.display());
+        eprintln!("subimago-server: {} is not there, so machines cannot start (`subimago init` starts a project with the kernel and the bases; start this in its directory)", file.display());
     }
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| die(&format!("{listen}: {e}")));
     let addr = listener.local_addr().unwrap_or_else(|e| die(&e.to_string()));

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Use the downloads the way someone does who has nothing else: install, set up, build a layer, run it, serve it.
+# Use the downloads the way someone does who has nothing else: install, start a project, build a layer, run it, serve it.
 # Everything goes into a new home, in a temporary folder. Usage: tests/downloads.sh [DIR], the folder with the downloads
 set -euo pipefail
 D="$(cd "${1:-$(dirname "$0")/../image/cache/downloads}" && pwd)"
@@ -7,7 +7,7 @@ T="$(mktemp -d)"
 SERVER=
 trap '[ -z "$SERVER" ] || kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
 export HOME="$T/home" PATH="$T/home/.local/bin:$PATH"
-unset SUBIMAGO_STATE SUBIMAGO_KERNELS SUBIMAGO_STORE SUBIMAGO_SERVER_TOKEN SUBIMAGO_BIN XDG_CONFIG_HOME
+unset SUBIMAGO_STATE SUBIMAGO_KERNELS SUBIMAGO_STORE SUBIMAGO_SERVER_TOKEN SUBIMAGO_BIN XDG_CONFIG_HOME XDG_CACHE_HOME
 mkdir -p "$HOME" "$T/project"
 cd "$T/project"
 
@@ -17,12 +17,33 @@ SUBIMAGO_DOWNLOADS="file://$D" sh "$D/install.sh"
 subimago --version
 [ ! -e "$HOME/.local/bin/subimago-server" ] # only for who asks
 
-echo "== set up"
-if subimago run alpine </dev/null 2>"$T/err"; then echo "it ran without a kernel" >&2; exit 1; fi
-grep "subimago setup" "$T/err"
-subimago setup --from "$D"
-[ -s "$HOME/.subimago/Image" ]
-subimago setup --from /nowhere | grep "here already"
+echo "== start a project"
+for command in "run alpine" "build" "layer list" "config set build.cores 2"; do
+  # shellcheck disable=SC2086 # several words
+  if subimago $command </dev/null 2>"$T/err"; then echo "$command worked without a project" >&2; exit 1; fi
+  grep "subimago init" "$T/err"
+done
+[ -z "$(ls -A)" ]
+subimago init --from "$D"
+[ -s .subimago/Image ]
+subimago init --from /nowhere | grep "were already in"
+git init -q .
+[ "$(git status --porcelain)" = "?? subimago.toml" ] # and nothing of .subimago
+rm -r .subimago
+echo "== a project that was cloned has no kernel and no layers yet"
+mkdir sub
+for command in "run alpine" "build" "layer list" "layer build sub" "layer prune --builds"; do
+  # shellcheck disable=SC2086 # several words
+  if subimago $command </dev/null 2>"$T/err"; then echo "$command worked without a kernel" >&2; exit 1; fi
+  grep "subimago init" "$T/err"
+done
+if (cd sub && subimago layer list 2>"$T/err"); then exit 1; fi
+grep "subimago init /" "$T/err" # not a new project in sub
+rmdir sub
+[ ! -e .subimago ]
+subimago init --from /nowhere # the download was kept
+[ "$(git status --porcelain)" = "?? subimago.toml" ]
+[ ! -e "$HOME/.subimago" ]
 subimago layer show alpine --verify
 subimago layer show hello --verify
 
@@ -36,6 +57,10 @@ subimago run greeting --until "userspace is up" --fast-forward --stats </dev/nul
 (sleep 5; echo "cat /etc/greeting; poweroff -f") | subimago run greeting | tee "$T/out"
 grep "^made in a build" "$T/out"
 
+echo "== another project has layers of its own"
+subimago init "$T/other" --name acme/other --from /nowhere
+(cd "$T/other" && subimago run alpine --until "userspace is up" --fast-forward </dev/null && if subimago layer show greeting; then exit 1; fi)
+
 echo "== the server for web apps"
 SUBIMAGO_DOWNLOADS="file://$D" sh -s -- --server < "$D/install.sh"
 [ "$(command -v subimago-server)" = "$HOME/.local/bin/subimago-server" ]
@@ -45,11 +70,11 @@ for _ in $(seq 50); do ! grep -q "^subimago-server on" "$T/server" || break; sle
 cat "$T/server" "$T/err"
 [ ! -s "$T/err" ] # it warns about what is missing
 url="$(sed -n 's/^subimago-server on \(.*\)\/ (layers and network)$/\1/p' "$T/server")"
-curl -fsS "$url/guest/Image" | cmp - "$HOME/.subimago/Image"
-greeting="$(cat "$HOME/.subimago/store/names/greeting.digest")"
+curl -fsS "$url/guest/Image" | cmp - ".subimago/Image"
+greeting="$(cat ".subimago/store/names/greeting.digest")"
 curl -fsS "$url/layers" >"$T/layers"
 grep -q "$greeting" "$T/layers"
-curl -fsS "$url/blob/$greeting" | cmp - "$HOME/.subimago/store/$greeting"
+curl -fsS "$url/blob/$greeting" | cmp - ".subimago/store/$greeting"
 curl -fsS -X POST -H "Origin: http://localhost:3000" -o /dev/null "$url/relay/v1/session"
 if curl -fsS -X POST -H "Origin: https://app.example" -o /dev/null "$url/relay/v1/session"; then exit 1; fi
 kill "$SERVER"
@@ -66,6 +91,7 @@ if SUBIMAGO_DOWNLOADS="file://$T/bad" SUBIMAGO_BIN="$T/none" sh "$T/bad/install.
 [ ! -e "$T/none/subimago" ]
 if SUBIMAGO_DOWNLOADS="file://$D" SUBIMAGO_BIN="$T/none" sh "$D/install.sh" --sever; then exit 1; fi
 [ ! -e "$T/none/subimago" ]
-if subimago setup --from "$T/bad" --state "$T/other"; then exit 1; fi
-[ ! -e "$T/other/Image" ]
+rm -r "$HOME/.cache/subimago"
+if subimago init "$T/none" --from "$T/bad"; then exit 1; fi
+[ ! -e "$T/none" ]
 echo "== all good"
