@@ -167,11 +167,14 @@ fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
     Ok(lines.join("\n") + "\n")
 }
 
+/// Subimago's own repository, if this is in it.
+pub fn repository() -> Option<PathBuf> {
+    std::env::current_dir().ok()?.ancestors().find(|d| d.join("scripts/build-layer.sh").is_file() && d.join("crates/cli/Cargo.toml").is_file()).map(PathBuf::from)
+}
+
 /// Where the kernel and the layers are, if nothing says so.
 fn default_kernels() -> PathBuf {
-    let here = std::env::current_dir().ok();
-    let repository = here.iter().flat_map(|d| d.ancestors()).find(|d| d.join("scripts/build-layer.sh").is_file() && d.join("crates/cli/Cargo.toml").is_file());
-    match (repository, std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())) {
+    match (repository(), std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())) {
         (Some(d), _) => d.join("image/cache/linux"),
         (None, Some(home)) => home.join(".subimago"),
         (None, None) => ".subimago".into(),

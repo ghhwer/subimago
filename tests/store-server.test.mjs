@@ -297,6 +297,19 @@ test('the page is served from its folder, other folders under their paths, and n
   }
 });
 
+test('without a page it says what to do, and in this repository it has one', async () => {
+  const empty = mkdtempSync(`${tmpdir()}/subimago-empty-`);
+  const p = await serve({ store: dir, args: [empty] }), own = await serve({ store: dir });
+  try {
+    const r = await fetch(p.url);
+    assert.deepEqual([r.status, /no index\.html[\s\S]*subimago serve DIR/.test(await r.text())], [404, true]);
+    assert.match(await (await fetch(own.url)).text(), /<title>/);
+    assert.equal((await fetch(`${own.url}/sdk/index.js`)).status, 200);
+  } finally {
+    await Promise.all([p.stop(), own.stop()]);
+  }
+});
+
 test('requests that are no good end in an answer, not in silence', async () => {
   const { port } = new URL(base);
   const raw = (text) => new Promise((res, rej) => {

@@ -74,7 +74,9 @@ serve:
   --port N                                  8000 if not given; 0 for any that is free
   --mount /PATH/=DIR                        serve another folder under a path; can be repeated
   --relay http://HOST:PORT                  a relay for the page's machines, as /relay/. SUBIMAGO_RELAY_TOKEN is its token
-It serves DIR, or this folder, to this computer only, with the kernel and the layers for the SDK.
+It serves DIR, or this folder, to this computer only, with the kernel and the layers for the SDK. DIR has your page
+(index.html) and the SDK. In Subimago's repository, without a DIR, it serves the page that is there; `make serve` does that
+with a relay.
 
 The project's layers are listed in subimago.toml:
   [layers]
@@ -577,7 +579,17 @@ fn serve_command(mut args: impl Iterator<Item = String>) {
         }
     }
     let (kernels, store) = places.dirs();
-    let dir = dir.unwrap_or(".".into());
+    // In our own repository, the page that is there.
+    let dir = dir.unwrap_or_else(|| match config::repository() {
+        Some(r) => {
+            mounts.push(("/sdk/".into(), r.join("sdk")));
+            if !r.join("sdk/subimago.wasm").is_file() {
+                eprintln!("subimago: the page's modules are not built, so it cannot start a machine: run `make web`");
+            }
+            r.join("web")
+        }
+        None => ".".into(),
+    });
     if let Some(d) = mounts.iter().map(|m| &m.1).chain([&dir]).find(|d| !d.is_dir()) {
         die(&format!("{} is not a folder", d.display()));
     }

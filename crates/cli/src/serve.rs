@@ -377,7 +377,7 @@ impl Server {
             }
             file.push("index.html");
         }
-        let data = std::fs::read(&file).map_err(|_| nothing())?;
+        let data = std::fs::read(&file).map_err(|_| if path == "/" { Reply::new(404, "text/plain; charset=utf-8", no_page(&self.o.dir)) } else { nothing() })?;
         Ok(Reply::new(200, kind_of(&file), data))
     }
 
@@ -408,6 +408,11 @@ impl Server {
             }
         }
     }
+}
+
+fn no_page(dir: &Path) -> String {
+    let dir = dir.canonicalize().unwrap_or(dir.into());
+    format!("There is no index.html in {}, the folder that `subimago serve` serves. Put your page there, or give its folder: subimago serve DIR\n", dir.display())
 }
 
 fn layers_json(l: &Layers) -> String {
@@ -555,6 +560,9 @@ pub fn serve(o: Options) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", o.port)).map_err(|e| format!("port {}: {e}", o.port))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     println!("serving {} on http://127.0.0.1:{port}/ (Ctrl-C stops it)", o.dir.display());
+    if !o.dir.join("index.html").is_file() {
+        eprint!("subimago: {}", no_page(&o.dir));
+    }
     let server = Arc::new(Server { o, port, state: Mutex::default() });
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
