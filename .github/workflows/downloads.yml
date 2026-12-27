@@ -1,0 +1,180 @@
+# Builds what is offered for download, and uses it on every system it is for, as someone would who has nothing else.
+# A tag such as v0.1.0 also puts it on GitHub as a draft, which only the owner sees: publishing it is up to them.
+name: Downloads
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/downloads.yml
+      - crates/**
+      - Cargo.*
+      - scripts/build-*
+      - scripts/install.sh
+      - scripts/kernel.config
+      - scripts/mkinitramfs.py
+      - scripts/toolchain-env.sh
+      - tests/downloads.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: downloads-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST: 1.98.1 # as in tests.yml
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Nothing is cached here: what is given to others is built from its source.
+  kernel:
+    name: Kernel and bases
+    runs-on: ubuntu-24.04 # scripts/toolchain-env.sh names this release's packages
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" crates/cli/Cargo.toml
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --target aarch64-unknown-linux-musl
+          rustup default "$RUST"
+      - run: sudo apt-get update
+      - run: make linux layer
+      - run: scripts/build-downloads.py kernel
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: part-kernel
+          path: image/cache/downloads
+          compression-level: 0
+          if-no-files-found: error
+
+  cli:
+    name: Command line, ${{ matrix.target }}
+    needs: kernel # it knows the checksum
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, on: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, on: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, on: macos-15-intel }
+          - { target: aarch64-apple-darwin, on: macos-15 }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --target ${{ matrix.target }}
+          rustup default "$RUST"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: part-kernel
+          path: image/cache/downloads
+      - name: Test
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --locked -p subimago-cli --target-dir target/test
+      - run: scripts/build-downloads.py cli ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: part-${{ matrix.target }}
+          path: image/cache/downloads/subimago-[0-9]*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  finish:
+    name: Installer and checksums
+    needs: cli
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: image/cache/downloads
+      - run: scripts/build-downloads.py finish
+      - run: shellcheck image/cache/downloads/install.sh tests/downloads.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: downloads
+          path: image/cache/downloads
+          compression-level: 0
+          if-no-files-found: error
+
+  try:
+    name: Try them, ${{ matrix.on }}
+    needs: finish
+    strategy:
+      fail-fast: false
+      matrix:
+        on: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: downloads
+          path: downloads
+      - run: tests/downloads.sh downloads
+      - name: The same on an old Linux and on one without glibc
+        if: runner.os == 'Linux'
+        run: |
+          mkdir old && tar -xzf downloads/subimago-[0-9]*-linux-"$(uname -m)".tar.gz -C old --strip-components=1
+          for image in debian:10-slim alpine:3.18; do
+            docker run --rm -v "$PWD:/w:ro" "$image" sh -ec '
+              /w/old/subimago setup --from /w/downloads
+              /w/old/subimago run alpine --fast-forward --until "userspace is up" </dev/null | tail -1' 2>&1 || {
+              echo "$image failed"; exit 1; }
+          done
+
+  draft:
+    name: Draft on GitHub
+    if: github.ref_type == 'tag'
+    needs: try
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: downloads
+          path: downloads
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<NOTES
+          Linux and macOS, on Intel/AMD and ARM processors:
+
+          \`\`\`sh
+          curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/install.sh | sh
+          subimago setup
+          subimago run alpine
+          \`\`\`
+
+          The kernel and the bases contain software under the GPL and other licenses. Its complete source is in the file that ends in \`-source.tar\`.
+          NOTES
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Subimago ${TAG#v}" --notes-file notes.md downloads/*
