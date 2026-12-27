@@ -136,22 +136,24 @@ A layer goes by its name, its digest or the first characters of that. The demo s
 same names: they are `names/NAME.digest` files in the store,
 which `subimago-server` and the command line share. `subimago help` lists every option.
 
-Settings you would repeat go in `subimago.toml`, in the project's directory or any above it, or in
-`~/.config/subimago/config.toml` for all projects:
+A project has a `subimago.toml` in its directory, which also counts in the ones below it:
 
 ```toml
-kernels = "kernels"            # the folder with the kernel and its initramfs; relative to this file
-store = "/srv/layers"          # the folder with the layers; `store` in `kernels` if left out
+[project]
+name = "acme/python"
+version = "0.1.0"
+state = "build/subimago"       # the folder with the kernel, and with the layers in `store`; relative to this file
 
 [build]                        # what a recipe's BUILD line does not say
 memory = 1024
 cores = 4
 ```
 
-Without a setting, both are in `~/.subimago`, or in `image/cache/linux` inside this repository.
+Without `state` they are in `~/.subimago`. This repository has a `subimago.toml` too, with `image/cache/linux`.
+`~/.config/subimago/config.toml` can have a `[build]` for all projects.
 
-`subimago config set build.cores 4` writes them (`--user` for all projects) and `subimago config show` tells where each comes
-from. Options win over the environment (`SUBIMAGO_KERNELS`, `SUBIMAGO_STORE`), which wins over the files.
+`subimago config set build.cores 4` writes a setting (`--user` for all projects) and `subimago config show` tells where each comes
+from. `--state DIR` wins over the environment (`SUBIMAGO_STATE`), which wins over the files.
 
 A project with several layers lists their recipes there too:
 

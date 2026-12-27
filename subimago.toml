@@ -1,0 +1,5 @@
+# This repository as a project: `subimago` uses what `make linux layer` builds.
+[project]
+name = "subimago"
+version = "0.0.1"
+state = "image/cache/linux"

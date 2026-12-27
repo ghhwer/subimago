@@ -78,7 +78,7 @@ FORCE:
 
 image/cache/linux/store/names/%.digest: recipes/example_%.recipe
 	@mkdir -p $(@D)
-	$(CARGO) run --release -p subimago-cli -- build $< --kernels image/cache/linux --store image/cache/linux/store > $@.tmp && mv $@.tmp $@
+	$(CARGO) run --release -p subimago-cli -- build $< --state image/cache/linux > $@.tmp && mv $@.tmp $@
 
 bench: web image/cache/linux/store/names/python.digest image/cache/linux/store/names/node.digest ## Time guest workloads in the wasm build (BENCH_ARGS, see scripts/bench.mjs)
 	$(NODE) scripts/bench.mjs $(BENCH_ARGS)

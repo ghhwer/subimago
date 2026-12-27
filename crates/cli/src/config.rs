@@ -1,10 +1,17 @@
-//! What need not be given on every command line. A flag wins over the environment (`SUBIMAGO_KERNELS`, `SUBIMAGO_STORE`), then
+//! What need not be given on every command line, and what a project is. A flag wins over the environment (`SUBIMAGO_STATE`), then
 //! come `subimago.toml` of the project (in this directory or the nearest above), the user's `~/.config/subimago/config.toml`
 //! and the defaults.
 //!
 //! ```toml
-//! kernels = "kernels"            # the folder with the kernel and its initramfs
-//! store = "/srv/layers"          # the layers and their names; `store` in `kernels` if left out
+//! [project]                      # only in subimago.toml, as [release] and [layers]
+//! name = "acme/python"           # a name of its own, or with whose it is before a slash
+//! version = "0.1.0"
+//! kernel = "0.1.0"               # the kernel and bases of this version of Subimago
+//! state = "build/subimago"       # the folder with the kernel and, in `store`, the layers and their names
+//!
+//! [release]                      # what others get
+//! layer = "python"               # with all it was made on
+//! data = ["/workspace", "/home"] # belongs to who uses it: an update leaves it alone
 //!
 //! [build]                        # as in a recipe's BUILD line, which wins over this
 //! memory = 1024
@@ -14,23 +21,43 @@
 //! python = "recipes/python.recipe"
 //! ```
 //!
-//! Without a setting they are in `~/.subimago`, or in `image/cache/linux` inside Subimago's own repository, where `make` puts them.
+//! Without a setting the state is in `~/.subimago`.
 //!
-//! Relative paths start at the file's own directory. The files are a small part of TOML: strings and whole numbers.
+//! Relative paths start at the file's own directory. The files are a small part of TOML: strings, whole numbers, and lists of
+//! strings on one line.
 
 use super::build::Settings;
-use subimago_store::check_name;
+use subimago_store::{check_name, BASES};
 use std::path::{Path, PathBuf};
 
 const PROJECT_FILE: &str = "subimago.toml";
-const PATHS: [&str; 2] = ["kernels", "store"];
+const STATE: &str = "project.state";
+const PROJECT: [&str; 6] = ["project.name", "project.version", "project.kernel", STATE, "release.layer", DATA];
+/// The only setting that is a list.
+const DATA: &str = "release.data";
 const BUILD: [&str; 4] = ["build.memory", "build.disk", "build.cores", "build.timeout"];
+
+/// Numbers are kept as they were written.
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    One(String),
+    List(Vec<String>),
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Value::One(v) => f.write_str(v),
+            Value::List(l) => f.write_str(&l.join(", ")),
+        }
+    }
+}
 
 /// A setting and where it was set.
 #[derive(Debug, Clone, PartialEq)]
 struct Found {
     key: String,
-    value: String,
+    value: Value,
     from: String,
 }
 
@@ -43,8 +70,43 @@ pub struct Config {
 /// `key = value` of a line, or the `[section]` it starts, or neither.
 enum Line {
     Section(String),
-    Pair(String, String),
+    Pair(String, Value),
     Nothing,
+}
+
+/// The text in quotes that `s` starts with, and what follows it. None if it starts with something else.
+fn parse_text(s: &str) -> Result<Option<(String, &str)>, String> {
+    const OPEN: &str = "the closing quote is missing";
+    if let Some(text) = s.strip_prefix('\'') {
+        return text.split_once('\'').map(|(v, rest)| Some((v.to_string(), rest))).ok_or(OPEN.into());
+    }
+    let Some(text) = s.strip_prefix('"') else { return Ok(None) };
+    let (mut out, mut chars) = (String::new(), text.chars());
+    loop {
+        match chars.next().ok_or(OPEN)? {
+            '"' => return Ok(Some((out, chars.as_str()))),
+            '\\' => out.push(chars.next().filter(|c| matches!(c, '"' | '\\')).ok_or("only \\\" and \\\\ can follow a backslash; '...' takes text as it is")?),
+            c => out.push(c),
+        }
+    }
+}
+
+/// The list after its `[`, and what follows it.
+fn parse_list(s: &str) -> Result<(Vec<String>, &str), String> {
+    let (mut out, mut s) = (Vec::new(), s.trim_start());
+    loop {
+        if let Some(rest) = s.strip_prefix(']') {
+            return Ok((out, rest));
+        }
+        let (text, rest) = parse_text(s)?.ok_or("a list is written [\"a\", \"b\"], on one line")?;
+        out.push(text);
+        s = rest.trim_start();
+        match s.strip_prefix(',') {
+            Some(rest) => s = rest.trim_start(),
+            None if s.starts_with(']') => {}
+            None => return Err("a list is written [\"a\", \"b\"], on one line".into()),
+        }
+    }
 }
 
 fn parse_line(line: &str) -> Result<Line, String> {
@@ -59,24 +121,17 @@ fn parse_line(line: &str) -> Result<Line, String> {
     }
     let (key, value) = line.split_once('=').ok_or("expected key = value")?;
     let value = value.trim_start();
-    let (value, rest) = if let Some(text) = value.strip_prefix('\'') {
-        text.split_once('\'').map(|(v, rest)| (v.to_string(), rest)).ok_or("the closing quote is missing")?
-    } else if let Some(text) = value.strip_prefix('"') {
-        let (mut out, mut chars) = (String::new(), text.chars());
-        loop {
-            match chars.next().ok_or("the closing quote is missing")? {
-                '"' => break,
-                '\\' => out.push(chars.next().filter(|c| matches!(c, '"' | '\\')).ok_or("only \\\" and \\\\ can follow a backslash; '...' takes text as it is")?),
-                c => out.push(c),
-            }
-        }
-        (out, chars.as_str())
+    let (value, rest) = if let Some((text, rest)) = parse_text(value)? {
+        (Value::One(text), rest)
+    } else if let Some(list) = value.strip_prefix('[') {
+        let (list, rest) = parse_list(list)?;
+        (Value::List(list), rest)
     } else {
         let end = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
         if end == 0 {
-            return Err("a value is a \"text\" or a whole number".into());
+            return Err("a value is a \"text\", a whole number or a list of texts".into());
         }
-        (value[..end].into(), &value[end..])
+        (Value::One(value[..end].into()), &value[end..])
     };
     if !only_comment(rest) {
         return Err("unexpected text after the value".into());
@@ -86,21 +141,58 @@ fn parse_line(line: &str) -> Result<Line, String> {
 
 /// Whether the value is a path, relative to the file.
 fn is_path(key: &str) -> bool {
-    PATHS.contains(&key) || key.starts_with("layers.")
+    key == STATE || key.starts_with("layers.")
+}
+
+/// `python` or `acme/python`.
+fn check_project_name(name: &str) -> Result<(), String> {
+    let (owner, own) = name.split_once('/').map_or((None, name), |(a, b)| (Some(a), b));
+    owner.map_or(Ok(()), check_name).and_then(|_| check_name(own)).map_err(|e| format!("the project's name is written python or acme/python: {e}"))
+}
+
+fn check_version(key: &str, v: &str) -> Result<(), String> {
+    let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && (p == "0" || !p.starts_with('0')) && p.parse::<u32>().is_ok();
+    if v.split('.').count() == 3 && v.split('.').all(number) { Ok(()) } else { Err(format!("{key} is three numbers, such as \"0.1.0\"")) }
+}
+
+/// Paths in the guest, written in one way only, so that they can be compared.
+fn check_data(paths: &[String]) -> Result<(), String> {
+    for (i, p) in paths.iter().enumerate() {
+        let parts = p.strip_prefix('/').ok_or(format!("{DATA}: {p:?} does not start with /"))?;
+        if parts.split('/').any(|c| matches!(c, "" | "." | "..")) || p.chars().any(char::is_control) {
+            return Err(format!("{DATA}: {p:?} must be a directory below /, without . or .. and no / at its end"));
+        }
+        if let Some(o) = paths[..i].iter().find(|o| Path::new(p).starts_with(o) || Path::new(o).starts_with(p)) {
+            return Err(format!("{DATA}: {p:?} and {o:?} overlap"));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a key there is not, or a value it cannot have.
-fn check(key: &str, value: &str) -> Result<(), String> {
+fn check(key: &str, value: &Value) -> Result<(), String> {
+    let value = match value {
+        Value::List(paths) if key == DATA => return check_data(paths),
+        Value::One(_) if key == DATA => return Err(format!("{DATA} is a list, such as [\"/home\"]")),
+        Value::List(_) => return Err(format!("{key} is one value, not a list")),
+        Value::One(v) => v,
+    };
     if let Some(name) = key.strip_prefix("build.").filter(|_| BUILD.contains(&key)) {
         return Settings::default().set(name, value);
     }
-    if let Some(name) = key.strip_prefix("layers.") {
-        check_name(name)?;
-    } else if !PATHS.contains(&key) {
-        return Err(format!("unknown setting {key:?}: there are {} and layers.NAME", [&PATHS[..], &BUILD[..]].concat().join(", ")));
+    match key {
+        "project.name" => return check_project_name(value),
+        "project.version" | "project.kernel" => return check_version(key, value),
+        "release.layer" => return if BASES.contains(&value.as_str()) { Ok(()) } else { check_name(value) },
+        STATE => {}
+        "kernels" | "store" => return Err(format!("there is no setting {key:?} any more: `state` in [project] is the folder with the kernel, and with the layers in `store`")),
+        _ => match key.strip_prefix("layers.") {
+            Some(name) => check_name(name)?,
+            None => return Err(format!("unknown setting {key:?}: there are {} and layers.NAME", [&PROJECT[..], &BUILD[..]].concat().join(", "))),
+        },
     }
     if value.is_empty() || value.chars().any(char::is_control) {
-        return Err(format!("{key} is the path of a {}", if PATHS.contains(&key) { "directory" } else { "recipe" }));
+        return Err(format!("{key} is the path of a {}", if key == STATE { "directory" } else { "recipe" }));
     }
     if value.contains("://") {
         return Err(format!("{key} is a path on this computer, not an address"));
@@ -108,23 +200,38 @@ fn check(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse(text: &str, file: &Path) -> Result<Vec<Found>, String> {
+/// What the user's file cannot say, because it differs between projects.
+fn check_file(key: &str, user: bool) -> Result<(), String> {
+    if user && !BUILD.contains(&key) { Err(format!("{key} belongs in a project's {PROJECT_FILE}")) } else { Ok(()) }
+}
+
+fn parse(text: &str, file: &Path, user: bool) -> Result<Vec<Found>, String> {
     let (mut section, mut out) = (String::new(), Vec::<Found>::new());
+    let mut released = None;
     for (i, line) in text.lines().enumerate() {
         let bad = |e: String| format!("{}:{}: {e}", file.display(), i + 1);
         match parse_line(line).map_err(bad)? {
             Line::Section(name) => section = name + ".",
             Line::Pair(key, value) => {
                 let key = section.clone() + &key;
-                check(&key, &value).map_err(bad)?;
+                check(&key, &value).and_then(|_| check_file(&key, user)).map_err(bad)?;
                 if out.iter().any(|f| f.key == key) {
                     return Err(bad(format!("{key} is set twice")));
                 }
-                let value = if is_path(&key) { file.parent().unwrap_or(Path::new("")).join(value).display().to_string() } else { value };
+                let value = match value {
+                    Value::One(v) if is_path(&key) => Value::One(file.parent().unwrap_or(Path::new("")).join(v).display().to_string()),
+                    v => v,
+                };
+                if key == "release.layer" {
+                    released = Some((i + 1, value.to_string()));
+                }
                 out.push(Found { key, value, from: file.display().to_string() });
             }
             Line::Nothing => {}
         }
+    }
+    if let Some((line, name)) = released.filter(|(_, n)| !BASES.contains(&n.as_str()) && !out.iter().any(|f| f.key == format!("layers.{n}"))) {
+        return Err(format!("{}:{line}: release.layer is {name:?}, which is not in [layers]", file.display()));
     }
     Ok(out)
 }
@@ -132,7 +239,7 @@ fn parse(text: &str, file: &Path) -> Result<Vec<Found>, String> {
 /// `text` with `key` set to `value`, everything else as it was.
 fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
     let (section, name) = key.split_once('.').unwrap_or(("", key));
-    let value = if is_path(key) { format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")) } else { value.into() };
+    let value = if BUILD.contains(&key) { value.into() } else { format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")) };
     let new = format!("{name} = {value}");
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
     // After the last setting of the section, if the key is not there yet.
@@ -167,18 +274,9 @@ fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
     Ok(lines.join("\n") + "\n")
 }
 
-/// Subimago's own repository, if this is in it.
-fn repository() -> Option<PathBuf> {
-    std::env::current_dir().ok()?.ancestors().find(|d| d.join("scripts/build-layer.sh").is_file() && d.join("crates/cli/Cargo.toml").is_file()).map(PathBuf::from)
-}
-
 /// Where the kernel and the layers are, if nothing says so.
-fn default_kernels() -> PathBuf {
-    match (repository(), std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())) {
-        (Some(d), _) => d.join("image/cache/linux"),
-        (None, Some(home)) => home.join(".subimago"),
-        (None, None) => ".subimago".into(),
-    }
+fn default_state() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).map_or(".subimago".into(), |home| home.join(".subimago"))
 }
 
 fn project_file() -> Option<PathBuf> {
@@ -193,16 +291,16 @@ fn user_file() -> Option<PathBuf> {
 impl Config {
     pub fn load() -> Result<Self, String> {
         let mut found = Vec::new();
-        for (key, name) in PATHS.iter().zip(["SUBIMAGO_KERNELS", "SUBIMAGO_STORE"]) {
-            if let Some(value) = std::env::var_os(name).filter(|v| !v.is_empty()) {
-                let value = value.into_string().map_err(|_| format!("{name} is not UTF-8"))?;
-                check(key, &value).map_err(|e| format!("{name}: {e}"))?;
-                found.push(Found { key: key.to_string(), value, from: name.into() });
-            }
+        const NAME: &str = "SUBIMAGO_STATE";
+        if let Some(value) = std::env::var_os(NAME).filter(|v| !v.is_empty()) {
+            let value = Value::One(value.into_string().map_err(|_| format!("{NAME} is not UTF-8"))?);
+            check(STATE, &value).map_err(|e| format!("{NAME}: {e}"))?;
+            found.push(Found { key: STATE.into(), value, from: NAME.into() });
         }
-        for file in [project_file(), user_file()].into_iter().flatten() {
+        for (file, user) in [(project_file(), false), (user_file(), true)] {
+            let Some(file) = file else { continue };
             match std::fs::read_to_string(&file) {
-                Ok(text) => found.extend(parse(&text, &file)?),
+                Ok(text) => found.extend(parse(&text, &file, user)?),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("{}: {e}", file.display())),
             }
@@ -214,19 +312,15 @@ impl Config {
         self.found.iter().find(|f| f.key == key)
     }
 
-    pub fn kernels(&self) -> PathBuf {
-        self.get("kernels").map_or_else(default_kernels, |f| f.value.clone().into())
-    }
-
-    /// The store, given where the kernel is.
-    pub fn store(&self, kernels: &Path) -> PathBuf {
-        self.get("store").map_or_else(|| kernels.join("store"), |f| f.value.clone().into())
+    /// The folder with the kernel and the store.
+    pub fn state(&self) -> PathBuf {
+        self.get(STATE).map_or_else(default_state, |f| f.value.to_string().into())
     }
 
     pub fn build(&self) -> Settings {
         let mut s = Settings::default();
         for (name, f) in BUILD.iter().filter_map(|key| Some((&key[6..], self.get(key)?))) {
-            s.set(name, &f.value).expect("checked when it was read");
+            s.set(name, &f.value.to_string()).expect("checked when it was read");
         }
         s
     }
@@ -236,26 +330,25 @@ impl Config {
         let mut out: Vec<(String, PathBuf)> = Vec::new();
         for f in &self.found {
             if let Some(name) = f.key.strip_prefix("layers.").filter(|n| out.iter().all(|o| o.0 != *n)) {
-                out.push((name.into(), f.value.clone().into()));
+                out.push((name.into(), f.value.to_string().into()));
             }
         }
         out
     }
 
     pub fn show(&self) -> String {
-        let kernels = self.kernels();
-        let defaults = [kernels.display().to_string(), self.store(&kernels).display().to_string()];
         let mut out = String::new();
-        for (i, key) in PATHS.iter().chain(&BUILD).enumerate() {
+        for key in PROJECT.iter().chain(&BUILD) {
             let (value, from) = match self.get(key) {
-                Some(f) => (f.value.as_str(), f.from.as_str()),
-                None => (defaults.get(i).map_or("-", |s| s), "default"),
+                Some(f) => (f.value.to_string(), f.from.as_str()),
+                None if *key == STATE => (self.state().display().to_string(), "default"),
+                None => ("-".into(), "default"),
             };
-            out += &format!("{key:<14} {value}   ({from})\n");
+            out += &format!("{key:<15} {value}   ({from})\n");
         }
         for (name, recipe) in self.layers() {
             let key = format!("layers.{name}");
-            out += &format!("{key:<14} {}   ({})\n", recipe.display(), self.get(&key).map_or("", |f| &f.from));
+            out += &format!("{key:<15} {}   ({})\n", recipe.display(), self.get(&key).map_or("", |f| &f.from));
         }
         out
     }
@@ -263,7 +356,10 @@ impl Config {
 
 /// Set `key` in the project's file, or the user's, and return which file that is.
 pub fn set(key: &str, value: &str, user: bool) -> Result<PathBuf, String> {
-    check(key, value)?;
+    if key == DATA {
+        return Err(format!("{DATA} is a list: write it in {PROJECT_FILE}"));
+    }
+    check(key, &Value::One(value.into())).and_then(|_| check_file(key, user))?;
     let here = std::env::current_dir().map_err(|e| e.to_string())?;
     let file = if user { user_file().ok_or("there is no home directory")? } else { project_file().unwrap_or_else(|| here.join(PROJECT_FILE)) };
     let dir = file.parent().expect("a file is in a directory");
@@ -272,10 +368,11 @@ pub fn set(key: &str, value: &str, user: bool) -> Result<PathBuf, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("{}: {e}", file.display())),
     };
-    parse(&text, &file)?;
+    parse(&text, &file, user)?;
     // The path was typed relative to here, not to the file.
     let value = if is_path(key) && dir != here { here.join(value).display().to_string() } else { value.into() };
     let text = edit(&text, key, &value)?;
+    parse(&text, &file, user)?;
     std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, text)).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(file)
 }
@@ -285,21 +382,29 @@ mod tests {
     use super::*;
 
     fn values(text: &str) -> Vec<(String, String)> {
-        parse(text, Path::new("/p/subimago.toml")).unwrap().into_iter().map(|f| (f.key, f.value)).collect()
+        parse(text, Path::new("/p/subimago.toml"), false).unwrap().into_iter().map(|f| (f.key, f.value.to_string())).collect()
     }
 
     #[test]
     fn files_are_read_and_mistakes_named() {
-        let got = values("# mine\nkernels = \"a # b\" # why\nstore='/abs\\x'\n\n[build]\nmemory = 1024#x\n");
-        assert_eq!(got, [("kernels", "/p/a # b"), ("store", "/abs\\x"), ("build.memory", "1024")].map(|(a, b)| (a.to_string(), b.to_string())));
+        let got = values("# mine\n[project]\nname = 'acme/python'\nversion = \"1.20.3\"\nstate = \"a # b\" # why\n\n[build]\nmemory = 1024#x\n[layers]\nx='/abs\\x'\n");
+        assert_eq!(got, [("project.name", "acme/python"), ("project.version", "1.20.3"), (STATE, "/p/a # b"), ("build.memory", "1024"), ("layers.x", "/abs\\x")].map(|(a, b)| (a.to_string(), b.to_string())));
         for (bad, why) in [
             ("stor = \"x\"", "unknown setting"),
+            ("kernels = \"x\"", "`state` in [project]"),
             ("a", "key = value"),
-            ("kernels = x", "a value is"),
-            ("kernels = \"x", "closing quote"),
-            ("kernels = \"a\\n\"", "backslash"),
-            ("kernels = \"\"", "a directory"),
-            ("store = \"https://example.com\"", "on this computer"),
+            ("[project]\nstate = x", "a value is"),
+            ("[project]\nstate = \"x", "closing quote"),
+            ("[project]\nstate = \"a\\n\"", "backslash"),
+            ("[project]\nstate = \"\"", "a directory"),
+            ("[project]\nstate = \"https://example.com\"", "on this computer"),
+            ("[project]\nstate = [\"a\"]", "not a list"),
+            ("[project]\nname = \"a/b/c\"", "acme/python"),
+            ("[project]\nname = \"/python\"", "acme/python"),
+            ("[project]\nname = \"Acme/python\"", "acme/python"),
+            ("[project]\nversion = \"1.0\"", "three numbers"),
+            ("[project]\nversion = \"1.0.01\"", "three numbers"),
+            ("[project]\nkernel = \"v1.0.0\"", "three numbers"),
             ("[build]\ncores = 99", "1 to 16"),
             ("[build]\ncores = 1.5", "after the value"),
             ("[build]\ncores = 1\ncores = 2", "twice"),
@@ -307,30 +412,62 @@ mod tests {
             ("[layers]\nx = \"\"", "a recipe"),
             ("[build\ncores = 1", "[name]"),
         ] {
-            let e = parse(bad, Path::new("f.toml")).unwrap_err();
+            let e = parse(bad, Path::new("f.toml"), false).unwrap_err();
             assert!(e.contains(why) && e.starts_with(&format!("f.toml:{}: ", bad.lines().count().min(if why == "[name]" { 1 } else { 9 }))), "{bad:?}: {e}");
         }
     }
 
     #[test]
+    fn a_release_is_a_layer_of_the_project_and_what_belongs_to_its_user() {
+        let data = |list: &str| parse(&format!("[release]\ndata = {list}"), Path::new("f"), false).map(|f| f[0].value.clone());
+        assert_eq!(data("[ \"/workspace\" , '/home/a b', ] # mine"), Ok(Value::List(vec!["/workspace".into(), "/home/a b".into()])));
+        assert_eq!(data("[]"), Ok(Value::List(vec![])));
+        for (bad, why) in [
+            ("[\"/a\"", "on one line"),
+            ("[", "on one line"),
+            ("[\"/a\" \"/b\"]", "on one line"),
+            ("[1]", "on one line"),
+            ("[\"/a\"] x", "after the value"),
+            ("\"/a\"", "is a list"),
+            ("[\"home\"]", "start with /"),
+            ("[\"/\"]", "below /"),
+            ("[\"/a/\"]", "below /"),
+            ("[\"/a/../b\"]", "below /"),
+            ("[\"/home\", \"/home/me\"]", "overlap"),
+            ("[\"/a/b\", \"/a\"]", "overlap"),
+        ] {
+            let e = data(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        assert!(data("[\"/home\", \"/home2\"]").is_ok());
+        // The layers may come after it.
+        assert_eq!(values("[release]\nlayer = \"x\"\n[layers]\nx = \"r\"").len(), 2);
+        assert_eq!(values("[release]\nlayer = \"alpine\"").len(), 1);
+        let e = parse("[release]\nlayer = \"y\"\n[layers]\nx = \"r\"", Path::new("f"), false).unwrap_err();
+        assert!(e.starts_with("f:2: ") && e.contains("not in [layers]"), "{e}");
+    }
+
+    #[test]
     fn the_first_place_that_sets_something_wins() {
-        let c = Config { found: [parse("store = \"s\"\n[build]\ncores = 2", Path::new("/p/f")).unwrap(), parse("store = \"u\"\n[build]\ncores = 4\ndisk = 9", Path::new("/u/f")).unwrap()].concat() };
-        assert_eq!(c.store(Path::new("i")), Path::new("/p/s"));
+        let project = "[project]\nstate = \"s\"\n[build]\ncores = 2\n[layers]\nb = \"r/b\"\na = \"/a\"";
+        let c = Config { found: [parse(project, Path::new("/p/f"), false).unwrap(), parse("[build]\ncores = 4\ndisk = 9", Path::new("/u/f"), true).unwrap()].concat() };
+        assert_eq!(c.state(), Path::new("/p/s"));
         assert_eq!(c.build(), Settings { cores: Some(2), disk: Some(9), ..Default::default() });
-        let c = Config { found: parse("[layers]\nb = \"r/b\"\na = \"/a\"", Path::new("/p/f")).unwrap() };
         assert_eq!(c.layers(), [("b".to_string(), PathBuf::from("/p/r/b")), ("a".to_string(), PathBuf::from("/a"))]);
-        assert_eq!(Config::default().store(Path::new("i")), Path::new("i/store"));
+        for only_a_project in ["[project]\nname = \"x\"", "[project]\nstate = \"x\"", "[layers]\nx = \"r\"", "[release]\ndata = []"] {
+            assert!(parse(only_a_project, Path::new("/u/f"), true).unwrap_err().contains("belongs in a project's subimago.toml"));
+        }
     }
 
     #[test]
     fn setting_a_value_leaves_the_rest_alone() {
         let mut text = String::new();
-        for (key, value) in [("build.cores", "2"), ("store", "a \"b\" \\c"), ("build.memory", "512"), ("build.cores", "4"), ("kernels", "i")] {
+        for (key, value) in [("build.cores", "2"), (STATE, "a \"b\" \\c"), ("build.memory", "512"), ("build.cores", "4"), ("project.version", "0.1.0")] {
             text = edit(&text, key, value).unwrap();
         }
-        assert_eq!(text, "store = \"a \\\"b\\\" \\\\c\"\nkernels = \"i\"\n\n[build]\ncores = 4\nmemory = 512\n".replacen("\n\n", "\n", 1));
-        assert_eq!(values(&text)[0].1, "/p/a \"b\" \\c");
-        let kept = edit("# top\nstore = \"x\" # note\n\n[build] # how\ncores = 1\n", "build.disk", "7").unwrap();
-        assert_eq!(kept, "# top\nstore = \"x\" # note\n\n[build] # how\ncores = 1\ndisk = 7\n");
+        assert_eq!(text, "[build]\ncores = 4\nmemory = 512\n\n[project]\nstate = \"a \\\"b\\\" \\\\c\"\nversion = \"0.1.0\"\n");
+        assert_eq!(values(&text)[2].1, "/p/a \"b\" \\c");
+        let kept = edit("# top\n[release]\ndata = [\"/a\"] # note\n\n[build] # how\ncores = 1\n", "build.disk", "7").unwrap();
+        assert_eq!(kept, "# top\n[release]\ndata = [\"/a\"] # note\n\n[build] # how\ncores = 1\ndisk = 7\n");
     }
 }
