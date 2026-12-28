@@ -4,8 +4,11 @@
 //! server.toml                    the number of the folder's format, and a hash of the push token
 //! blobs/DIGEST                   kernels, initramfs, layers and their data, each once
 //! releases/acme/python/0.1.0     a release (`subimago_store::release`); `dev` is next to it
+//! removed/acme/python/0.0.9      a release that was removed, so that its version is not used again
 //! incoming/                      files on their way; emptied when the server starts
 //! ```
+//!
+//! A file in `blobs` was last written, or part of a release that was replaced or removed, at the time it was modified: `prune` goes by that.
 //!
 //! Anyone may read:
 //! - `GET /releases`: the names, each with its versions, the newest first, and whether there is a `dev`
@@ -37,8 +40,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc,
     },
+    time::{Duration, SystemTime},
 };
 use subimago_store::{
     release::{check_release_name, check_version, number, Release, DEV, MAX_TEXT},
@@ -53,11 +57,11 @@ const MAX_LIST: usize = 16 << 20;
 const MAX_UPLOAD: usize = 64 << 20;
 const SETTINGS: &str = "server.toml";
 const FORMAT: &str = "1";
+/// What no release uses stays this long: a push may be under way, or an app still loading what was replaced or removed.
+const SPARED: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct Releases {
     dir: PathBuf,
-    /// Held while a release is put in its place: what it is compared with must not change meanwhile.
-    pushing: Mutex<()>,
     files: AtomicU64,
 }
 
@@ -86,10 +90,18 @@ pub fn init(dir: &Path) -> Result<String, String> {
     if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{} has other files in it: give an empty or a new folder", dir.display()));
     }
-    for sub in ["blobs", "releases", "incoming"] {
+    for sub in ["blobs", "releases", "removed", "incoming"] {
         at(dir, fs::create_dir_all(dir.join(sub)))?;
     }
     new_token(dir)
+}
+
+/// What `Releases::prune` deleted, or would, and what it left although no release uses it.
+#[derive(Default)]
+pub struct Pruned {
+    pub files: usize,
+    pub bytes: u64,
+    pub recent: usize,
 }
 
 /// Each name with its versions, the newest first, and whether there is a `dev`.
@@ -107,7 +119,7 @@ fn conflict(why: String) -> Refused {
 
 impl Releases {
     pub fn open(dir: PathBuf) -> Result<Self, String> {
-        let r = Self { dir, pushing: Mutex::default(), files: AtomicU64::default() };
+        let r = Self { dir, files: AtomicU64::default() };
         r.setting("format")?;
         Ok(r)
     }
@@ -139,6 +151,12 @@ impl Releases {
             return Err(format!("{} was made by another version of subimago-server", self.dir.display()));
         }
         Ok(found)
+    }
+
+    /// Held while releases or what they use change, by this program or another one with the same folder, until it is dropped.
+    fn alone(&self) -> Result<File, String> {
+        let dir = self.dir.join("releases");
+        at(&dir, File::open(&dir).and_then(|f| f.lock().map(|_| f)))
     }
 
     /// Remove what earlier uploads did not finish.
@@ -179,7 +197,7 @@ impl Releases {
     }
 
     pub fn names(&self) -> Result<Names, String> {
-        let inside = |dir: &Path| -> Result<Vec<String>, String> { Ok(at(dir, fs::read_dir(dir))?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect()) };
+        let inside = |dir: &Path| -> Result<Vec<String>, String> { at(dir, fs::read_dir(dir).and_then(|d| d.filter_map(|e| e.map(|e| e.file_name().into_string().ok()).transpose()).collect())) };
         let (root, mut out) = (self.dir.join("releases"), Names::new());
         for owner in inside(&root)? {
             for own in inside(&root.join(&owner))? {
@@ -203,6 +221,106 @@ impl Releases {
         Ok(self.names()?.remove(name).and_then(|(versions, _)| versions.into_iter().next()))
     }
 
+    fn was_removed(&self, name: &str, version: &str) -> bool {
+        self.dir.join("removed").join(name).join(version).exists()
+    }
+
+    /// The release that was at `name` last, also if it was removed.
+    fn last(&self, name: &str) -> Result<Option<Release>, String> {
+        let file = match self.newest(name)? {
+            Some(v) => self.dir.join("releases").join(name).join(v),
+            None => {
+                let dir = self.dir.join("removed").join(name);
+                let all = match fs::read_dir(&dir) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                    d => at(&dir, d.and_then(|d| d.collect::<Result<Vec<_>, _>>()))?,
+                };
+                let newest = all.iter().filter_map(|e| Some((number(e.file_name().to_str()?)?, e.path()))).max();
+                let Some((_, file)) = newest else { return Ok(None) };
+                file
+            }
+        };
+        Release::decode(&at(&file, fs::read_to_string(&file))?).map(Some)
+    }
+
+    /// Whether `remove` can remove it, and if not why.
+    pub fn removable(&self, name: &str, version: &str) -> Result<(), String> {
+        check_release_name(name)?;
+        if version != DEV {
+            check_version("a version", version)?;
+        }
+        match self.text(name, version)? {
+            Some(_) => Ok(()),
+            None if self.was_removed(name, version) => Err(format!("{name}@{version} was removed already")),
+            None => Err(format!("there is no {name}@{version} here: see `subimago-server list`")),
+        }
+    }
+
+    /// Withdraw a release. What only it used is for `prune`, later.
+    pub fn remove(&self, name: &str, version: &str) -> Result<(), String> {
+        let _alone = self.alone()?;
+        self.removable(name, version)?;
+        self.spare(&self.text(name, version)?.unwrap_or_default())?;
+        let (dir, gone) = (self.dir.join("releases").join(name), self.dir.join("removed").join(name));
+        let file = dir.join(version);
+        let synced = |d: &Path| at(d, File::open(d).and_then(|f| f.sync_all()));
+        if version == DEV {
+            at(&file, fs::remove_file(&file))?;
+        } else {
+            at(&gone, fs::create_dir_all(&gone))?;
+            at(&file, fs::rename(&file, gone.join(version)))?;
+            synced(&gone)?;
+        }
+        synced(&dir)
+    }
+
+    /// Have `prune` leave the files of a release for a while: it is about to go, and an app may be loading it.
+    fn spare(&self, text: &str) -> Result<(), String> {
+        // Nobody is loading a damaged one.
+        let Ok(all) = Release::decode(text).and_then(|r| r.blobs(&self.blobs())) else { return Ok(()) };
+        for path in all.keys().map(|d| self.blob(d)) {
+            match File::open(&path).and_then(|f| f.set_modified(SystemTime::now())) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return at(&path, Err(e)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete the files that no release uses, or only count them. If a release cannot be read, what it uses is not known, and nothing
+    /// is deleted.
+    pub fn prune(&self, delete: bool) -> Result<Pruned, String> {
+        let _alone = self.alone()?;
+        let mut used = HashSet::new();
+        for (name, (versions, dev)) in self.names()? {
+            for v in versions.iter().map(String::as_str).chain(dev.then_some(DEV)) {
+                let text = self.text(&name, v)?.ok_or_else(|| format!("{name}@{v} has just gone: try again"))?;
+                let all = Release::decode(&text).and_then(|r| r.blobs(&self.blobs()));
+                used.extend(all.map_err(|e| format!("nothing was deleted, because {name}@{v} is damaged: {e}. Push it again, or remove it"))?.into_keys());
+            }
+        }
+        let (dir, now, mut out) = (self.dir.join("blobs"), SystemTime::now(), Pruned::default());
+        for entry in at(&dir, fs::read_dir(&dir))? {
+            let entry = at(&dir, entry)?;
+            // Whatever else is there is not ours.
+            if entry.file_name().to_str().and_then(parse_hex).is_none_or(|d| used.contains(&d)) {
+                continue;
+            }
+            let path = entry.path();
+            let (len, modified) = at(&path, entry.metadata().and_then(|m| Ok((m.len(), m.modified()?))))?;
+            if now.duration_since(modified).is_ok_and(|age| age >= SPARED) {
+                if delete {
+                    at(&path, fs::remove_file(&path))?;
+                }
+                out.files += 1;
+                out.bytes += len;
+            } else {
+                out.recent += 1;
+            }
+        }
+        Ok(out)
+    }
+
     /// The text of a release. The name and the version must have been checked: they become a path.
     fn text(&self, name: &str, version: &str) -> Result<Option<String>, String> {
         let file = self.dir.join("releases").join(name).join(version);
@@ -224,7 +342,8 @@ impl Releases {
                 None => return Err(none(format!("there is no release {name} here"))),
             },
         };
-        self.text(name, &version).map_err(internal)?.ok_or_else(|| none(format!("there is no {name}@{version} here")))
+        let why = || if self.was_removed(name, &version) { format!("{name}@{version} was removed") } else { format!("there is no {name}@{version} here") };
+        self.text(name, &version).map_err(internal)?.ok_or_else(|| none(why()))
     }
 
     /// A release and the bytes of all it is made of, for `subimago-server list`.
@@ -246,17 +365,21 @@ impl Releases {
         if (r.name.as_str(), r.version.as_str()) != (name, version) {
             return Err(bad(format!("this is {}@{}, not {name}@{version}", r.name, r.version)));
         }
-        let _one = self.pushing.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = self.alone().map_err(internal)?;
+        if self.was_removed(name, version) {
+            return Err(conflict(format!("{name}@{version} was removed from this server, and a version is not used again: raise `version` in subimago.toml")));
+        }
         let before = self.text(name, version).map_err(internal)?;
         if before.as_deref() != Some(text) {
             if before.is_some() && version != DEV {
                 return Err(conflict(format!("{name}@{version} is here already with other contents, and a version never changes: raise `version` in subimago.toml")));
             }
-            if let Some(newest) = self.newest(name).map_err(internal)?.filter(|_| version != DEV) {
-                if number(version) < number(&newest) {
+            if let Some(last) = if version == DEV { None } else { self.last(name).map_err(internal)? } {
+                let newest = &last.version;
+                // One that was removed does not count: it may have been a mistake.
+                if !self.was_removed(name, newest) && number(version) < number(newest) {
                     return Err(conflict(format!("{name} is at {newest} already: raise `version` in subimago.toml above that")));
                 }
-                let last = Release::decode(&self.text(name, &newest).map_err(internal)?.unwrap_or_default()).map_err(internal)?;
                 if last.data != r.data {
                     let list = |d: &[String]| if d.is_empty() { "none".into() } else { d.join(", ") };
                     return Err(conflict(format!("`data` was {} in {newest} and is {} now. It is where the files of {name}'s users are, so it cannot change: use another name", list(&last.data), list(&r.data))));
@@ -286,6 +409,7 @@ impl Releases {
         let synced = |d: &Path| at(d, File::open(d).and_then(|f| f.sync_all()));
         let put = || {
             synced(&self.dir.join("blobs"))?;
+            self.spare(before.as_deref().unwrap_or_default())?;
             at(&dir, fs::create_dir_all(&dir))?;
             self.write(&dir.join(version), text.as_bytes())?;
             synced(&dir.join(version))?;

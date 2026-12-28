@@ -1,3 +1,4 @@
+use std::io::{stdin, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 use subimago_server::{releases, router, Apps, Config, Policy, Relay, Releases};
@@ -9,6 +10,9 @@ usage:
   subimago-server init                make the server's folder, and print the token for pushing, once
   subimago-server serve [OPTIONS]     run the server
   subimago-server list                the releases here
+  subimago-server remove NAME@VERSION [--yes]
+                                      withdraw a release: apps cannot get it any more, and its version is not used again
+  subimago-server prune [--dry-run]   delete the files that no release has used for a day
   subimago-server token               make another push token; the one before stops working at once
   subimago-server --version
 
@@ -44,7 +48,7 @@ fn main() {
     match command.as_str() {
         "--version" | "-V" | "version" => return println!("subimago-server {}", env!("CARGO_PKG_VERSION")),
         "-h" | "--help" | "help" => return println!("{USAGE}"),
-        "init" | "serve" | "list" | "token" => {}
+        "init" | "serve" | "list" | "remove" | "prune" | "token" => {}
         "" => die(USAGE),
         c => die(&format!("there is no command {c:?}\n\n{USAGE}")),
     }
@@ -54,8 +58,17 @@ fn main() {
         data = Some(if i < args.len() { args.remove(i).into() } else { die("--data needs a value") });
     }
     let data = data.unwrap_or_else(default_data);
-    if command != "serve" && !args.is_empty() {
-        die(&format!("unknown option {}\n\n{USAGE}", args[0]));
+    let flag = match command.as_str() {
+        "remove" => "--yes",
+        "prune" => "--dry-run",
+        _ => "",
+    };
+    let before = args.len();
+    args.retain(|a| flag.is_empty() || a != flag);
+    let flag = args.len() < before;
+    let which = if command == "remove" && !args.is_empty() { args.remove(0) } else { String::new() };
+    if command != "serve" && !args.is_empty() || which.starts_with('-') {
+        die(&format!("unknown option {}\n\n{USAGE}", args.first().unwrap_or(&which)));
     }
     // The token alone goes to stdout, for a script to keep.
     let show = |token: String| {
@@ -72,6 +85,12 @@ fn main() {
     match command.as_str() {
         "token" => show(releases.new_token().unwrap_or_else(|e| die(&e))),
         "list" => list(&releases).unwrap_or_else(|e| die(&e)),
+        "remove" => remove(&releases, &which, flag).unwrap_or_else(|e| die(&e)),
+        "prune" => {
+            let p = releases.prune(!flag).unwrap_or_else(|e| die(&e));
+            let kept = if p.recent > 0 { format!("; {} kept, because they came or were in use less than a day ago", p.recent) } else { String::new() };
+            println!("{}{} unused files, {}{kept}", if flag { "" } else { "removed " }, p.files, size(p.bytes));
+        }
         _ => serve(releases, args),
     }
 }
@@ -89,6 +108,26 @@ fn list(r: &Releases) -> Result<(), String> {
     }
     let note = if names.is_empty() { "no releases yet: `subimago push` in a project sends one" } else { "what releases share is there once" };
     eprintln!("{} on this computer ({note})", size(r.used()?));
+    Ok(())
+}
+
+fn remove(r: &Releases, which: &str, yes: bool) -> Result<(), String> {
+    let (name, version) = which.split_once('@').ok_or("say which version to remove, such as acme/python@0.1.0")?;
+    r.removable(name, version)?;
+    if !yes {
+        if !stdin().is_terminal() {
+            return Err("nobody is here to ask: --yes removes it without".into());
+        }
+        let again = if version == "dev" { "" } else { ", and this version cannot be pushed again" };
+        eprintln!("Remove {which}? Apps cannot get it any more{again}. [y/N]");
+        let mut answer = String::new();
+        stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            return Err("nothing was removed".into());
+        }
+    }
+    r.remove(name, version)?;
+    println!("removed {which}. `subimago-server prune` frees what only it used, from tomorrow on");
     Ok(())
 }
 

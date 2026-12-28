@@ -87,10 +87,30 @@ In `~/.local/share/subimago-server`, or what `--data` or `SUBIMAGO_SERVER_DATA` 
 server.toml                       the format of this folder, and a hash of the push token
 blobs/                            kernels, layers and their data, each once however many releases use it
 releases/acme/python/0.1.0        a small text file that says what the release is made of
+removed/acme/python/0.0.9         a release that was removed, so that its version is not used again
 incoming/                         files on their way
 ```
 
 There is no database: a copy of the folder is a backup. Back up `releases` before `blobs`, so that the copy has all that its releases need.
 
-**Releases cannot be removed yet**, so the folder only grows, also with each `push --dev`. If a file on the disk is damaged, apps notice and refuse it; pushing the
+If a file on the disk is damaged, apps notice and refuse it; pushing the
 same version again repairs it.
+
+## Make room
+
+```sh
+subimago-server remove acme/python@0.1.0    # asks first; --yes does not
+subimago-server prune --dry-run             # what the next one would delete
+subimago-server prune
+```
+
+`remove` withdraws a release at once: apps cannot get it any more, but a browser that kept a copy still has that. **Its version cannot be pushed
+again**, not even with the same contents. If it was the newest, apps get the one before it. `@dev` can be removed too, and pushed again.
+
+`prune` deletes the files that no release uses: those of removed releases, of a `@dev` that was replaced, and of pushes that did not finish. It leaves what
+came or was still in use less than a day ago, because a push may be under way or an app still loading. If a release is damaged it
+deletes nothing, and says which one.
+
+Both are only for who has the server's folder: the push token does not allow them. Run them as the user that the server runs as, for example
+`sudo -u subimago subimago-server prune --data /var/lib/subimago-server`. The server can go on running. **It does not prune by itself**: if you use `push --dev` a lot, run
+`prune` once a day, for example with cron.

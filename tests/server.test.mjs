@@ -2,7 +2,7 @@
 // is in tests/relay-e2e.test.mjs; the command line's side is in tests/push.test.mjs. Needs `cargo build -p subimago-server`.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { makeRelease, pack, push, pushTo, putRelease, runServer, sha, startServer } from './start-server.mjs';
 
@@ -91,6 +91,80 @@ test('pushing again repairs what was damaged on the server', async () => {
     assert.deepEqual(await text(pushTo(server, 'POST', 'blobs', pack([r.files.get(d)]))), [200, '']);
     assert.deepEqual(await text(putRelease(server, r)), [200, 'it was there already']);
   }
+});
+
+test('a removed release is gone for apps, and its version is not used again', async () => {
+  const name = 'acme/gone', v = (version, more) => makeRelease({ name, version, data: ['/home'], ...more });
+  const remove = (which, ...more) => { const r = runServer('remove', which, ...more, '--data', server.data); return [r.status, (r.stdout + r.stderr).trim()]; };
+  const removed = (which) => { const [status, said] = remove(which, '--yes'); assert.equal(status, 0, said); assert.ok(said.startsWith(`removed ${which}.`)); };
+  for (const x of ['0.1.0', '0.2.0', '99.0.0', 'dev']) await push(server, v(x));
+  for (const [args, why] of [[[`${name}@99.0.0`], /--yes/], [[name, '--yes'], /which version/], [[`${name}@0.3.0`, '--yes'], /there is no/], [['../x@dev', '--yes'], /name/], [[`${name}@../dev`, '--yes'], /version/], [[`${name}@dev`, '--force'], /unknown option --force/], [['--yess'], /unknown option --yess/]]) {
+    const [status, said] = remove(...args);
+    assert.deepEqual([status, why.test(said)], [2, true], said);
+  }
+  assert.deepEqual((await (await get('releases')).json()).find((r) => r.name === name), { name, versions: ['99.0.0', '0.2.0', '0.1.0'], dev: true });
+
+  // A mistake is taken back, and the versions go on from the one before.
+  removed(`${name}@99.0.0`);
+  assert.match(await (await get(`releases/${name}`)).text(), /version 0\.2\.0/);
+  assert.deepEqual(await text(get(`releases/${name}/99.0.0`)), [404, `${name}@99.0.0 was removed`]);
+  assert.match(remove(`${name}@99.0.0`, '--yes')[1], /removed already/);
+  for (const r of [v('99.0.0'), v('99.0.0', { kernel: 'another' })]) await assert.rejects(push(server, r), /409 .*not used again/);
+  await push(server, v('0.3.0'));
+
+  removed(`${name}@dev`);
+  await push(server, v('dev'));
+  // Also when all are gone, the folders of the users' files are what they were.
+  for (const x of ['0.1.0', '0.2.0', '0.3.0', 'dev']) removed(`${name}@${x}`);
+  assert.equal((await (await get('releases')).json()).some((r) => r.name === name), false);
+  assert.equal((await get(`releases/${name}`)).status, 404);
+  await assert.rejects(push(server, v('1.0.0', { data: [] })), /cannot change/);
+  await push(server, v('1.0.0'));
+});
+
+test('prune deletes what no release has used for a day, and nothing if one is damaged', async () => {
+  const own = await startServer();
+  try {
+    const at = (d) => `${own.data}/blobs/${d}`, has = (t) => existsSync(at(sha(t)));
+    const older = (hours) => { const t = Date.now() / 1000 - hours * 3600; for (const f of readdirSync(`${own.data}/blobs`)) utimesSync(at(f), t, t); };
+    const prune = (...args) => { const r = runServer('prune', ...args, '--data', own.data); return r.status ? r.stderr : r.stdout.trim(); };
+    const make = (version, only) => makeRelease({ version, layers: [['F a 644 0 0 0 {shared}', `F b 644 0 0 0 {${only}}`]] });
+    const one = await push(own, make('0.1.0', 'only in one')), two = await push(own, make('0.2.0', 'only in two'));
+    await push(own, make('dev', 'the first dev'));
+    await pushTo(own, 'POST', 'blobs', pack(['never finished']));
+    writeFileSync(`${own.data}/blobs/README`, 'not ours');
+    older(23);
+    assert.match(prune(), /^removed 0 unused files, 0 kB; 1 kept/);
+    older(25);
+    assert.match(prune('--dry-run'), /^1 unused files, 1 kB$/);
+    assert.ok(has('never finished'));
+    assert.match(prune(), /^removed 1 unused files, 1 kB$/);
+    assert.ok(!has('never finished') && has('the first dev') && existsSync(`${own.data}/blobs/README`));
+
+    // What was in use until just now stays, however old: an app may be loading it.
+    await push(own, make('dev', 'the second dev'));
+    assert.equal(runServer('remove', 'acme/python@0.1.0', '--yes', '--data', own.data).status, 0);
+    assert.match(prune(), /^removed 0 unused files, 0 kB; 4 kept/, 'two layers and what only they had');
+    older(25);
+
+    // It cannot know what a damaged release uses.
+    const layer = readFileSync(at(two.layers[0]));
+    writeFileSync(at(two.layers[0]), 'x');
+    assert.match(prune(), /nothing was deleted, because acme\/python@0\.2\.0 is damaged/);
+    writeFileSync(`${own.data}/releases/acme/python/0.3.0`, 'x');
+    writeFileSync(at(two.layers[0]), layer);
+    assert.match(prune(), /nothing was deleted, because acme\/python@0\.3\.0 is damaged/);
+    assert.ok(has('only in one'));
+    assert.equal(runServer('remove', 'acme/python@0.3.0', '--yes', '--data', own.data).status, 0, 'a damaged one can be removed');
+
+    assert.match(prune(), /^removed 4 unused files/);
+    assert.deepEqual([has('only in one'), has('the first dev'), has('only in two'), has('the second dev'), has('shared')], [false, false, true, true, true]);
+    for (const [d, b] of two.files) assert.ok(readFileSync(at(d)).equals(b));
+    assert.equal(prune(), 'removed 0 unused files, 0 kB');
+    // What it deleted can be pushed again.
+    assert.equal((await putRelease(own, { ...one, version: '0.4.0', text: one.text.replace('0.1.0', '0.4.0') })).status, 424);
+    await push(own, make('0.4.0', 'only in one'));
+  } finally { await own.stop(); }
 });
 
 test('only who has the token can push, never a web page, and a new token ends the old one', async () => {

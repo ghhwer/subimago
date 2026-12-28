@@ -52,7 +52,8 @@ subimago push
 `push` sends only what the server does not have yet. Until all of it has arrived and was checked, nobody sees anything, so if it is
 interrupted, run it again.
 
-**A version never changes.** For the next release raise `version`: the server refuses one that is not higher than the newest.
+**A version never changes.** For the next release raise `version`: the server refuses one that is not higher than the newest. A release that should not have
+been can be [removed](SERVER.md#make-room) by whoever runs the server; its version is not used again.
 
 ## Try unfinished work in an app
 
