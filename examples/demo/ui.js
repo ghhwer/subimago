@@ -1,8 +1,6 @@
-// What the layer panels share. All text from layers is untrusted and is only ever inserted with textContent.
+// What the panels share. All text from the server and the machine is untrusted and is only ever inserted with textContent.
 
-const PALETTE = ['#8b949e', '#58a6ff', '#3fb950', '#d29922', '#bc8cff', '#f778ba', '#39c5cf', '#ff9b6b'];
-export const colorOf = (i) => PALETTE[i % PALETTE.length] ?? '#30363d';
-export const short = (d) => d.slice(0, 12);
+export const fmtBytes = (n) => (n < 1024 ? `${n} B` : n < 1 << 20 ? `${(n / 1024).toFixed(1)} KiB` : n < 1 << 30 ? `${(n / (1 << 20)).toFixed(1)} MiB` : `${(n / (1 << 30)).toFixed(2)} GiB`);
 
 export const CSS = `
 :host { display: flex; flex-direction: column; min-height: 0; background: #161b22; color: #e6edf3; font: 13px/1.4 system-ui, sans-serif; }
@@ -14,11 +12,7 @@ nav button[aria-selected=true] { color: #e6edf3; border-color: #58a6ff; }
 nav { justify-content: center; }
 section { flex: 1; min-height: 0; overflow: auto; padding: 1rem; }
 .card { border: 1px solid #30363d; border-left: 4px solid var(--c); border-radius: 6px; padding: .5rem .6rem; margin-bottom: .5rem; background: #0e1116; }
-.children { margin-left: .5rem; padding-left: .7rem; border-left: 2px solid #30363d; }
 .card.current { border-color: #3fb950; }
-.card.bad { border-color: #f85149; background: #1b1113; }
-.card.base { border-style: double; border-width: 3px 3px 3px 5px; }
-.lock { color: #58a6ff; border-color: #1f6feb; }
 button.danger:hover:not(:disabled) { border-color: #f85149; color: #ff7b72; }
 .row { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
 .grow { flex: 1; }
@@ -34,21 +28,11 @@ input { min-width: 0; }
 table { width: 100%; border-collapse: collapse; }
 td { padding: .15rem .3rem; white-space: nowrap; } tr.item:hover { background: #1f242c; cursor: pointer; }
 td.name { width: 100%; max-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.crumbs span { cursor: pointer; color: #58a6ff; } .crumbs span:hover { text-decoration: underline; }
 pre { margin: .4rem 0 0; padding: .5rem; background: #0e1116; border: 1px solid #30363d; border-radius: 6px; max-height: 14rem; overflow: auto; white-space: pre-wrap; word-break: break-all; font: 12px ui-monospace, monospace; }
 .dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; background: var(--c); margin-right: .3rem; }
 .A { color: #3fb950; } .M { color: #d29922; } .D { color: #ff7b72; text-decoration: line-through; }
 h4 { margin: .8rem 0 .3rem; font-size: 12px; color: #8b949e; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
 `;
-
-/** Nest `card(layer)` elements by dependency. */
-export const nest = (layers, children, card) => layers.map((l) => [card(l), children.has(l.digest) && h('div', { class: 'children' }, nest(children.get(l.digest), children, card))]);
-
-/** Says which values a layer needs before it can boot. */
-export const needs = (params) => params?.length > 0 && h('span', { class: 'chip warn', title: 'files in this layer are completed with these values when a machine boots' }, `needs ${params.join(', ')}`);
-
-/** What the server calls a layer. */
-export const named = (layer) => layer?.names?.length > 0 && h('b', { class: 'name' }, layer.names.join(', '));
 
 export function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);

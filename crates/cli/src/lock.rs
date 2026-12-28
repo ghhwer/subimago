@@ -3,7 +3,8 @@
 //!
 //! The layers built here are not in it: the same recipe makes a layer with another digest each time.
 
-use crate::config::{self, Value};
+use subimago_store::release::check_version;
+use subimago_store::toml::{pairs, Value};
 use std::path::Path;
 use subimago_machine::vfs::parse_hex;
 
@@ -33,12 +34,12 @@ impl Lock {
 
     fn parse(text: &str, file: &Path) -> Result<Self, String> {
         let mut found = [const { None }; KEYS.len()];
-        for (line, key, value) in config::pairs(text, file)? {
+        for (line, key, value) in pairs(text, file)? {
             let bad = |e: String| format!("{}:{line}: {e}", file.display());
             let i = KEYS.iter().position(|k| *k == key).ok_or_else(|| bad(format!("unknown {key:?}, perhaps of a newer Subimago")))?;
             let Value::One(value) = value else { return Err(bad(format!("{key} is one value, not a list"))) };
             if i == 0 {
-                config::check_version(&key, &value).map_err(bad)?;
+                check_version(&key, &value).map_err(bad)?;
             } else if parse_hex(&value).is_none() {
                 return Err(bad(format!("{key} is not a SHA-256")));
             }

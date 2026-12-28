@@ -63,8 +63,8 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 - `sdk/index.js` is the public API. `examples/demo` imports that and nothing else of `sdk/`, and `sdk/` imports nothing of it;
   there is a test. If the page needs something that is not there, add it to the SDK.
 - No URL in `sdk/` may be relative to the page: use `import.meta.url` or an option. The worker's own base is `/sdk/`.
-- The layers and the network come from another address than the page (`subimago-server`). What it sends needs CORS, and an address
-  in a reply is relative to the server.
+- Releases and the network come from another address than the page (`subimago-server`). What it sends needs CORS.
+- Layers, stacks and kernels are not in the public API: an app names a release. Don't bring them back for the demo's sake.
 - The emulator module has no imports. Keep it that way; there is a test.
 - The same Rust builds for wasm32 and wasm64. Every integer crossing to JS is 64-bit
   (`sm_jit_ld` and `sm_jit_st` take a `u32` size, but only compiled code calls them).
@@ -79,7 +79,11 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 - Layer manifests and chunks are untrusted input: verify digests and validate before
   use.
 - The guest has no network unless a transport is explicitly provided.
-- `subimago-server` only reads the store. Whoever may read layers may not, for that alone, use the network (`Apps` in `crates/server/src/lib.rs`).
+- Only releases leave a project, by `subimago push`. `subimago-server` never opens a project's folder, and the command line never opens the
+  server's: they share `crates/store/src/release.rs` and talk over HTTP. `sdk/remote.js` reads the same format: `tests/release.txt` is the example that both
+  sides' tests read. Another format needs another number in its first line.
+- Whoever may read releases may not, for that alone, use the network (`Apps` in `crates/server/src/lib.rs`) or push (`only_with_token` in
+  `crates/server/src/releases.rs`). A pushed release is untrusted: the server checks all of it before anyone sees it.
 
 ## Measuring speed
 

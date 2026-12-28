@@ -5,7 +5,7 @@ From nothing to a Linux machine with a layer of your own. You need Linux or macO
 
 ```mermaid
 flowchart LR
-  install["Install"] --> init["subimago init"] --> run["subimago run alpine"] --> build["subimago build"] --> own["Run your layer"]
+  install["Install"] --> init["subimago init"] --> run["subimago run alpine"] --> build["subimago build"] --> own["Run your layer"] --> push["subimago push"]
 ```
 
 ## 1. Install
@@ -97,18 +97,41 @@ subimago layer remove hello-python
 `layer list` shows this project's layers. All of this stays on your computer. What a recipe can do is in the
 [README](../README.md#building-layers-from-a-recipe), and `subimago help` lists every command.
 
-## 6. See it in a web app
+## 6. Release it to a web app
 
-A web app runs machines with the [SDK](../README.md#the-sdk), and needs a `subimago-server` for the layers and the network. The installer
-brings the server if you ask for it:
+So far everything stayed on your computer. A web app gets its machines from a server, which is **another program**, `subimago-server`. It can run anywhere;
+here it runs in a second terminal:
 
 ```sh
 curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh -s -- --server
-subimago-server            # in the project's folder
+subimago-server init       # prints a token: copy it
+subimago-server serve
 ```
 
-It listens on http://127.0.0.1:8787 and gives web apps what is in the project's `.subimago`, your own layers too. [Services](SERVICES.md#in-a-web-app) says who
-can use it, and what to think of before others can reach it.
+Back in the project, say in `subimago.toml` what you release. Give it a name with a slash, and add the layer:
+
+```toml
+[project]
+name = "acme/greeter"        # was: my-app
+
+[layers]
+hello-python = "hello.recipe"
+
+[release]
+layer = "hello-python"
+```
+
+(Leave the other lines as they are.) Then send it:
+
+```sh
+subimago remote set http://127.0.0.1:8787
+export SUBIMAGO_PUSH_TOKEN=...     # the token from above
+subimago build                     # you removed the layer in step 5
+subimago push
+```
+
+An app with the [SDK](../README.md#the-sdk) now boots `acme/greeter`, and knows nothing of layers or recipes. More about both sides:
+[Make a release](RELEASES.md) and [Run a server](SERVER.md).
 
 The SDK is not in the downloads yet. To see the demo app with your browser, clone the repository and run `make serve`
 ([from source](../README.md#the-page-from-source)).

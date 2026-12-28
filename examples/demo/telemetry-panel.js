@@ -14,7 +14,7 @@ const TIME = [
 const MEM = [
   ['ram', 'guest RAM', '#338ced'],
   ['cache', 'block cache', '#e76624'],
-  ['store', 'layer data', '#00a888'],
+  ['store', 'release files', '#00a888'],
   ['rest', 'everything else', '#d28e05'],
 ];
 
@@ -60,7 +60,7 @@ class Telemetry extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: 'open' });
-    this.stackBytes = 0; // file data in the running layer stack, set by the page
+    this.releaseBytes = 0; // file data of the running release, set by the page
     this.reset();
   }
 
@@ -333,11 +333,11 @@ class Telemetry extends HTMLElement {
       el('td', { textContent: r.sent || r.received ? `${r.state} · ↑${bytes(r.sent)} ↓${bytes(r.received)}` : r.state }))));
 
     const f = s.fetches;
-    const stack = this.stackBytes;
+    const whole = this.releaseBytes;
     u.disk(t.p9Requests
-      ? `${count(f.chunks)} chunks, ${bytes(f.bytes)} downloaded${stack ? ` of ${bytes(stack)} in the layer stack` : ''}; ${f.ahead ? `${count(f.ahead)} of them before they were needed` : ''}${f.ahead && f.chunks > f.ahead ? ', the others' : ''}${f.chunks > (f.ahead ?? 0) ? ` ${(f.ms / (f.chunks - (f.ahead ?? 0))).toFixed(0)} ms each` : ''} · guest waited ${count(t.p9Waits)} times · ${count(t.storeBlobs)} blobs held`
+      ? `${count(f.chunks)} chunks, ${bytes(f.bytes)} downloaded${whole ? ` of ${bytes(whole)} in the release` : ''}; ${f.ahead ? `${count(f.ahead)} of them before they were needed` : ''}${f.ahead && f.chunks > f.ahead ? ', the others' : ''}${f.chunks > (f.ahead ?? 0) ? ` ${(f.ms / (f.chunks - (f.ahead ?? 0))).toFixed(0)} ms each` : ''} · guest waited ${count(t.p9Waits)} times · ${count(t.storeBlobs)} blobs held`
       : 'No layered filesystem activity: the guest has not mounted it yet.');
-    u.streamed({ got: stack ? Math.min(f.bytes, stack) : 0, left: stack ? Math.max(0, stack - f.bytes) : 0 });
+    u.streamed({ got: whole ? Math.min(f.bytes, whole) : 0, left: whole ? Math.max(0, whole - f.bytes) : 0 });
     u.recent.replaceChildren(...f.recent.map((r) => el('tr', {}, el('td', { textContent: r.digest }), el('td', { textContent: `${bytes(r.bytes)} · ${r.ms.toFixed(0)} ms` }))));
   }
 

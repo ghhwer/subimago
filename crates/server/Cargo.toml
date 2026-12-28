@@ -3,7 +3,7 @@ name = "subimago-server"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "What a web app needs from a server to run machines: the kernel, the layers and a network."
+description = "Keeps releases of Subimago and gives them to web apps, with a network for their machines."
 
 [dependencies]
 subimago-net = { path = "../net" }

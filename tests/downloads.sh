@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Use the downloads the way someone does who has nothing else: install, start a project, build a layer, run it, serve it.
+# Use the downloads the way someone does who has nothing else: install, start a project, build a layer, run it, release it to a server.
 # Everything goes into a new home, in a temporary folder. Usage: tests/downloads.sh [DIR], the folder with the downloads
 set -euo pipefail
 D="$(cd "${1:-$(dirname "$0")/../image/cache/downloads}" && pwd)"
@@ -7,7 +7,7 @@ T="$(mktemp -d)"
 SERVER=
 trap '[ -z "$SERVER" ] || kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
 export HOME="$T/home" PATH="$T/home/.local/bin:$PATH"
-unset SUBIMAGO_STATE SUBIMAGO_KERNELS SUBIMAGO_STORE SUBIMAGO_SERVER_TOKEN SUBIMAGO_BIN XDG_CONFIG_HOME XDG_CACHE_HOME
+unset SUBIMAGO_STATE SUBIMAGO_PUSH_TOKEN SUBIMAGO_SERVER_DATA SUBIMAGO_NETWORK_TOKEN XDG_DATA_HOME SUBIMAGO_BIN XDG_CONFIG_HOME XDG_CACHE_HOME
 mkdir -p "$HOME" "$T/project"
 cd "$T/project"
 
@@ -15,7 +15,7 @@ echo "== install"
 SUBIMAGO_DOWNLOADS="file://$D" sh "$D/install.sh"
 [ "$(command -v subimago)" = "$HOME/.local/bin/subimago" ]
 subimago --version
-[ ! -e "$HOME/.local/bin/subimago-server" ] # only for who asks
+[ ! -e "$HOME/.local/bin/subimago-server" ] # a program of its own
 
 echo "== start a project"
 for command in "run alpine" "build" "layer list" "config set build.cores 2" "sync"; do
@@ -67,20 +67,32 @@ echo "== another project has layers of its own"
 subimago init "$T/other" --name acme/other --from /nowhere
 (cd "$T/other" && subimago run alpine --until "userspace is up" --fast-forward </dev/null && if subimago layer show greeting; then exit 1; fi)
 
-echo "== the server for web apps"
-SUBIMAGO_DOWNLOADS="file://$D" sh -s -- --server < "$D/install.sh"
-[ "$(command -v subimago-server)" = "$HOME/.local/bin/subimago-server" ]
-subimago-server --listen 127.0.0.1:0 >"$T/server" 2>"$T/err" &
+echo "== a server, installed by itself, gets a release"
+SUBIMAGO_DOWNLOADS="file://$D" SUBIMAGO_BIN="$T/server-bin" sh -s -- --server < "$D/install.sh"
+[ "$(ls "$T/server-bin")" = subimago-server ]
+server="$T/server-bin/subimago-server"
+if "$server" serve 2>"$T/err"; then exit 1; fi
+grep "subimago-server init" "$T/err"
+SUBIMAGO_PUSH_TOKEN="$("$server" init)"
+export SUBIMAGO_PUSH_TOKEN
+[ -s "$HOME/.local/share/subimago-server/server.toml" ]
+"$server" serve --listen 127.0.0.1:0 >"$T/server" 2>"$T/err" &
 SERVER=$!
 for _ in $(seq 50); do ! grep -q "^subimago-server on" "$T/server" || break; sleep 0.1; done
 cat "$T/server" "$T/err"
-[ ! -s "$T/err" ] # it warns about what is missing
-url="$(sed -n 's/^subimago-server on \(.*\)\/ (layers and network)$/\1/p' "$T/server")"
-curl -fsS "$url/guest/Image" | cmp - ".subimago/Image"
-greeting="$(cat ".subimago/store/names/greeting.digest")"
-curl -fsS "$url/layers" >"$T/layers"
-grep -q "$greeting" "$T/layers"
+[ ! -s "$T/err" ]
+url="$(sed -n 's/^subimago-server on \(.*\)\/ (releases and network)$/\1/p' "$T/server")"
+sed -i.bak 's|^name = .*|name = "acme/greeter"|' subimago.toml
+printf '\n[layers]\ngreeting = "hello.recipe"\n\n[release]\nlayer = "greeting"\n' >> subimago.toml
+subimago remote set "$url"
+subimago push
+"$server" list | grep "^acme/greeter@0.1.0 "
+curl -fsS "$url/releases/acme/greeter" >"$T/release"
+greeting="$(cat .subimago/store/names/greeting.digest)"
+grep -x "layer $greeting" "$T/release"
+curl -fsS "$url/blob/$(sed -n 's/^kernel \(.*\) .*/\1/p' "$T/release")" | cmp - .subimago/Image
 curl -fsS "$url/blob/$greeting" | cmp - ".subimago/store/$greeting"
+if curl -fsS "$url/blob/$(cat .subimago/store/names/hello.digest)" -o /dev/null; then echo "a layer that was not released is there" >&2; exit 1; fi
 curl -fsS -X POST -H "Origin: http://localhost:3000" -o /dev/null "$url/relay/v1/session"
 if curl -fsS -X POST -H "Origin: https://app.example" -o /dev/null "$url/relay/v1/session"; then exit 1; fi
 kill "$SERVER"
@@ -92,9 +104,8 @@ cp "$D"/*.tar.gz "$D/install.sh" "$T/bad"
 for f in "$T"/bad/*.tar.gz; do echo x >> "$f"; done
 if SUBIMAGO_DOWNLOADS="file://$T/bad" SUBIMAGO_BIN="$T/none" sh "$T/bad/install.sh"; then exit 1; fi
 [ ! -e "$T/none/subimago" ]
-cp "$D"/subimago-[0-9]*.tar.gz "$T/bad" # only the server's is wrong now: nothing is installed either
 if SUBIMAGO_DOWNLOADS="file://$T/bad" SUBIMAGO_BIN="$T/none" sh "$T/bad/install.sh" --server; then exit 1; fi
-[ ! -e "$T/none/subimago" ]
+[ ! -e "$T/none/subimago-server" ]
 if SUBIMAGO_DOWNLOADS="file://$D" SUBIMAGO_BIN="$T/none" sh "$D/install.sh" --sever; then exit 1; fi
 [ ! -e "$T/none/subimago" ]
 rm -r "$HOME/.cache/subimago"

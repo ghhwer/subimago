@@ -1,5 +1,5 @@
 // The three builds of the emulator, and which one a machine gets. `make web` puts them next to this file.
-import { Subimago, hasMemory64 } from './emulator.js';
+import { hasMemory64 } from './emulator.js';
 
 const FILES = {
   'subimago.wasm': new URL('./subimago.wasm', import.meta.url),       // 32-bit memory, the fastest on one core
@@ -36,10 +36,4 @@ export async function pickBuild({ memoryMib = 256, cores = 1, wide = false, thre
     try { return await get('subimago64.wasm', 'asked'); } catch { why = 'not-built'; }
   }
   return get('subimago.wasm', why);
-}
-
-let loading = null;
-/** An instance without a machine, for checking layers. */
-export function validator() {
-  return loading ??= Subimago.load(FILES['subimago.wasm'].href).catch((e) => { loading = null; throw e; });
 }

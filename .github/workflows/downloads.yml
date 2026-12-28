@@ -180,7 +180,7 @@ jobs:
           subimago run alpine
           \`\`\`
 
-          For web apps, \`| sh -s -- --server\` in the first line also installs \`subimago-server\`.
+          The server for web apps is a program of its own: \`| sh -s -- --server\` in the first line installs \`subimago-server\` instead.
 
           The kernel and the bases contain software under the GPL and other licenses. Its complete source is in the file that ends in \`-source.tar\`.
           NOTES

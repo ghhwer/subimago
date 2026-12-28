@@ -1,0 +1,416 @@
+//! The releases that were pushed here, and the data they are made of, in a folder of the server's own:
+//!
+//! ```text
+//! server.toml                    the number of the folder's format, and a hash of the push token
+//! blobs/DIGEST                   kernels, initramfs, layers and their data, each once
+//! releases/acme/python/0.1.0     a release (`subimago_store::release`); `dev` is next to it
+//! incoming/                      files on their way; emptied when the server starts
+//! ```
+//!
+//! Anyone may read:
+//! - `GET /releases`: the names, each with its versions, the newest first, and whether there is a `dev`
+//! - `GET /releases/acme/python`, `GET /releases/acme/python/0.1.0`: a release; without a version the newest, never `dev`
+//! - `GET /blob/DIGEST`: a file
+//! - `POST /blobs/get`: a JSON list of digests; those files, each as its digest (32 bytes), its length (u32, little endian) and its
+//!   bytes, without what is not here or would make the reply larger than 16 MiB
+//!
+//! `subimago push` needs the token. Text goes both ways:
+//! - `POST /push/have`: digests, one to a line; those that are not here
+//! - `POST /push/blobs`: files, written as `/blobs/get` does
+//! - `PUT /push/releases/acme/python/0.1.0`: the release, last. Nobody sees anything of a push before this, and it is refused unless
+//!   everything it refers to is here and right
+
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path as Segments, Request, State},
+    http::{header, StatusCode},
+    middleware::{from_fn_with_state, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+    Json, Router,
+};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
+use subimago_store::{
+    release::{check_release_name, check_version, number, Release, DEV, MAX_TEXT},
+    toml::{pairs, Value},
+};
+use subimago_vfs::{hex, parse_hex, sha256::sha256, Digest, DirStore};
+
+const MAX_REPLY: usize = 16 << 20;
+/// A list of digests: about 250000 of them.
+const MAX_LIST: usize = 16 << 20;
+/// Files in one request. A kernel comes whole.
+const MAX_UPLOAD: usize = 64 << 20;
+const SETTINGS: &str = "server.toml";
+const FORMAT: &str = "1";
+
+pub struct Releases {
+    dir: PathBuf,
+    /// Held while a release is put in its place: what it is compared with must not change meanwhile.
+    pushing: Mutex<()>,
+    files: AtomicU64,
+}
+
+type Shared = Arc<Releases>;
+/// What a request is answered if it fails.
+type Refused = (StatusCode, String);
+
+fn at<T>(path: &Path, r: std::io::Result<T>) -> Result<T, String> {
+    r.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn new_token(dir: &Path) -> Result<String, String> {
+    let token = hex(&rand::random::<Digest>());
+    let (file, new) = (dir.join(SETTINGS), dir.join("server.toml.new"));
+    let text = format!("# Written by `subimago-server`.\nformat = {FORMAT}\n# The SHA-256 of what `subimago push` has to send. Without this line, nobody can push.\npush_token = \"{}\"\n", hex(&sha256(token.as_bytes())));
+    at(&new, fs::write(&new, text))?;
+    at(&file, fs::rename(&new, &file))?;
+    Ok(token)
+}
+
+/// Make the folder of a server. Returns the token for pushing, which is not kept.
+pub fn init(dir: &Path) -> Result<String, String> {
+    if dir.join(SETTINGS).exists() {
+        return Err(format!("{} is the folder of a server already. `subimago-server token` makes another push token", dir.display()));
+    }
+    if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!("{} has other files in it: give an empty or a new folder", dir.display()));
+    }
+    for sub in ["blobs", "releases", "incoming"] {
+        at(dir, fs::create_dir_all(dir.join(sub)))?;
+    }
+    new_token(dir)
+}
+
+/// Each name with its versions, the newest first, and whether there is a `dev`.
+type Names = BTreeMap<String, (Vec<String>, bool)>;
+
+fn internal(e: String) -> Refused {
+    // It may name a folder of this computer, which is nobody else's business.
+    eprintln!("subimago-server: {e}");
+    (StatusCode::INTERNAL_SERVER_ERROR, "the server cannot read or write its files".into())
+}
+
+fn conflict(why: String) -> Refused {
+    (StatusCode::CONFLICT, why)
+}
+
+impl Releases {
+    pub fn open(dir: PathBuf) -> Result<Self, String> {
+        let r = Self { dir, pushing: Mutex::default(), files: AtomicU64::default() };
+        r.setting("format")?;
+        Ok(r)
+    }
+
+    /// Another push token; the one before is of no use any more, also for a server that runs.
+    pub fn new_token(&self) -> Result<String, String> {
+        new_token(&self.dir)
+    }
+
+    fn setting(&self, name: &str) -> Result<Option<String>, String> {
+        let file = self.dir.join(SETTINGS);
+        let text = fs::read_to_string(&file).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => format!("{} is not the folder of a server: `subimago-server init` makes one", self.dir.display()),
+            _ => format!("{}: {e}", file.display()),
+        })?;
+        let (mut found, mut format) = (None, None);
+        for (line, key, value) in pairs(&text, &file)? {
+            let Value::One(value) = value else { return Err(format!("{}:{line}: {key} is one value, not a list", file.display())) };
+            match key.as_str() {
+                "format" => format = Some(value.clone()),
+                "push_token" => {}
+                _ => return Err(format!("{}:{line}: unknown setting {key:?}", file.display())),
+            }
+            if key == name {
+                found = Some(value);
+            }
+        }
+        if format.as_deref() != Some(FORMAT) {
+            return Err(format!("{} was made by another version of subimago-server", self.dir.display()));
+        }
+        Ok(found)
+    }
+
+    /// Remove what earlier uploads did not finish.
+    pub fn tidy(&self) {
+        for f in fs::read_dir(self.dir.join("incoming")).into_iter().flatten().flatten() {
+            let _ = fs::remove_file(f.path());
+        }
+    }
+
+    fn blobs(&self) -> DirStore {
+        DirStore(self.dir.join("blobs"))
+    }
+
+    fn blob(&self, d: &Digest) -> PathBuf {
+        self.dir.join("blobs").join(hex(d))
+    }
+
+    /// Write a file so that whoever reads it sees all of it or, before, what was there.
+    fn write(&self, to: &Path, data: &[u8]) -> Result<(), String> {
+        let new = self.dir.join("incoming").join(format!("{}-{}", std::process::id(), self.files.fetch_add(1, Ordering::Relaxed)));
+        let done = File::create(&new).and_then(|mut f| f.write_all(data)).and_then(|_| fs::rename(&new, to));
+        if done.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        at(to, done)
+    }
+
+    /// Whether a file is here, is what its name says, and is on the disk, not only on its way there. A damaged one is removed, so that
+    /// the next push sends it again.
+    fn sound(&self, d: &Digest) -> Result<bool, String> {
+        let path = self.blob(d);
+        match fs::read(&path) {
+            Ok(data) if sha256(&data) == *d => at(&path, File::open(&path).and_then(|f| f.sync_all())).map(|_| true),
+            Ok(_) => at(&path, fs::remove_file(&path)).map(|_| false),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => at(&path, Err(e)),
+        }
+    }
+
+    pub fn names(&self) -> Result<Names, String> {
+        let inside = |dir: &Path| -> Result<Vec<String>, String> { Ok(at(dir, fs::read_dir(dir))?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect()) };
+        let (root, mut out) = (self.dir.join("releases"), Names::new());
+        for owner in inside(&root)? {
+            for own in inside(&root.join(&owner))? {
+                let name = format!("{owner}/{own}");
+                if check_release_name(&name).is_err() {
+                    continue;
+                }
+                let all = inside(&root.join(&name))?;
+                let mut versions: Vec<_> = all.iter().filter(|v| number(v).is_some()).cloned().collect();
+                versions.sort_by_key(|v| std::cmp::Reverse(number(v)));
+                let dev = all.iter().any(|v| v == DEV);
+                if dev || !versions.is_empty() {
+                    out.insert(name, (versions, dev));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn newest(&self, name: &str) -> Result<Option<String>, String> {
+        Ok(self.names()?.remove(name).and_then(|(versions, _)| versions.into_iter().next()))
+    }
+
+    /// The text of a release. The name and the version must have been checked: they become a path.
+    fn text(&self, name: &str, version: &str) -> Result<Option<String>, String> {
+        let file = self.dir.join("releases").join(name).join(version);
+        match fs::read_to_string(&file) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => at(&file, Err(e)),
+        }
+    }
+
+    fn find(&self, name: &str, version: Option<&str>) -> Result<String, Refused> {
+        let none = |why: String| (StatusCode::NOT_FOUND, why);
+        check_release_name(name).and_then(|_| version.filter(|v| *v != DEV).map_or(Ok(()), |v| check_version("a version", v))).map_err(none)?;
+        let version = match version {
+            Some(v) => v.to_string(),
+            None => match self.newest(name).map_err(internal)? {
+                Some(v) => v,
+                None if self.text(name, DEV).map_err(internal)?.is_some() => return Err(none(format!("{name} has no version yet, only {name}@{DEV}"))),
+                None => return Err(none(format!("there is no release {name} here"))),
+            },
+        };
+        self.text(name, &version).map_err(internal)?.ok_or_else(|| none(format!("there is no {name}@{version} here")))
+    }
+
+    /// A release and the bytes of all it is made of, for `subimago-server list`.
+    pub fn size(&self, name: &str, version: &str) -> Result<u64, String> {
+        let text = self.text(name, version)?.ok_or("it has just gone")?;
+        Ok(Release::decode(&text)?.blobs(&self.blobs())?.values().sum())
+    }
+
+    /// The bytes of all files here, of releases and of pushes that did not finish.
+    pub fn used(&self) -> Result<u64, String> {
+        let dir = self.dir.join("blobs");
+        Ok(at(&dir, fs::read_dir(&dir))?.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+    }
+
+    /// Put a release in its place, or say why not.
+    fn accept(&self, name: &str, version: &str, text: &str) -> Result<&'static str, Refused> {
+        let bad = |e: String| (StatusCode::UNPROCESSABLE_ENTITY, e);
+        let r = Release::decode(text).map_err(bad)?;
+        if (r.name.as_str(), r.version.as_str()) != (name, version) {
+            return Err(bad(format!("this is {}@{}, not {name}@{version}", r.name, r.version)));
+        }
+        let _one = self.pushing.lock().unwrap_or_else(|e| e.into_inner());
+        let before = self.text(name, version).map_err(internal)?;
+        if before.as_deref() != Some(text) {
+            if before.is_some() && version != DEV {
+                return Err(conflict(format!("{name}@{version} is here already with other contents, and a version never changes: raise `version` in subimago.toml")));
+            }
+            if let Some(newest) = self.newest(name).map_err(internal)?.filter(|_| version != DEV) {
+                if number(version) < number(&newest) {
+                    return Err(conflict(format!("{name} is at {newest} already: raise `version` in subimago.toml above that")));
+                }
+                let last = Release::decode(&self.text(name, &newest).map_err(internal)?.unwrap_or_default()).map_err(internal)?;
+                if last.data != r.data {
+                    let list = |d: &[String]| if d.is_empty() { "none".into() } else { d.join(", ") };
+                    return Err(conflict(format!("`data` was {} in {newest} and is {} now. It is where the files of {name}'s users are, so it cannot change: use another name", list(&last.data), list(&r.data))));
+                }
+            }
+        }
+        // Also if it is here: pushing again repairs what was damaged.
+        // The one status that makes `subimago push` send files.
+        let gone = |n: usize| (StatusCode::FAILED_DEPENDENCY, format!("{n} of its files are not here, or were damaged: push it again"));
+        let lacking = |all: Vec<&Digest>| all.into_iter().try_fold(0, |n, d| Ok::<_, Refused>(n + usize::from(!self.sound(d).map_err(internal)?)));
+        match lacking(r.layers.iter().collect())? {
+            0 => {}
+            n => return Err(gone(n)),
+        }
+        let all = r.blobs(&self.blobs()).map_err(bad)?;
+        match lacking(all.keys().collect())? {
+            0 => {}
+            n => return Err(gone(n)),
+        }
+        if let Some((d, _)) = all.iter().find(|(d, len)| self.blob(d).metadata().map_or(true, |m| m.len() != **len)) {
+            return Err(bad(format!("{} has another length than the release or its layers say", &hex(d)[..12])));
+        }
+        if before.as_deref() == Some(text) {
+            return Ok("it was there already\n");
+        }
+        let dir = self.dir.join("releases").join(name);
+        let synced = |d: &Path| at(d, File::open(d).and_then(|f| f.sync_all()));
+        let put = || {
+            synced(&self.dir.join("blobs"))?;
+            at(&dir, fs::create_dir_all(&dir))?;
+            self.write(&dir.join(version), text.as_bytes())?;
+            synced(&dir.join(version))?;
+            synced(&dir)
+        };
+        put().map_err(internal)?;
+        Ok("pushed\n")
+    }
+
+    /// Take the files of an upload. Each is known by its digest, so a damaged one is found out here.
+    fn take(&self, mut body: &[u8]) -> Result<(), Refused> {
+        let bad = |why: &str| (StatusCode::BAD_REQUEST, why.to_string());
+        while !body.is_empty() {
+            let (head, rest) = body.split_at_checked(36).ok_or(bad("the upload ends too early"))?;
+            let d: Digest = head[..32].try_into().expect("32 bytes");
+            let len = u32::from_le_bytes(head[32..].try_into().expect("4 bytes")) as usize;
+            let (data, rest) = rest.split_at_checked(len).ok_or(bad("the upload ends too early"))?;
+            if sha256(data) != d {
+                return Err(bad("a file was damaged on its way"));
+            }
+            self.write(&self.blob(&d), data).map_err(internal)?;
+            body = rest;
+        }
+        Ok(())
+    }
+
+    fn many(&self, want: Vec<Digest>) -> Vec<u8> {
+        let (mut out, mut sent) = (Vec::new(), HashSet::new());
+        for d in want.into_iter().filter(|d| sent.insert(*d)) {
+            let path = self.blob(&d);
+            // Looked at first: a large file is not read only to be left out.
+            let Ok(md) = path.metadata() else { continue };
+            if !out.is_empty() && out.len() as u64 + 36 + md.len() > MAX_REPLY as u64 {
+                break;
+            }
+            let Ok(data) = fs::read(path) else { continue };
+            let Ok(len) = u32::try_from(data.len()) else { continue };
+            out.extend(d);
+            out.extend(len.to_le_bytes());
+            out.extend(data);
+        }
+        out
+    }
+}
+
+/// Reading files must not hold up the network of the machines.
+async fn aside<T: Send + 'static>(r: Shared, work: impl FnOnce(&Releases) -> Result<T, Refused> + Send + 'static) -> Result<T, Refused> {
+    tokio::task::spawn_blocking(move || work(&r)).await.map_err(|e| internal(e.to_string()))?
+}
+
+fn bytes(data: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response()
+}
+
+fn nothing() -> Refused {
+    (StatusCode::NOT_FOUND, "there is nothing here".into())
+}
+
+async fn names(State(r): State<Shared>) -> Result<Response, Refused> {
+    let all = aside(r, |r| r.names().map_err(internal)).await?;
+    Ok(Json(all.into_iter().map(|(name, (versions, dev))| json!({ "name": name, "versions": versions, "dev": dev })).collect::<Vec<_>>()).into_response())
+}
+
+async fn newest(State(r): State<Shared>, Segments((owner, own)): Segments<(String, String)>) -> Result<String, Refused> {
+    aside(r, move |r| r.find(&format!("{owner}/{own}"), None)).await
+}
+
+async fn release(State(r): State<Shared>, Segments((owner, own, version)): Segments<(String, String, String)>) -> Result<String, Refused> {
+    aside(r, move |r| r.find(&format!("{owner}/{own}"), Some(&version))).await
+}
+
+async fn blob(State(r): State<Shared>, Segments(digest): Segments<String>) -> Result<Response, Refused> {
+    let d = parse_hex(&digest).ok_or_else(nothing)?;
+    tokio::fs::read(r.blob(&d)).await.map(bytes).map_err(|_| nothing())
+}
+
+async fn blobs(State(r): State<Shared>, body: Bytes) -> Result<Response, Refused> {
+    let want = serde_json::from_slice::<Vec<String>>(&body).ok().and_then(|l| l.iter().map(|d| parse_hex(d)).collect::<Option<Vec<_>>>());
+    let want = want.ok_or((StatusCode::BAD_REQUEST, "the body must be a JSON list of digests".into()))?;
+    aside(r, move |r| Ok(bytes(r.many(want)))).await
+}
+
+async fn have(State(r): State<Shared>, body: String) -> Result<String, Refused> {
+    let want: Option<Vec<Digest>> = body.lines().map(parse_hex).collect();
+    let want = want.ok_or((StatusCode::BAD_REQUEST, "the body must be digests, one to a line".into()))?;
+    aside(r, move |r| Ok(want.iter().filter(|d| !r.blob(d).is_file()).map(|d| hex(d) + "\n").collect())).await
+}
+
+async fn upload(State(r): State<Shared>, body: Bytes) -> Result<(), Refused> {
+    aside(r, move |r| r.take(&body)).await
+}
+
+async fn accept(State(r): State<Shared>, Segments((owner, own, version)): Segments<(String, String, String)>, text: String) -> Result<&'static str, Refused> {
+    aside(r, move |r| r.accept(&format!("{owner}/{own}"), &version, &text)).await
+}
+
+/// Pushing takes the token, and is not for web pages.
+async fn only_with_token(State(r): State<Shared>, request: Request, next: Next) -> Response {
+    // Browsers send it with every request that can change something.
+    if request.headers().contains_key(header::ORIGIN) {
+        return (StatusCode::FORBIDDEN, "a web page cannot push").into_response();
+    }
+    let given = request.headers().get(header::AUTHORIZATION).and_then(|v| v.as_bytes().strip_prefix(b"Bearer ")).map(|t| hex(&sha256(t)));
+    // Read each time, so that a new token counts at once.
+    match aside(r, |r| r.setting("push_token").map_err(internal)).await {
+        Err(e) => e.into_response(),
+        Ok(None) => (StatusCode::FORBIDDEN, "this server takes no pushes: `subimago-server token` makes a token for them").into_response(),
+        Ok(token) if token == given => next.run(request).await,
+        Ok(_) => (StatusCode::UNAUTHORIZED, "the push token is missing or not the right one").into_response(),
+    }
+}
+
+pub fn router(releases: Releases) -> Router {
+    let releases = Arc::new(releases);
+    let push = Router::new()
+        .route("/have", post(have).layer(DefaultBodyLimit::max(MAX_LIST)))
+        .route("/blobs", post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD)))
+        .route("/releases/{owner}/{name}/{version}", put(accept).layer(DefaultBodyLimit::max(MAX_TEXT)))
+        .layer(from_fn_with_state(releases.clone(), only_with_token));
+    Router::new()
+        .route("/releases", get(names))
+        .route("/releases/{owner}/{name}", get(newest))
+        .route("/releases/{owner}/{name}/{version}", get(release))
+        .route("/blob/{digest}", get(blob))
+        .route("/blobs/get", post(blobs).layer(DefaultBodyLimit::max(MAX_LIST)))
+        .nest("/push", push)
+        .with_state(releases)
+}

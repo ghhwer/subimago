@@ -52,13 +52,13 @@ alias: ## Build the command line and print an alias for it. For this shell only:
 	@$(CARGO) build --release -p subimago-cli >&2
 	@echo "alias subimago='$(CURDIR)/target/release/subimago'"
 
-serve: ## The demo app at http://127.0.0.1:8000, with a subimago-server for its layers and network: builds what is missing first (PORT, SERVER_PORT, SERVER_ARGS)
+serve: ## The demo app at http://127.0.0.1:8000, with a subimago-server for its release and network: builds what is missing first (PORT, SERVER_PORT, SERVER_ARGS)
 	examples/demo/start.sh
 
-test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), SDK, layer explorer, subimago-server; the demo's test needs `npm i --no-save jsdom fake-indexeddb`, layered-root tests need `make layer`
-	$(CARGO) build -p subimago-server
+test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), SDK, subimago-server and pushing to it; the demo's test needs `npm i --no-save jsdom fake-indexeddb`, layered-root tests need `make layer`
+	$(CARGO) build -p subimago-server -p subimago-cli
 	$(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release
-	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/guest.test.mjs tests/sdk.test.mjs tests/layers.test.mjs tests/server.test.mjs tests/page.test.mjs
+	$(NODE) --test tests/web-wasm.test.mjs tests/programs.test.mjs tests/jit.test.mjs tests/guest.test.mjs tests/sdk.test.mjs tests/layers.test.mjs tests/server.test.mjs tests/push.test.mjs tests/page.test.mjs
 	@if $(WASM64); then WASM_TARGET=wasm64-unknown-unknown $(NODE) --test tests/web-wasm.test.mjs tests/jit.test.mjs tests/guest.test.mjs; else echo "note: skipped the wasm64 tests (needs the rust-src component)"; fi
 
 test-threads: ## Linux with a Worker per core on the shared-memory wasm build (needs rust-src and `make linux`)

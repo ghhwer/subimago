@@ -12,7 +12,7 @@ const servers = [];
 let echo, echoPort;
 
 async function startRelay(args) {
-  const s = await startServer('--kernels', '/nowhere', ...args);
+  const s = await startServer(...args);
   servers.push(s);
   return `${s.url}/relay`;
 }
@@ -72,7 +72,7 @@ test('policy: port allowlist', async () => {
 });
 
 test('auth: bearer token required', async () => {
-  const url = await startRelay(['--token', 's3cret']);
+  const url = await startRelay(['--network-token', 's3cret']);
   await assert.rejects(new RelayClient(url).connect(), /401/);
   await assert.rejects(new RelayClient(url, { token: 'wrong' }).connect(), /401/);
   await (await new RelayClient(url, { token: 's3cret' }).connect()).close();

@@ -1,14 +1,14 @@
-//! What a web app needs from a server to run machines in a browser: the kernel and the layers ([`packages`]), and a network
+//! What a web app needs from a server to run machines in a browser: the releases that were pushed to it ([`releases`]), and a network
 //! ([`relay`], under `/relay`). It serves no web app: that one comes from an address of its own, so every reply here may be read by
 //! other sites.
 //!
-//! Whoever may read the packages may not, for that alone, use the network: see [`Apps`].
+//! Whoever may read the releases may not, for that alone, use the network: see [`Apps`].
 
-pub mod packages;
 pub mod relay;
+pub mod releases;
 
-pub use packages::Packages;
 pub use relay::{Config, Relay};
+pub use releases::Releases;
 pub use subimago_net::policy::Policy;
 
 use axum::{
@@ -84,8 +84,8 @@ async fn only_apps(State(apps): State<Arc<Apps>>, r: Request, next: Next) -> Res
 }
 
 /// `network`: the relay and who may use it, or no network.
-pub fn router(packages: Packages, network: Option<(Arc<Relay>, Apps)>) -> Router {
-    let mut all = packages::router(packages);
+pub fn router(releases: Releases, network: Option<(Arc<Relay>, Apps)>) -> Router {
+    let mut all = releases::router(releases);
     if let Some((relay, apps)) = network {
         all = all.nest("/relay", relay::router(relay).layer(from_fn_with_state(Arc::new(apps), only_apps)));
     }

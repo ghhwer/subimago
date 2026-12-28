@@ -14,6 +14,7 @@ mod init;
 mod layer;
 mod lock;
 mod net;
+mod push;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,9 +27,9 @@ use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
-const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a project's folder. No server has to run, and nothing
-is sent to one. Only two things reach out: init and sync, which download, and a guest with a network: during a build (unless
---no-net), or with run --net.
+const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a project's folder. No server has to run. Only these
+reach out: init and sync, which download; push, which sends a release to a server; and a guest with a network: during a build
+(unless --no-net), or with run --net.
 
 usage:
   subimago init [DIR] [options]             start a project here or in DIR, with the kernel and the bases, alpine and hello:
@@ -39,13 +40,16 @@ usage:
   subimago build RECIPE [options]           make a layer from a recipe, and print its digest
   subimago build [NAME...] [options]        make the project's layers, or some and what they start from
   subimago layer COMMAND                    list, show, name and remove the project's layers: `subimago layer help`
+  subimago push [--dev]                     release the project's layer: send it, what it was made on and the kernel to the remote,
+                                            under the name and version in subimago.toml. Apps run releases, never layers
+  subimago remote set ADDRESS [--user]      the server that push sends to, a subimago-server: of the project, or of all
   subimago config show                      the settings, and where each is set
   subimago config set KEY VALUE [--user]    in the project's subimago.toml, or for all projects
   subimago --version
 
 A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
 
-run, build and layer:
+run, build, layer and push:
   --state DIR                               the folder with the kernel and the layers; default .subimago in the project,
                                             which git ignores and which can be deleted: it has your layers until you build again
 
@@ -75,16 +79,24 @@ build:
                                             the machine that builds; they win over the recipe's BUILD line
   --param NAME[=@FILE], --no-net
 
+push:
+  --dev                                     as NAME@dev, which the next push --dev replaces: to try unfinished work in an app
+  --remote ADDRESS                          another server, this time
+  The token that the server gave is taken from the environment variable SUBIMAGO_PUSH_TOKEN.
+
 A project is described in subimago.toml:
   [project]
   name = \"acme/python\"
   version = \"0.1.0\"
   [layers]
   python = \"recipes/python.recipe\"
-  tools = \"recipes/tools.recipe\"            which may say FROM python";
+  tools = \"recipes/tools.recipe\"            which may say FROM python
+  [release]
+  layer = \"tools\"                         what push releases, with all it was made on
+  data = [\"/home\"]                        what belongs to who uses it, now and in later versions";
 
 const LAYER_USAGE: &str = "The project's layers, on this computer. These commands read and change a folder here and nothing else: no server is asked or told.
-A page served from the same folder shows the same layers and names.
+Layers stay in the project. What others get is a release, which `subimago push` makes of one.
 
 usage:
   subimago layer list                       what is here
@@ -92,7 +104,7 @@ usage:
   subimago layer name LAYER NAME            give it a name to call it by
   subimago layer unname NAME                forget a name; the layer stays
   subimago layer remove LAYER...            delete layers from this computer, with the data nothing else uses
-  subimago layer prune [--dry-run]          delete what unfinished uploads from a page left (not while one is under way)
+  subimago layer prune [--dry-run]          delete what unfinished builds left (not while one is under way)
   subimago layer prune --builds             delete the steps that builds saved to go on from
   subimago layer build DIR [--exclude PATH]... [--template PATH]...
                                             make a layer from a directory
@@ -159,6 +171,8 @@ fn main() {
         Some("run") => {}
         Some("build") => return recipe_build(args),
         Some("layer") => return layer_command(args),
+        Some("push") => return push_command(args),
+        Some("remote") => return remote_command(args),
         Some("config") => return config_command(args),
         Some("init") => return init_command(args),
         Some("sync") => return sync_command(args),
@@ -430,7 +444,7 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
     let command = args.next().unwrap_or("help".into());
     match command.as_str() {
         "help" | "-h" | "--help" => return println!("{LAYER_USAGE}"),
-        "push" | "pull" | "publish" => die("layer commands work on this computer only; there is no command that exchanges layers with a server"),
+        "push" | "pull" | "publish" => die("layers stay in the project: `subimago push` releases one, with all it was made on"),
         _ => {}
     }
     let (mut state, mut given, mut flags) = (State::default(), Vec::new(), Vec::new());
@@ -568,6 +582,33 @@ fn sync_command(mut args: impl Iterator<Item = String>) {
         }
     }
     println!("{}", init::sync(from.as_deref(), force).unwrap_or_else(|e| die(&e)));
+}
+
+fn push_command(mut args: impl Iterator<Item = String>) {
+    let (mut state, mut dev, mut remote) = (State::default(), false, None);
+    while let Some(a) = args.next() {
+        let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
+        match a.as_str() {
+            "--state" => state.0 = Some(val().into()),
+            "--remote" => remote = Some(val()),
+            "--dev" => dev = true,
+            _ => unknown(&a),
+        }
+    }
+    let config = load_config();
+    if config.project().is_none() {
+        die(config::NO_PROJECT);
+    }
+    println!("{}", push::push(&config, &state.layers(), &state.dir(), dev, remote.as_deref()).unwrap_or_else(|e| die(&e)));
+}
+
+fn remote_command(args: impl Iterator<Item = String>) {
+    let args: Vec<_> = args.collect();
+    if args.first().is_none_or(|a| a != "set") {
+        die(USAGE);
+    }
+    // Only that server is told anything, and only by push.
+    config_command(["set".to_string(), "remote".into()].into_iter().chain(args.into_iter().skip(1)));
 }
 
 fn config_command(args: impl Iterator<Item = String>) {
