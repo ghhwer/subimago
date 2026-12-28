@@ -14,9 +14,6 @@ On Linux or macOS. It needs neither root nor the command line `subimago`:
 curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh -s -- --server
 ```
 
-> The first version is not out yet. Until then, build it in this repository: `cargo build --release -p subimago-server` makes
-> `target/release/subimago-server`.
-
 This one file is all that the server downloads. Kernels and layers arrive with the releases.
 
 ## Start it

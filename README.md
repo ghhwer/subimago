@@ -61,7 +61,7 @@ subimago init my-app && cd my-app    # a project, with the Linux kernel and the 
 subimago run alpine
 ```
 
-The first version is not out yet. Until then, [build it from source](docs/GETTING-STARTED.md#from-source).
+Or [build it from source](docs/GETTING-STARTED.md#from-source).
 
 | Page | Answers |
 |---|---|
@@ -216,7 +216,7 @@ subimago-server serve                               # for pages on this computer
 subimago-server serve --app https://app.example     # for a web app of yours
 ```
 
-Until the first version is out, build it in this repository with `cargo build --release -p subimago-server`.
+To build it yourself, run `cargo build --release -p subimago-server` in this repository.
 
 Any web app may read the releases; only the apps you name may use the network, and only who has the token may push. [Run a server](docs/SERVER.md) has the
 rest, also what to do before others can reach it.

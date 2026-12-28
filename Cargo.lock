@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "subimago-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "subimago-agent",
  "subimago-machine",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "subimago-server"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "axum",
  "rand",
