@@ -251,12 +251,13 @@ struct Guest<F: Fn(Vec<u8>) + Clone + Send + 'static> {
     streams: u32,
     /// Its agent has answered.
     met: bool,
+    began: Instant,
 }
 
 impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
     /// Run a slice of the guest and do its networking.
     fn step(&mut self) -> Result<(), String> {
-        let stop = self.m.run(2_000_000);
+        let stop = self.m.run_at(2_000_000, || self.began.elapsed().as_nanos() as u64 / 100);
         self.console.extend(self.m.take_output());
         self.console.drain(..self.console.len().saturating_sub(4096));
         self.sockets.run(&self.m.net_commands());
@@ -480,7 +481,7 @@ pub fn build(o: &Options) -> Result<Built, String> {
         let sockets = net::Host::new(true, move |frames| {
             let _ = tx.send(frames);
         });
-        let g = guest.insert(Guest { m, sockets, net: rx, console: Vec::new(), streams: 0, met: false });
+        let g = guest.insert(Guest { m, sockets, net: rx, console: Vec::new(), streams: 0, met: false, began: Instant::now() });
         eprintln!("subimago: booting ({memory} MiB of memory, {disk} MiB of disk, {cores} core{})", if cores == 1 { "" } else { "s" });
         g.command("true", Instant::now() + Duration::from_secs(300))?;
 

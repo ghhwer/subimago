@@ -5,11 +5,14 @@ import { Subimago } from './emulator.js';
 
 const STACK = 2 << 20;
 
+/** What the module reads the time with. All Workers of a page count from the same moment. */
+export const clock_ms = () => performance.timeOrigin + performance.now();
+
 /** Load the module on memory that core Workers can share. */
 export async function loadShared(wasm) {
   const module = await WebAssembly.compile(wasm);
   const memory = new WebAssembly.Memory({ initial: 256, maximum: 65536, shared: true }); // the maximum is the module's: 4 GiB
-  const sm = await Subimago.load(module, { env: { memory } });
+  const sm = await Subimago.load(module, { env: { memory, clock_ms } });
   sm.raw.__wasm_init_tls(tlsBlock(sm));
   return { sm, module, memory };
 }

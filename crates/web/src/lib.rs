@@ -222,6 +222,17 @@ pub extern "C" fn sm_skip_time(ticks: u64) {
     })
 }
 
+/// Have guest time follow the host's clock: call it with what that shows, in ticks of 10 MHz from any start, just before each `sm_run`
+/// (`ran` = 0) and just after it (1). Without these calls guest time goes by the instructions retired, the same in every run.
+#[no_mangle]
+pub extern "C" fn sm_host_time(ticks: u64, ran: u64) {
+    with(|st| {
+        if let Some(m) = st.machine.as_mut() {
+            if ran == 0 { m.before_run(ticks) } else { m.after_run(ticks) }
+        }
+    })
+}
+
 /// Retired instruction count (for MIPS readouts).
 #[no_mangle]
 pub extern "C" fn sm_instret() -> u64 {

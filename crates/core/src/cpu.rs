@@ -274,10 +274,10 @@ pub struct Cpu<B: Bus> {
     /// Per RAM page: 0 while no code was decoded from it, else a count that invalidations advance.
     pub(crate) page_gen: Vec<u32>,
     pub(crate) jit: crate::jit::Jit,
-    /// `time` ticks per this many instructions; 0: `h.time` is brought up to date by the embedder.
-    pub instr_per_tick: u64,
-    /// Reads the current time for an embedder with a real clock.
-    pub clock: Option<Box<dyn Fn() -> u64>>,
+    /// How many instructions 1024 ticks of `time` last.
+    pub pace: u64,
+    /// Reads the current time for an embedder with a real clock. It is given what the time would be by `pace`.
+    pub clock: Option<Box<dyn Fn(u64) -> u64>>,
 }
 
 pub(crate) fn slot_of(pa: u64) -> usize {
@@ -301,7 +301,7 @@ impl<B: Bus> Cpu<B> {
             blocks,
             page_gen: vec![0; len >> 12],
             jit: crate::jit::Jit::new(),
-            instr_per_tick: 10,
+            pace: 10 << 10,
             clock: None,
         }
     }
@@ -342,10 +342,8 @@ impl<B: Bus> Cpu<B> {
 
     /// Guest time (`cntvct`) right now.
     pub fn now(&self) -> u64 {
-        if let Some(c) = &self.clock {
-            return c();
-        }
-        self.h.time + (self.h.retired() - self.h.time_at) / self.instr_per_tick
+        let counted = self.h.time + ((self.h.retired() - self.h.time_at) << 10) / self.pace;
+        self.clock.as_ref().map_or(counted, |c| c(counted))
     }
 
     /// Say what time it is; it advances from here with the instructions retired.

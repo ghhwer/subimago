@@ -1,8 +1,9 @@
 // One core of a machine whose cores run at once: started by cores.js, ends when its parent Worker does.
 import { TAIL_CALLS } from './emulator.js';
+import { clock_ms } from './cores.js';
 
 onmessage = async ({ data: { module, memory, h, stack, tls, jit } }) => {
-  const x = (await WebAssembly.instantiate(module, { env: { memory } })).exports;
+  const x = (await WebAssembly.instantiate(module, { env: { memory, clock_ms } })).exports;
   x.__stack_pointer.value = stack;
   x.__wasm_init_tls(tls);
   if (x.sm_mt_core_new(BigInt(h)) !== 0n) throw new Error('there is no machine to join');

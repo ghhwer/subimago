@@ -197,8 +197,8 @@ the JavaScript API and the CLI.
 
 **Max MIPS** is for keeping many instances from starving each other and the page.
 It should limit how fast a machine runs, not change what it computes. Guest time
-is derived from instructions retired (with idle time supplied by the host), so a
-throttled guest would see its clock run slow unless the pacing accounts for it.
+follows the host's clock, so a throttled guest would find itself slow, not its
+clock. Only tests and `--fast-forward` count time in instructions retired.
 
 **Multi-core** is built in two forms (docs/SMP.md): cores that take turns on one host thread, which is deterministic and the
 default, and cores that run at once in processes or Workers. Lock-step testing relies on the first, so it stays.

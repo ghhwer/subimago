@@ -2,10 +2,14 @@
 // per core. The main thread is the device thread, as the page's emulator Worker would be.
 //
 //   make web-threads
-//   node scripts/threads-wasm.mjs [--cores 4] [--jit] [--script FILE]
+//   node scripts/threads-wasm.mjs [--cores 4] [--jit] [--script FILE] [--real-time]
+//
+// --real-time: wait while the guest sleeps, and say how long it was from one line `CLOCK seconds` to the next, here and there.
 import { Worker, isMainThread, workerData, parentPort } from 'node:worker_threads';
 import { readFileSync, writeSync } from 'node:fs';
-import { Subimago } from '../sdk/emulator.js';
+import { setTimeout as wait } from 'node:timers/promises';
+import { Subimago, TICKS_PER_MS } from '../sdk/emulator.js';
+import { clock_ms } from '../sdk/cores.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const WASM = process.env.THREADS_WASM ?? `${root}target/wasm-mt/wasm32-unknown-unknown/release/subimago_web.wasm`;
@@ -25,7 +29,7 @@ function setupThread(x, alloc, stack) {
 if (!isMainThread) {
   // ---- a core
   const { module, memory, h, stack, tls, jit, threshold } = workerData;
-  const inst = new WebAssembly.Instance(module, { env: { memory } });
+  const inst = new WebAssembly.Instance(module, { env: { memory, clock_ms } });
   const x = inst.exports;
   x.__stack_pointer.value = stack;
   x.__wasm_init_tls(tls);
@@ -68,14 +72,14 @@ if (!isMainThread) {
   // ---- the device thread
   const args = process.argv.slice(2);
   const opt = (k, d) => { const i = args.indexOf(`--${k}`); return i < 0 ? d : args[i + 1]; };
-  const cores = +opt('cores', 4), jit = args.includes('--jit'), script = opt('script', null), threshold = +opt('threshold', 0);
+  const cores = +opt('cores', 4), jit = args.includes('--jit'), script = opt('script', null), threshold = +opt('threshold', 0), realTime = args.includes('--real-time');
   const bytes = readFileSync(WASM);
   const module = await WebAssembly.compile(bytes);
   const memory = new WebAssembly.Memory({ initial: 256, maximum: 16384, shared: true });
-  const sm = await Subimago.load(bytes, { env: { memory } });
+  const sm = await Subimago.load(bytes, { env: { memory, clock_ms } });
   const alloc = (n) => sm.x.sm_alloc(n);
   setupThread(sm.raw, alloc, 0);
-  sm.create({ ramMib: 256, firmware: true, fastForward: true, cores });
+  sm.create({ ramMib: 256, firmware: true, fastForward: !realTime, cores });
   const kernel = readFileSync(`${GUEST}/Image`), initrd = readFileSync(`${GUEST}/initramfs.cpio.gz`);
   sm.bootLinux(kernel, initrd, 'console=ttyS0 quiet');
   const n = Number(sm.x.sm_mt_prepare());
@@ -94,21 +98,23 @@ if (!isMainThread) {
   // Drive the console.
   const dec = new TextDecoder();
   let out = '', sent = false, t0 = 0;
-  const began = performance.now();
+  const began = performance.now(), clocks = [];
   const ending = process.env.END ?? 'MARKE1';
   const cmds = script ? readFileSync(script, 'utf8') : 'cat /proc/cpuinfo | grep -c processor; echo MARKE$((1))\n';
   for (;;) {
     const r = sm.run(2_000_000);
     const o = dec.decode(sm.takeOutput(), { stream: true });
     if (o) { out += o; if (process.env.VERBOSE) process.stderr.write(o); }
+    if (realTime) for (const [, s] of [...out.matchAll(/^CLOCK ([\d.]+)\r?\n/gm)].slice(clocks.length)) clocks.push([performance.now() / 1000, Number(s)]);
     if (!sent && /userspace is up/.test(out)) { sent = true; console.error(`booted in ${((performance.now() - began) / 1000).toFixed(1)} s`); sm.pushInput(cmds); t0 = performance.now(); }
     if (sent && out.includes('MARKB1') && !t0b) var t0b = performance.now();
     if (sent && out.includes(ending)) break;
     if (r === 'exit' || r === 'reboot') break;
-    if (r === 'sleep') sm.skipTime(sm.sleepTicks);
+    if (r === 'sleep') { if (realTime) await wait(sm.sleepTicks / TICKS_PER_MS); else sm.skipTime(sm.sleepTicks); }
     if (performance.now() - began > 600_000) { console.error('timeout'); break; }
   }
   const end = performance.now();
+  clocks.slice(1).forEach(([here, there], i) => console.log(`took ${(here - clocks[i][0]).toFixed(2)} s here, ${(there - clocks[i][1]).toFixed(2)} s there`));
   console.log(out.split('\n').filter((l) => /^\d+\s*$|MARK|processor/.test(l.trim())).slice(-6).join('\n'));
   console.error(`cores=${cores} jit=${jit}: ${(((typeof t0b !== 'undefined' ? t0b : t0)) ? (end - (typeof t0b !== 'undefined' ? t0b : t0)) / 1000 : NaN).toFixed(2)} s from the script's start to its end; ${sm.instret / 1e6 | 0}M instr in total`);
   process.exit(0);

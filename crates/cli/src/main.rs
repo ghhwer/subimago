@@ -248,10 +248,12 @@ fn main() {
         let fs = Vfs::mount_with(store, base, layers, params, quota, Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
         m.attach_fs("root", fs);
     }
+    // The guest has no calendar of its own; certificates need a plausible date.
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     if networked {
-        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         m.attach_net(NetConfig { policy, seed: since.as_nanos() as u64, ..Default::default() });
-        // The guest has no clock of its own; certificates need a plausible date.
+    }
+    if networked || !fast_forward {
         cmdline += &format!(" subimago.epoch={}", since.as_secs());
     }
     // --fast-forward runs are meant to be reproducible, so they get no entropy (unless networked).
@@ -323,7 +325,8 @@ fn main() {
         }
     };
     let code = loop {
-        let stop = m.run(2_000_000);
+        // --fast-forward counts instructions instead, for the same run every time.
+        let stop = if fast_forward { m.run(2_000_000) } else { m.run_at(2_000_000, || started.elapsed().as_nanos() as u64 / 100) };
         let chunk = m.take_output();
         out.write_all(&chunk).and_then(|_| out.flush()).ok();
         if let Some(needle) = &until {

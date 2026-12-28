@@ -42,8 +42,8 @@ export class Machine {
     const net = network ? { relayUrl: absolute(network.url ?? `${url}relay`), token: network.token, allowPrivate: !!network.allowPrivate } : null;
     const machine = new Machine({
       type: 'start', wasm, threads: build.threads, kernel, initrd: initramfs, net, ramMib: memoryMib, cores, nojit: !jit,
-      // The guest has no clock of its own; certificates need a plausible date.
-      cmdline: cmdline + (net ? ` subimago.epoch=${Math.floor(Date.now() / 1000)}` : ''),
+      // The guest has no calendar of its own; certificates need a plausible date.
+      cmdline: `${cmdline} subimago.epoch=${Math.floor(Date.now() / 1000)}`,
       fs: {
         base: layers[0], layers: layers.slice(1), spaceMib,
         blobs: [...manifests, ...templates],

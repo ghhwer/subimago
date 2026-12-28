@@ -19,15 +19,11 @@ rm -rf "$L/rootfs" && mkdir -p "$L/rootfs"
 # Device nodes can't be created as a normal user; mkinitramfs.py adds the few we need.
 tar -C "$L/rootfs" -p --no-same-owner --exclude='./dev/*' -xzf "$L/$TARBALL"
 
-# Network setup, shared by both inits: nothing to do without a card. The host passes the
-# date on the command line because the machine has no clock of its own.
+# Network setup, shared by both inits: nothing to do without a card.
 cat > "$L/rootfs/sbin/subimago-net" <<'NET'
 #!/bin/sh
 /bin/busybox ip link set lo up
 [ -e /sys/class/net/eth0 ] || exit 0
-for w in $(/bin/busybox cat /proc/cmdline); do
-  case $w in subimago.epoch=*) /bin/busybox date -s "@${w#*=}" >/dev/null ;; esac
-done
 /bin/busybox ip link set eth0 up
 /bin/busybox udhcpc -i eth0 -q -n -t 3 -T 2 -s /sbin/subimago-dhcp >/dev/null 2>&1 || echo "subimago: no network lease"
 NET
@@ -52,6 +48,12 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=linux
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
 /bin/busybox mkdir -p /dev/pts
 /bin/busybox mount -t devpts -o ptmxmode=666 devpts /dev/pts
+# The machine has no calendar: the host says on the command line what the date was when it started.
+read -r args < /proc/cmdline
+read -r up _ < /proc/uptime
+for w in $args; do
+  case $w in subimago.epoch=*) /bin/busybox date -s "@$((${w#*=} + ${up%%.*}))" >/dev/null ;; esac
+done
 /sbin/subimago-net
 echo "subimago: userspace is up (busybox $(/bin/busybox | head -1 | cut -d' ' -f2))"
 # Not exec: PID 1 must never exit (the kernel would panic). When the shell ends, power off.
