@@ -1,6 +1,6 @@
 [package]
 name = "subimago-server"
-version = "0.0.1"
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 description = "Keeps releases of Subimago and gives them to web apps, with a network for their machines."

@@ -10,9 +10,6 @@ flowchart LR
 
 ## 1. Install
 
-> The first version is not out yet, so this does not work today. Until then,
-> [build the command line from source](#from-source) and go on with step 3.
-
 ```sh
 curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh
 ```
