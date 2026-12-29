@@ -40,8 +40,9 @@ usage:
   subimago build RECIPE [options]           make a layer from a recipe, and print its digest
   subimago build [NAME...] [options]        make the project's layers, or some and what they start from
   subimago layer COMMAND                    list, show, name and remove the project's layers: `subimago layer help`
-  subimago push [--dev]                     release the project's layer: send it, what it was made on and the kernel to the remote,
-                                            under the name and version in subimago.toml. Apps run releases, never layers
+  subimago push [NAME...] [--dev]           make the project's releases, or some, and send them to the remote: a layer, what it
+                                            was made on and the kernel, under the names and versions in subimago.toml.
+                                            Apps run releases, never layers
   subimago remote set ADDRESS [--user]      the server that push sends to, a subimago-server: of the project, or of all
   subimago config show                      the settings, and where each is set
   subimago config set KEY VALUE [--user]    in the project's subimago.toml, or for all projects
@@ -93,7 +94,10 @@ A project is described in subimago.toml:
   tools = \"recipes/tools.recipe\"            which may say FROM python
   [release]
   layer = \"tools\"                         what push releases, with all it was made on
-  data = [\"/home\"]                        what belongs to who uses it, now and in later versions";
+  data = [\"/home\"]                        what belongs to who uses it, now and in later versions
+  [releases.\"acme/python\"]                another release, with a name of its own; any number of them
+  layer = \"python\"
+  version = \"1.2.0\"                       if it is not the project's";
 
 const LAYER_USAGE: &str = "The project's layers, on this computer. These commands read and change a folder here and nothing else: no server is asked or told.
 Layers stay in the project. What others get is a release, which `subimago push` makes of one.
@@ -587,13 +591,14 @@ fn sync_command(mut args: impl Iterator<Item = String>) {
 }
 
 fn push_command(mut args: impl Iterator<Item = String>) {
-    let (mut state, mut dev, mut remote) = (State::default(), false, None);
+    let (mut state, mut dev, mut remote, mut wanted) = (State::default(), false, None, Vec::new());
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| die(&format!("{a} needs a value")));
         match a.as_str() {
             "--state" => state.0 = Some(val().into()),
             "--remote" => remote = Some(val()),
             "--dev" => dev = true,
+            _ if !a.starts_with('-') => wanted.push(a),
             _ => unknown(&a),
         }
     }
@@ -601,7 +606,7 @@ fn push_command(mut args: impl Iterator<Item = String>) {
     if config.project().is_none() {
         die(config::NO_PROJECT);
     }
-    println!("{}", push::push(&config, &state.layers(), &state.dir(), dev, remote.as_deref()).unwrap_or_else(|e| die(&e)));
+    push::push(&config, &state.layers(), &state.dir(), &wanted, dev, remote.as_deref()).unwrap_or_else(|e| die(&e));
 }
 
 fn remote_command(args: impl Iterator<Item = String>) {

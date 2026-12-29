@@ -5,7 +5,7 @@
                                        all that is in them (needs `make linux layer`)
   build-downloads.py programs TARGET   the command line and subimago-server for a Rust target. The command line knows the
                                        checksum of the `kernel` archive, which must be here already
-  build-downloads.py finish            the installer and SHA256SUMS, when everything else is here
+  build-downloads.py finish            the installer, the uninstaller and SHA256SUMS, when everything else is here
 
 The same input gives the same archives, whoever builds them and when.
 """
@@ -286,7 +286,8 @@ def finish():
     script = read(ROOT, "scripts/install.sh").replace("@VERSION@", VERSION).replace("@SUMS@", "\n".join(sums))
     with open(os.path.join(OUT, "install.sh"), "w") as f:
         f.write(script)
-    sums.append(f"{file_hash(os.path.join(OUT, 'install.sh'))}  install.sh")
+    shutil.copyfile(os.path.join(ROOT, "scripts/uninstall.sh"), os.path.join(OUT, "uninstall.sh"))
+    sums += [f"{file_hash(os.path.join(OUT, n))}  {n}" for n in ("install.sh", "uninstall.sh")]
     with open(os.path.join(OUT, "SHA256SUMS"), "w") as f:
         f.write("\n".join(sums) + "\n")
     print("\n".join(sums))

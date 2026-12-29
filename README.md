@@ -165,6 +165,9 @@ sh "$SUBIMAGO_DOWNLOADS/install.sh"                  # or curl -fsSL "$SUBIMAGO_
 subimago init my-app
 ```
 
+To change from one build to another, run the old one's `uninstall.sh` and then the new one's `install.sh`. It removes the programs and the downloads that were
+kept, and leaves your projects, your settings and the server's folder.
+
 This repository has a `subimago.toml` too, with `image/cache/linux`.
 `~/.config/subimago/config.toml` can have a `[build]` and a `remote` for all projects.
 

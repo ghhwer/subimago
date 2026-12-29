@@ -5,15 +5,19 @@
 //! ```toml
 //! remote = "https://subimago.example"  # the subimago-server that `subimago push` sends releases to
 //!
-//! [project]                      # only in subimago.toml, as [release] and [layers]
+//! [project]                      # only in subimago.toml, as the releases and [layers]
 //! name = "acme/python"           # a name of its own, or with whose it is before a slash
 //! version = "0.1.0"
 //! kernel = "0.1.0"               # the kernel and bases of this version of Subimago
 //! state = "build/subimago"       # the folder with the kernel and, in `store`, the layers and their names; default .subimago
 //!
-//! [release]                      # what others get
+//! [release]                      # what others get, under the project's name
 //! layer = "python"               # with all it was made on
 //! data = ["/workspace", "/home"] # belongs to who uses it: an update leaves it alone
+//!
+//! [releases."acme/tools"]        # any number of others, with the same settings
+//! layer = "tools"
+//! version = "1.2.0"              # if it is not the project's
 //!
 //! [build]                        # as in a recipe's BUILD line, which wins over this
 //! memory = 1024
@@ -27,7 +31,7 @@
 //! strings on one line.
 
 use super::build::Settings;
-use subimago_store::release::{check_data, check_project_name, check_version};
+use subimago_store::release::{check_data, check_project_name, check_release_name, check_version};
 use subimago_store::toml::{pairs, parse_line, Line, Value};
 use subimago_store::{check_name, BASES};
 use std::path::{Path, PathBuf};
@@ -39,8 +43,10 @@ pub const STATE_DIR: &str = ".subimago";
 pub const NO_PROJECT: &str = "there is no project here, nor in a directory above: `subimago init` starts one in this directory, `subimago init DIR` in another";
 const STATE: &str = "project.state";
 const PROJECT: [&str; 6] = ["project.name", "project.version", "project.kernel", STATE, "release.layer", DATA];
-/// The only setting that is a list.
+/// The only setting that is a list, here and in each of `releases`.
 const DATA: &str = "release.data";
+/// The start of `releases.NAME.layer`, `.version` and `.data`.
+const RELEASES: &str = "releases.";
 /// The only setting outside a section.
 const REMOTE: &str = "remote";
 const BUILD: [&str; 4] = ["build.memory", "build.disk", "build.cores", "build.timeout"];
@@ -51,6 +57,19 @@ struct Found {
     key: String,
     value: Value,
     from: String,
+}
+
+/// A release as the project describes it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Declared {
+    /// None if it has the project's and that has none.
+    pub name: Option<String>,
+    /// Its own, or else the project's.
+    pub version: Option<String>,
+    pub layer: Option<String>,
+    pub data: Vec<String>,
+    /// Where it is in the file: `[release]` or `[releases."acme/python"]`.
+    pub section: String,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +85,20 @@ fn is_path(key: &str) -> bool {
     key == STATE || key.starts_with("layers.")
 }
 
+/// `releases.acme/python.layer` as the release's name and the setting, which has no dots.
+fn release_key(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix(RELEASES)?.rsplit_once('.')
+}
+
+fn is_data(key: &str) -> bool {
+    key == DATA || release_key(key).is_some_and(|(_, setting)| setting == "data")
+}
+
+/// How the section is written in the file.
+fn header(section: &str) -> String {
+    section.strip_prefix(RELEASES).map_or_else(|| format!("[{section}]"), |name| format!("[{RELEASES}\"{name}\"]"))
+}
+
 /// The address of a server. It goes into a file that others see, and on `curl`'s command line, so there is no password in it.
 pub fn check_address(address: &str) -> Result<(), String> {
     let host = address.strip_prefix("https://").or_else(|| address.strip_prefix("http://"));
@@ -77,16 +110,23 @@ pub fn check_address(address: &str) -> Result<(), String> {
 
 /// Refuse a key there is not, or a value it cannot have.
 fn check(key: &str, value: &Value) -> Result<(), String> {
+    if key.starts_with(RELEASES) {
+        let (name, setting) = release_key(key).ok_or("a release is a section of its own, such as [releases.\"acme/python\"]")?;
+        check_release_name(name)?;
+        if !["layer", "version", "data"].contains(&setting) {
+            return Err(format!("unknown setting {setting:?}: a release has layer, version and data"));
+        }
+    }
     let value = match value {
-        Value::List(paths) if key == DATA => return check_data(DATA, paths),
-        Value::One(_) if key == DATA => return Err(format!("{DATA} is a list, such as [\"/home\"]")),
+        Value::List(paths) if is_data(key) => return check_data(key, paths),
+        Value::One(_) if is_data(key) => return Err(format!("{key} is a list, such as [\"/home\"]")),
         Value::List(_) => return Err(format!("{key} is one value, not a list")),
         Value::One(v) => v,
     };
     if let Some(name) = key.strip_prefix("build.").filter(|_| BUILD.contains(&key)) {
         return Settings::default().set(name, value);
     }
-    match key {
+    match release_key(key).map_or(key, |(_, setting)| if setting == "layer" { "release.layer" } else { "project.version" }) {
         "project.name" => return check_project_name(value),
         "project.version" | "project.kernel" => return check_version(key, value),
         "release.layer" => return if BASES.contains(&value.as_str()) { Ok(()) } else { check_name(value) },
@@ -95,7 +135,7 @@ fn check(key: &str, value: &Value) -> Result<(), String> {
         "kernels" | "store" => return Err(format!("there is no setting {key:?} any more: `state` in [project] is the folder with the kernel, and with the layers in `store`")),
         _ => match key.strip_prefix("layers.") {
             Some(name) => check_name(name)?,
-            None => return Err(format!("unknown setting {key:?}: there are {} and layers.NAME", [&[REMOTE][..], &PROJECT, &BUILD].concat().join(", "))),
+            None => return Err(format!("unknown setting {key:?}: there are {}, layers.NAME and releases.NAME.layer, .version and .data", [&[REMOTE][..], &PROJECT, &BUILD].concat().join(", "))),
         },
     }
     if value.is_empty() || value.chars().any(char::is_control) {
@@ -114,7 +154,7 @@ fn check_file(key: &str, user: bool) -> Result<(), String> {
 
 fn parse(text: &str, file: &Path, user: bool) -> Result<Vec<Found>, String> {
     let mut out = Vec::<Found>::new();
-    let mut released = None;
+    let mut released = Vec::new();
     for (line, key, value) in pairs(text, file)? {
         let bad = |e: String| format!("{}:{line}: {e}", file.display());
         check(&key, &value).and_then(|_| check_file(&key, user)).map_err(bad)?;
@@ -125,20 +165,26 @@ fn parse(text: &str, file: &Path, user: bool) -> Result<Vec<Found>, String> {
             Value::One(v) if is_path(&key) => Value::One(file.parent().unwrap_or(Path::new("")).join(v).display().to_string()),
             v => v,
         };
-        if key == "release.layer" {
-            released = Some((line, value.to_string()));
+        if key == "release.layer" || release_key(&key).is_some_and(|(_, setting)| setting == "layer") {
+            released.push((line, key.clone(), value.to_string()));
         }
         out.push(Found { key, value, from: file.display().to_string() });
     }
-    if let Some((line, name)) = released.filter(|(_, n)| !BASES.contains(&n.as_str()) && !out.iter().any(|f| f.key == format!("layers.{n}"))) {
-        return Err(format!("{}:{line}: release.layer is {name:?}, which is not in [layers]", file.display()));
+    for (line, key, layer) in released {
+        if !BASES.contains(&layer.as_str()) && !out.iter().any(|f| f.key == format!("layers.{layer}")) {
+            return Err(format!("{}:{line}: {key} is {layer:?}, which is not in [layers]", file.display()));
+        }
+    }
+    let name = out.iter().find(|f| f.key == "project.name").map(|f| f.value.to_string());
+    if let Some(name) = name.filter(|name| out.iter().any(|f| f.key.starts_with("release.")) && out.iter().any(|f| release_key(&f.key).is_some_and(|(n, _)| n == name))) {
+        return Err(format!("{}: {name} is there twice: [release] has the project's name, as {} does", file.display(), header(&format!("{RELEASES}{name}"))));
     }
     Ok(out)
 }
 
 /// `text` with `key` set to `value`, everything else as it was.
 fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
-    let (section, name) = key.split_once('.').unwrap_or(("", key));
+    let (section, name) = if key.starts_with(RELEASES) { key.rsplit_once('.') } else { key.split_once('.') }.unwrap_or(("", key));
     let value = if BUILD.contains(&key) { value.into() } else { format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")) };
     let new = format!("{name} = {value}");
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
@@ -168,7 +214,7 @@ fn edit(text: &str, key: &str, value: &str) -> Result<String, String> {
             if !lines.is_empty() {
                 lines.push(String::new());
             }
-            lines.extend([format!("[{section}]"), new]);
+            lines.extend([header(section), new]);
         }
     }
     Ok(lines.join("\n") + "\n")
@@ -245,12 +291,26 @@ impl Config {
         self.text("project.kernel")
     }
 
-    /// The directories of a release that belong to who uses it.
-    pub fn data(&self) -> Vec<String> {
-        match self.get(DATA) {
-            Some(Found { value: Value::List(l), .. }) => l.clone(),
-            _ => vec![],
+    /// What the project releases, in the order of the file, but `[release]` first.
+    pub fn releases(&self) -> Vec<Declared> {
+        let mut own: Vec<&str> = Vec::new();
+        for (name, _) in self.found.iter().filter_map(|f| release_key(&f.key)) {
+            if !own.contains(&name) {
+                own.push(name);
+            }
         }
+        let declared = |section: &str, name: Option<String>| Declared {
+            name,
+            version: self.text(&format!("{section}.version")).or_else(|| self.text("project.version")),
+            layer: self.text(&format!("{section}.layer")),
+            data: match self.get(&format!("{section}.data")) {
+                Some(Found { value: Value::List(l), .. }) => l.clone(),
+                _ => vec![],
+            },
+            section: header(section),
+        };
+        let first = self.found.iter().any(|f| f.key.starts_with("release.")).then(|| declared("release", self.text("project.name")));
+        first.into_iter().chain(own.into_iter().map(|name| declared(&format!("{RELEASES}{name}"), Some(name.into())))).collect()
     }
 
     pub fn build(&self) -> Settings {
@@ -282,6 +342,9 @@ impl Config {
             };
             out += &format!("{key:<15} {value}   ({from})\n");
         }
+        for f in self.found.iter().filter(|f| f.key.starts_with(RELEASES)) {
+            out += &format!("{:<15} {}   ({})\n", f.key, f.value, f.from);
+        }
         for (name, recipe) in self.layers() {
             let key = format!("layers.{name}");
             out += &format!("{key:<15} {}   ({})\n", recipe.display(), self.get(&key).map_or("", |f| &f.from));
@@ -295,7 +358,8 @@ pub fn new_project(name: &str, kernel: &str, state: Option<&str>) -> Result<Stri
     let text = format!(
         "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nkernel = \"{kernel}\" # the Linux kernel and the bases of this version of Subimago\n\n\
          # The layers that `subimago build` makes, and their recipes:\n# [layers]\n# python = \"recipes/python.recipe\"\n\n\
-         # What `subimago push` releases, from one of them and all it is made on:\n# [release]\n# layer = \"python\"\n"
+         # What `subimago push` releases, from one of them and all it is made on:\n# [release]\n# layer = \"python\"\n\
+         # Others, each with a name of its own:\n# [releases.\"acme/tools\"]\n# layer = \"tools\"\n"
     );
     let text = match state {
         Some(dir) => edit(&text, STATE, dir)?,
@@ -307,8 +371,8 @@ pub fn new_project(name: &str, kernel: &str, state: Option<&str>) -> Result<Stri
 
 /// Set `key` in the project's file, or the user's, and return which file that is.
 pub fn set(key: &str, value: &str, user: bool) -> Result<PathBuf, String> {
-    if key == DATA {
-        return Err(format!("{DATA} is a list: write it in {PROJECT_FILE}"));
+    if is_data(key) {
+        return Err(format!("{key} is a list: write it in {PROJECT_FILE}"));
     }
     check(key, &Value::One(value.into())).and_then(|_| check_file(key, user))?;
     let here = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -402,6 +466,39 @@ mod tests {
     }
 
     #[test]
+    fn a_project_can_have_several_releases() {
+        let config = |text: &str| parse(text, Path::new("/p/f"), false).map(|found| Config { found, project: Some("/p".into()) });
+        let text = "[project]\nname = \"acme/all\"\nversion = \"0.1.0\"\n[releases.\"acme/tools\"] # mine\nlayer = \"t\"\nversion = \"2.0.0\"\n[releases.'acme/python']\nlayer = \"alpine\"\ndata = [\"/home\"]\n[layers]\nt = \"r\"\n";
+        let got = |c: Config| c.releases().into_iter().map(|r| (r.name.unwrap(), r.version.unwrap(), r.layer.unwrap(), r.data)).collect::<Vec<_>>();
+        let one = |n: &str, v: &str, l: &str, d: &[&str]| (n.to_string(), v.to_string(), l.to_string(), d.iter().map(|d| d.to_string()).collect::<Vec<_>>());
+        let two = [one("acme/tools", "2.0.0", "t", &[]), one("acme/python", "0.1.0", "alpine", &["/home"])];
+        assert_eq!(got(config(text).unwrap()), two);
+        // [release] is one more, under the project's name.
+        let three = got(config(&format!("{text}[release]\nlayer = \"hello\"\n")).unwrap());
+        assert_eq!((&three[0], &three[1..]), (&one("acme/all", "0.1.0", "hello", &[]), &two[..]));
+        assert_eq!(config("[project]\nname = \"acme/all\"").unwrap().releases(), []);
+
+        let raised = edit(text, "releases.acme/python.version", "0.2.0").and_then(|t| edit(&t, "releases.acme/new.layer", "hello")).unwrap();
+        assert!(raised.contains("data = [\"/home\"]\nversion = \"0.2.0\"\n[layers]") && raised.ends_with("\n[releases.\"acme/new\"]\nlayer = \"hello\"\n"), "{raised}");
+        assert_eq!(got(config(&raised).unwrap()).len(), 3);
+        for (bad, why) in [
+            ("[releases.acme/python]\nlayer = \"alpine\"", "in quotes"),
+            ("[releases.\"acme/python\"x]\nlayer = \"alpine\"", "after the name"),
+            ("[releases.\"python\"]\nlayer = \"alpine\"", "acme/python"),
+            ("[releases]\nlayer = \"alpine\"", "a section of its own"),
+            ("[releases.\"acme/x\"]\nname = \"a\"", "layer, version and data"),
+            ("[releases.\"acme/x\"]\nlayer = \"y\"", "not in [layers]"),
+            ("[releases.\"acme/x\"]\nversion = \"1\"", "three numbers"),
+            ("[releases.\"acme/x\"]\ndata = \"/a\"", "is a list"),
+            ("[releases.\"acme/x\"]\nlayer = \"alpine\"\n[releases.\"acme/x\"]\nlayer = \"hello\"", "twice"),
+            ("[project]\nname = \"acme/x\"\n[release]\nlayer = \"alpine\"\n[releases.\"acme/x\"]\nlayer = \"hello\"", "twice"),
+        ] {
+            let e = config(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn the_first_place_that_sets_something_wins() {
         let project = "[project]\nstate = \"s\"\n[build]\ncores = 2\n[layers]\nb = \"r/b\"\na = \"/a\"";
         let c = Config { found: [parse(project, Path::new("/p/f"), false).unwrap(), parse("[build]\ncores = 4\ndisk = 9", Path::new("/u/f"), true).unwrap()].concat(), project: Some("/p".into()) };
@@ -410,7 +507,7 @@ mod tests {
         assert_eq!(Config::default().state(), None);
         assert_eq!(c.build(), Settings { cores: Some(2), disk: Some(9), ..Default::default() });
         assert_eq!(c.layers(), [("b".to_string(), PathBuf::from("/p/r/b")), ("a".to_string(), PathBuf::from("/a"))]);
-        for only_a_project in ["[project]\nname = \"x\"", "[project]\nstate = \"x\"", "[layers]\nx = \"r\"", "[release]\ndata = []"] {
+        for only_a_project in ["[project]\nname = \"x\"", "[project]\nstate = \"x\"", "[layers]\nx = \"r\"", "[release]\ndata = []", "[releases.\"a/b\"]\nlayer = \"alpine\""] {
             assert!(parse(only_a_project, Path::new("/u/f"), true).unwrap_err().contains("belongs in a project's subimago.toml"));
         }
     }
