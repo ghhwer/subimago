@@ -26,7 +26,7 @@ async function boot({ cores = Number(process.env.CORES ?? 1), kernel = 'Image' }
   let wake = null;
   m.guest = new Guest((frames) => { sm.vsockDeliver(frames); wake?.(); });
   m.type = (text) => { sm.pushInput(text); wake?.(); };
-  sm.bootLinux(readFileSync(`${linux}${kernel}`), readFileSync(`${linux}initramfs-9p.cpio.gz`), 'console=ttyS0 panic=-1 rdinit=/init');
+  sm.bootLinux(readFileSync(`${linux}${kernel}`), readFileSync(`${linux}initramfs-9p.cpio.gz`), `console=ttyS0 panic=-1 rdinit=/init subimago.epoch=${Math.floor(Date.now() / 1000)}`);
   m.done = (async () => {
     while (m.on) {
       const r = sm.run(300_000);
@@ -36,12 +36,11 @@ async function boot({ cores = Number(process.env.CORES ?? 1), kernel = 'Image' }
       if (r === 'exit' || r === 'reboot') { m.guest.end('the machine powered off'); return; }
       if (r === 'fetch') { for (const d of sm.fsWanted()) sm.putBlob(readFileSync(`${linux}store/${d}`)); sm.fsResume(); continue; }
       if (r === 'sleep' || r === 'idle') {
-        const began = performance.now(), ticks = sm.sleepTicks;
+        const ticks = sm.sleepTicks;
         let timer;
         await Promise.race([new Promise((f) => { wake = f; }), new Promise((f) => { if (r === 'sleep') timer = setTimeout(f, ticks / TICKS_PER_MS); })]);
         clearTimeout(timer);
         wake = null;
-        if (r === 'sleep') sm.skipTime(Math.min(ticks, Math.floor((performance.now() - began) * TICKS_PER_MS)));
       } else await new Promise((f) => setImmediate(f));
     }
   })();
@@ -52,6 +51,21 @@ let m, g;
 before(async () => { if (!missing) { m = await boot(); g = m.guest; } });
 after(async () => { if (m) { m.on = false; m.type(''); await m.done; } });
 const guest = (name, f) => test(name, { timeout: 60_000, skip: missing && `needs ${missing}` }, f);
+
+guest('its clock goes as fast as the real one, idle or busy', async () => {
+  const at = async () => { const { stdout } = await g.exec('cut -d" " -f1 /proc/uptime'); return [performance.now() / 1000, Number(stdout)]; };
+  const loop = 'i=0; while [ $i -lt 40000 ]; do i=$((i+1)); done', begin = await at();
+  let last = begin;
+  for (const what of ['sleep 1', loop, `(${loop}) & (${loop}) & wait`, 'dd if=/dev/zero bs=1M count=20 2>/dev/null | sha256sum']) {
+    await g.exec(what);
+    const now = await at(), [real, there] = [now[0] - last[0], now[1] - last[1]];
+    assert.ok(Math.abs(there - real) < 0.1 + real * 0.03, `${there.toFixed(2)} s there, ${real.toFixed(2)} s here: ${what}`);
+    last = now;
+  }
+  assert.ok(last[0] - begin[0] > 2);
+  const date = Number((await g.exec('date +%s')).stdout);
+  assert.ok(Math.abs(date - Date.now() / 1000) < 3, `the date is ${date}, without a network too`);
+});
 
 guest('exec, asked for before the guest is up, returns output and status', async () => {
   assert.deepEqual(await g.exec('echo out; echo err >&2; exit 3'), { stdout: 'out\n', stderr: 'err\n', exitCode: 3, signal: null });

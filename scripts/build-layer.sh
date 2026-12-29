@@ -66,13 +66,19 @@ cp "$L/rootfs/bin/busybox" "$I/bin/busybox"
 cp "$L/rootfs/lib/ld-musl-aarch64.so.1" "$I/lib/"
 ln -s ld-musl-aarch64.so.1 "$I/lib/libc.musl-aarch64.so.1"
 cp "$ROOT/target/$TARGET/release/subimago-agent" "$I/bin/"
-for a in sh mount mkdir umount switch_root echo sleep poweroff cp chroot; do ln -s busybox "$I/bin/$a"; done
+for a in sh mount mkdir umount switch_root echo sleep poweroff cp chroot date; do ln -s busybox "$I/bin/$a"; done
 cat > "$I/init" <<'INIT'
 #!/bin/sh
 export PATH=/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# The machine has no calendar: the host says on the command line what the date was when it started.
+read -r args < /proc/cmdline
+read -r up _ < /proc/uptime
+for w in $args; do
+  case $w in subimago.epoch=*) date -s "@$((${w#*=} + ${up%%.*}))" >/dev/null ;; esac
+done
 mkdir -p /newroot
 # ignoreqv: without it the kernel caches no file data (our server gives every file version 0, which it takes for
 # "do not cache") and reads and writes page by page. sync: writes go to the host at once, so a commit has them all

@@ -265,12 +265,10 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
             Stop::Reboot => return Err("the guest rebooted".into()),
             Stop::Fetch => return Err("the store is missing chunks of the base".into()),
             Stop::Sleep(ticks) => {
-                // 10 MHz timebase. Wake early for the network; tell the guest how long it slept.
-                let began = Instant::now();
+                // 10 MHz timebase. Wake early for the network.
                 if let Ok(frames) = self.net.recv_timeout(Duration::from_nanos(ticks.saturating_mul(100))) {
                     self.m.net_deliver(&frames).expect("frames from our own sockets");
                 }
-                self.m.skip_time((began.elapsed().as_nanos() as u64 / 100).min(ticks));
             }
             Stop::Idle => {
                 if let Ok(frames) = self.net.recv_timeout(Duration::from_millis(10)) {

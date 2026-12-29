@@ -248,10 +248,12 @@ fn main() {
         let fs = Vfs::mount_with(store, base, layers, params, quota, Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));
         m.attach_fs("root", fs);
     }
+    // The guest has no calendar of its own; certificates need a plausible date.
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     if networked {
-        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         m.attach_net(NetConfig { policy, seed: since.as_nanos() as u64, ..Default::default() });
-        // The guest has no clock of its own; certificates need a plausible date.
+    }
+    if networked || !fast_forward {
         cmdline += &format!(" subimago.epoch={}", since.as_secs());
     }
     // --fast-forward runs are meant to be reproducible, so they get no entropy (unless networked).
@@ -348,7 +350,7 @@ fn main() {
         // Deliver input. When the guest is idle, wait for it (or the network, or its next timer) instead of spinning.
         let mut events = Vec::new();
         if let Stop::Sleep(ticks) = stop {
-            // 10 MHz timebase: 1 tick = 100 ns. Wake early on an event; tell the guest how long it really slept.
+            // 10 MHz timebase: 1 tick = 100 ns. Wake early on an event; tell the guest how long it slept, if its time is counted.
             let began = Instant::now();
             events.extend(rx.recv_timeout(Duration::from_nanos(ticks.saturating_mul(100))).ok());
             m.skip_time((began.elapsed().as_nanos() as u64 / 100).min(ticks));

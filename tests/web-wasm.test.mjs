@@ -26,9 +26,9 @@ function runToEnd(sm, maxSlices = 1000) {
   throw new Error('did not stop');
 }
 
-test('module is self-contained: no imports, expected exports', async () => {
+test('module imports nothing but a clock, and has the expected exports', async () => {
   const mod = await WebAssembly.compile(wasm);
-  assert.deepEqual(WebAssembly.Module.imports(mod), [], 'no host imports needed');
+  assert.deepEqual(WebAssembly.Module.imports(mod), [{ module: 'env', name: 'clock_ms', kind: 'function' }]);
   const names = WebAssembly.Module.exports(mod).map((e) => e.name);
   for (const n of ['memory', 'sm_create', 'sm_run', 'sm_boot_linux', 'sm_push_input', 'sm_alloc']) assert.ok(names.includes(n), n);
 });

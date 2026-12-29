@@ -352,12 +352,16 @@ impl<B: Bus> Cpu<B> {
     pub fn set_time(&mut self, now: u64) {
         self.h.time = now;
         self.h.time_at = self.h.retired();
-        self.update_timer();
+        self.timer_at(now);
     }
 
     /// Bring the timer's interrupt and the interrupt line up to date.
     pub(crate) fn update_timer(&mut self) {
-        let level = self.h.timer_deadline().is_some_and(|d| self.now() >= d);
+        self.timer_at(self.now());
+    }
+
+    fn timer_at(&mut self, now: u64) {
+        let level = self.h.timer_deadline().is_some_and(|d| now >= d);
         self.bus.set_ppi(self.h.core, PPI_VTIMER, level);
         self.h.irq = self.bus.irq_line(self.h.core);
     }

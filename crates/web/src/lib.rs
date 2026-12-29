@@ -86,7 +86,8 @@ pub unsafe extern "C" fn sm_free(ptr: u64, len: u64) {
 }
 
 /// Create (or replace) the machine. `firmware` != 0: answer PSCI calls, as Linux needs. `fast_forward` != 0:
-/// skip idle time instantly instead of reporting it via `sm_run` = 4.
+/// count time in instructions and skip idle time instantly; 0: time is the clock the module imports, and idle time is
+/// reported via `sm_run` = 4.
 #[no_mangle]
 pub extern "C" fn sm_create(ram_mib: u64, firmware: u64, fast_forward: u64) -> i64 {
     sm_create_smp(ram_mib, firmware, fast_forward, 1, 0)
@@ -147,7 +148,7 @@ pub unsafe extern "C" fn sm_load_flat(ptr: u64, len: u64) -> i64 {
 
 /// Run up to `budget` instructions. Returns 0 budget exhausted, 1 idle
 /// (waiting for input), 2 exited (see `sm_exit_code`), 3 reboot, 4 sleeping until
-/// a timer (`sm_sleep_ticks` ticks of 10 MHz; report elapsed time with `sm_skip_time`),
+/// a timer (`sm_sleep_ticks` ticks of 10 MHz; with `fast_forward`, report elapsed time with `sm_skip_time`),
 /// 5 the guest filesystem needs chunks (`sm_fs_wanted`, then `sm_store_put`, then `sm_fs_resume`),
 /// -1 error.
 #[no_mangle]
@@ -212,7 +213,7 @@ pub extern "C" fn sm_sleep_ticks() -> u64 {
     with(|st| st.sleep_ticks)
 }
 
-/// Advance guest time by `ticks` after the host waited.
+/// Advance guest time by `ticks` after the host waited, if time is counted (`fast_forward`).
 #[no_mangle]
 pub extern "C" fn sm_skip_time(ticks: u64) {
     with(|st| {

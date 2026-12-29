@@ -175,15 +175,13 @@ async function loop() {
       continue;
     }
     if (r === 'sleep') {
-      // Idle until a timer: wait in real time (or until a keystroke), then tell the guest how long it slept.
+      // Idle until a timer: wait for it (or for a keystroke).
       status('idle', true);
       const want = sm.sleepTicks / TICKS_PER_MS;
-      const began = performance.now();
       enter('idle');
       await Promise.race([new Promise((res) => setTimeout(res, want)), new Promise((res) => (wake = res))]);
       wake = null;
       enter('other');
-      sm.skipTime(Math.min(sm.sleepTicks, (performance.now() - began) * TICKS_PER_MS));
       continue;
     }
     if (r === 'idle') {

@@ -1,6 +1,8 @@
+use crate::clock::{Clock, LOOK};
 use crate::dtb::{self, DtbConfig};
 use crate::psci::{self, PsciEnv};
 use crate::soc::{Soc, MAX_CORES, RAM_BASE};
+use std::sync::Arc;
 use subimago_core::{Bus, Cpu, Core, Stats, PPI_VTIMER};
 use crate::net::{Gateway, NetConfig, NetStats};
 use crate::vfs::{self, P9Server, Vfs};
@@ -17,10 +19,11 @@ pub struct MachineConfig {
     pub ram_mib: usize,
     /// Act as the firmware: answer PSCI calls.
     pub firmware: bool,
-    /// Retired instructions per timer tick.
+    /// Retired instructions per timer tick, with `fast_forward`.
     pub instr_per_tick: u64,
-    /// When the guest idles with a timer armed: skip straight to the deadline (deterministic and
-    /// instant: tests, CI) or, if false, return [`Stop::Sleep`] so the host can wait in real time.
+    /// Guest time is counted in instructions, and when the guest idles with a timer armed it skips straight to the
+    /// deadline (deterministic and instant: tests, CI). If false, guest time is the host's clock, and [`Stop::Sleep`] is
+    /// returned so the host can wait.
     pub fast_forward: bool,
     /// Number of cores. Core 0 starts running; the others wait for PSCI `CPU_ON`.
     pub cores: usize,
@@ -45,8 +48,8 @@ pub enum Stop {
     /// (e.g. console input). Feed input, then call `run` again.
     Idle,
     /// The guest is idle until its next timer, this many `time` ticks away
-    /// (`TIMEBASE_HZ` per second). Wait that long (or until input arrives),
-    /// then report the elapsed ticks with [`Machine::skip_time`].
+    /// (`TIMEBASE_HZ` per second). Wait that long, or until input arrives. With `fast_forward` (it waits
+    /// for the network), then report the elapsed ticks with [`Machine::skip_time`].
     Sleep(u64),
     /// The guest powered off (PSCI `SYSTEM_OFF` or the test finisher).
     Exit(i32),
@@ -77,6 +80,9 @@ pub struct Machine {
     /// With several cores: instructions of guest time that have passed (a round of turns lasts as
     /// long as its longest turn).
     clock: u64,
+    /// The host's clock, if guest time is that, and `counted` when it was last looked at.
+    real: Option<Arc<Clock>>,
+    looked: Option<u64>,
     pub(crate) stop: Option<Stop>,
     rng_seed: Vec<u8>,
 }
@@ -89,8 +95,13 @@ impl Machine {
         let soc = Soc::new(cfg.ram_mib.checked_mul(1 << 20).expect("guest RAM size does not fit this build's address space"), cfg.cores, cfg.processes);
         let mut cpu = Cpu::new(soc);
         cpu.instr_per_tick = cfg.instr_per_tick;
+        // Cores that run at once make their own, to share.
+        let real = (!cfg.fast_forward && !cfg.processes).then(|| Arc::new(Clock::new(0)));
+        if let Some(c) = real.clone() {
+            cpu.clock = Some(Box::new(move || c.now()));
+        }
         let slots = (0..cfg.cores).map(|h| Slot { core: Core::new(h), running: h == 0, parked: false }).collect();
-        Self { mt: None, cpu, cfg, cur: 0, slots, skipped: 0, clock: 0, stop: None, rng_seed: Vec::new() }
+        Self { mt: None, cpu, cfg, cur: 0, slots, skipped: 0, clock: 0, real, looked: None, stop: None, rng_seed: Vec::new() }
     }
 
     /// Attach a guest filesystem, shown to Linux as a virtio-9p device with this mount tag.
@@ -237,10 +248,30 @@ impl Machine {
     /// Current guest time in timer ticks.
     pub fn now(&self) -> u64 {
         if let Some(m) = &self.mt {
-            return m.sh.now();
+            return m.sh.clock.now();
         }
-        let n = if self.slots.len() > 1 { self.clock } else { self.cpu.h.retired() };
-        n / self.cfg.instr_per_tick + self.skipped
+        match &self.real {
+            Some(c) => c.now(),
+            None => self.counted() / self.cfg.instr_per_tick + self.skipped,
+        }
+    }
+
+    fn counted(&self) -> u64 {
+        if self.slots.len() > 1 { self.clock } else { self.cpu.h.retired() }
+    }
+
+    /// The time for this round of turns. The host's clock is not read for each: see [`LOOK`].
+    fn look(&mut self) -> u64 {
+        let n = self.counted();
+        // Nobody runs: it matters when exactly the next timer is due.
+        let idle = self.slots.iter().all(|s| s.parked || !s.running);
+        match &self.real {
+            Some(c) if !idle && self.looked.is_some_and(|at| n - at < LOOK) => c.last(),
+            _ => {
+                self.looked = Some(n);
+                self.now()
+            }
+        }
     }
 
     /// Instructions retired by all cores.
@@ -258,13 +289,9 @@ impl Machine {
         }
     }
 
-    /// Advance guest time by `ticks` without executing anything (the host waited while the guest slept).
+    /// Advance guest time by `ticks` without executing anything (the host waited while the guest slept). For time that is
+    /// counted: on the host's clock it has passed.
     pub fn skip_time(&mut self, ticks: u64) {
-        #[cfg(target_family = "wasm")]
-        if let Some(m) = &self.mt {
-            m.sh.skip(ticks);
-            return;
-        }
         self.skipped += ticks;
     }
 
@@ -277,8 +304,7 @@ impl Machine {
     }
 
     /// Devices, timers and interrupt lines, brought up to date.
-    fn poll(&mut self) {
-        let now = self.now();
+    fn poll(&mut self, now: u64) {
         self.cpu.bus.service(now);
         for h in 0..self.slots.len() {
             let level = self.core(h).timer_deadline().is_some_and(|d| now >= d);
@@ -338,6 +364,7 @@ impl Machine {
     }
 
     fn run_inner(&mut self, budget: u64) -> Stop {
+        self.looked = None; // the caller may have waited
         let mut left = budget;
         while left > 0 {
             let (stop, did) = self.round(left.min(self.cfg.quantum), None);
@@ -361,11 +388,11 @@ impl Machine {
         if let Some(code) = self.cpu.bus.exit {
             return (Stop::Exit(code), all);
         }
-        self.poll();
+        let now = self.look();
+        self.poll(now);
         if self.cpu.bus.virtio.as_ref().is_some_and(|v| v.parked()) {
             return (Stop::Fetch, all);
         }
-        let now = self.now();
         let mut ran = false;
         for h in 0..self.slots.len() {
             if !self.slots[h].running {
@@ -389,7 +416,6 @@ impl Machine {
         }
         self.clock += all.iter().max().unwrap();
         if !ran {
-            let now = self.now();
             match self.next_wakeup(now) {
                 // Time is not skipped while the outside world may still answer.
                 Some(t) if self.cfg.fast_forward && !self.net_waiting() => self.skipped += t - now,

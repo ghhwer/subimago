@@ -19,3 +19,14 @@ test('four cores on Workers boot Linux and run in parallel', { skip, timeout: 24
   assert.match(r.stdout, /^4$/m, r.stdout);
   assert.match(r.stdout, /MARKE1/);
 });
+
+test('their clock goes as fast as the real one, idle or busy', { skip, timeout: 240_000 }, () => {
+  const script = join(mkdtempSync(join(tmpdir(), 'thr-')), 's.sh');
+  const loop = '(i=0; while [ $i -lt 40000 ]; do i=$((i+1)); done)', clock = 'echo CLOCK $(cut -d" " -f1 /proc/uptime)';
+  writeFileSync(script, `${[clock, 'sleep 1', clock, loop, clock, `${loop} & ${loop} & ${loop} & ${loop} & wait`, clock, 'echo MARKE$((1))'].join('; ')}\n`);
+  const r = spawnSync('node', [`${root}scripts/threads-wasm.mjs`, '--cores', '4', '--jit', '--real-time', '--script', script], { encoding: 'utf8', timeout: 200_000 });
+  assert.equal(r.status, 0, r.stderr);
+  const took = [...r.stdout.matchAll(/^took ([\d.]+) s here, ([\d.]+) s there$/gm)].map((m) => [Number(m[1]), Number(m[2])]);
+  assert.equal(took.length, 3, r.stdout + r.stderr);
+  for (const [here, there] of took) assert.ok(Math.abs(here - there) < 0.1 + here * 0.03, r.stdout);
+});

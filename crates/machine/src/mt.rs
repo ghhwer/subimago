@@ -1,7 +1,6 @@
 //! Cores that run at the same time: real parallelism. On Linux each is a process, forked from the one
 //! that owns the machine once it is booted, and time is the host's clock. Wasm builds with shared memory
-//! (`+atomics`) run each core in a Worker that calls the `sm_mt_*` exports (crates/web), and keep time by
-//! instructions retired. Whoever calls [`Machine::run`] serves the virtio devices and the network meanwhile
+//! (`+atomics`) run each core in a Worker that calls the `sm_mt_*` exports (crates/web). Whoever calls [`Machine::run`] serves the virtio devices and the network meanwhile
 //! and returns to its caller whenever there is something for the embedder to do.
 //!
 //! What is shared: guest RAM (read and written in place; the guest's atomics are the host's), and
@@ -20,6 +19,7 @@
 // Builds that can do neither carry this code unused.
 #![cfg_attr(not(any(target_os = "linux", target_feature = "atomics")), allow(dead_code))]
 
+use crate::clock::{Clock, LOOK};
 use crate::machine::{Machine, Stop, TICKS_PER_US};
 use crate::psci::{self, PsciEnv};
 use crate::share::{Lock, Parker, Seg};
@@ -29,8 +29,6 @@ use crate::soc::{Soc, MAX_CORES, RAM_BASE};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(not(target_family = "wasm"))]
-use std::time::Instant;
 use subimago_core::{everything_changed, Bus, BusError, Cpu, Gic, Core, Stats};
 
 /// Instructions a core runs between looking at interrupts and other cores' requests.
@@ -44,50 +42,6 @@ const WATCH: [u64; 2] = [300, 1000];
 
 /// Slices between looks at how full a core's block cache is: a few times a second at full speed.
 const SCAN: u32 = 2048;
-
-/// Guest time from the host. Reading the OS clock can cost microseconds (some hosts have only a
-/// slow clock source), and a core looks at it every slice, so on x86-64 the time-stamp counter
-/// is calibrated once against the OS clock and read from there.
-#[cfg(not(target_family = "wasm"))]
-struct Clock {
-    t0: Instant,
-    #[cfg(target_arch = "x86_64")]
-    tsc0: u64,
-    /// TSC counts per 100 ns, in 32.32 fixed point; 0: use `t0`.
-    #[cfg(target_arch = "x86_64")]
-    per_tick: u64,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Clock {
-    fn new() -> Self {
-        let t0 = Instant::now();
-        #[cfg(target_arch = "x86_64")]
-        {
-            let tsc0 = unsafe { core::arch::x86_64::_rdtsc() };
-            // Calibrate over a few milliseconds.
-            while t0.elapsed() < Duration::from_millis(4) {
-                std::hint::spin_loop();
-            }
-            let (tsc1, ns) = (unsafe { core::arch::x86_64::_rdtsc() }, t0.elapsed().as_nanos() as u64);
-            let per_tick = if ns > 0 && tsc1 > tsc0 { (((tsc1 - tsc0) as u128 * 100 << 32) / ns as u128) as u64 } else { 0 };
-            Self { t0, tsc0, per_tick }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        Self { t0 }
-    }
-
-    /// Ticks (100 ns) since the clock started.
-    #[inline]
-    fn ticks(&self) -> u64 {
-        #[cfg(target_arch = "x86_64")]
-        if self.per_tick != 0 {
-            let d = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(self.tsc0);
-            return ((d as u128) << 32).checked_div(self.per_tick as u128).unwrap_or(0) as u64;
-        }
-        (self.t0.elapsed().as_nanos() / 100) as u64
-    }
-}
 
 /// Invalidations on their way to a core.
 struct Queue {
@@ -158,14 +112,7 @@ pub struct Shared {
     /// When the last `Call` was answered.
     #[cfg(target_os = "linux")]
     last_call: AtomicU64,
-    #[cfg(not(target_family = "wasm"))]
-    clock: Clock,
-    base_ticks: u64,
-    /// Guest time that passed while every core slept (wasm: the host's idle skipping; native: unused).
-    skipped: AtomicU64,
-    /// Retired instructions per timer tick.
-    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    ipt: u64,
+    pub(crate) clock: Clock,
     psci: bool,
     slice: u32,
     stop: Lock<Option<Stop>>,
@@ -187,27 +134,12 @@ impl Shared {
         &self.all[..self.cores]
     }
 
-    /// Guest time in ticks. Native: the host clock. Wasm has no clock to read (the module has
-    /// no imports), so time is what the busiest core has retired, plus idle time skipped.
-    pub(crate) fn now(&self) -> u64 {
-        #[cfg(not(target_family = "wasm"))]
-        return self.base_ticks + self.clock.ticks();
-        #[cfg(target_family = "wasm")]
-        return self.base_ticks + self.ctl().iter().map(|c| c.retired.load(Relaxed)).max().unwrap_or(0) / self.ipt + self.skipped.load(Relaxed);
-    }
-
     fn wake(&self, h: usize) {
         self.ctl()[h].parker.unpark();
     }
 
     fn kick_device(&self) {
         self.dev.unpark();
-    }
-
-    /// Let guest time pass while nothing runs (the embedder slept, or idle time is skipped).
-    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    pub(crate) fn skip(&self, ticks: u64) {
-        self.skipped.fetch_add(ticks, SeqCst);
     }
 
     fn set_stop(&self, s: Stop) {
@@ -539,24 +471,18 @@ fn serve(cpu: &mut Cpu<CoreBus>) {
     }
 }
 
-/// Tell the CPU the time, and with it whether its timer or anything else interrupts.
-fn refresh(sh: &Shared, cpu: &mut Cpu<CoreBus>) {
-    // Where time is counted in instructions, a core may be a little ahead of the others.
-    let now = if cfg!(target_family = "wasm") { sh.now().max(cpu.now()) } else { sh.now() };
-    cpu.set_time(now);
-}
-
 /// Sleep until an interrupt is signalled.
 fn park(sh: &Shared, h: usize, cpu: &mut Cpu<CoreBus>) {
     let c = &sh.ctl()[h];
     c.parked.store(true, SeqCst);
     loop {
         serve(cpu);
-        refresh(sh, cpu);
+        // The time, and with it whether its timer or anything else interrupts.
+        cpu.set_time(sh.clock.now());
         if cpu.h.irq || sh.stopped().is_some() || sh.quit.load(SeqCst) || !c.running.load(SeqCst) {
             break;
         }
-        let now = sh.now();
+        let now = sh.clock.last();
         let wake = cpu.h.timer_deadline().map_or(u64::MAX, |t| t.max(now));
         c.wake_at.store(wake, SeqCst);
         let most = Duration::from_millis(20);
@@ -573,6 +499,8 @@ pub struct CoreRunner {
     sh: Arc<SharedSeg>,
     h: usize,
     cpu: Cpu<CoreBus>,
+    /// Instructions retired when it last read the clock to see whether its timer is due.
+    looked: u64,
     slices: u32,
 }
 
@@ -584,19 +512,12 @@ impl CoreRunner {
             (soc.ram.as_mut_ptr(), soc.ram.len())
         };
         let mut cpu = Cpu::new(CoreBus { sh: sh.clone(), ram, ram_len, h, ppi: false, waits: Vec::new(), serving: 0 });
-        #[cfg(target_family = "wasm")]
-        {
-            cpu.instr_per_tick = sh.ipt;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let sh = sh.clone();
-            cpu.clock = Some(Box::new(move || sh.now()));
-        }
+        let shared = sh.clone();
+        cpu.clock = Some(Box::new(move || shared.clock.now()));
         if let Some(mut core) = sh.boot.lock().get_mut(h).and_then(|s| s.take()) {
             cpu.swap_core(&mut core);
         }
-        Self { sh, h, cpu, slices: 0 }
+        Self { sh, h, cpu, looked: 0, slices: 0 }
     }
 
     /// Make this core's totals readable by the device thread. The block cache has to be scanned, so not every time.
@@ -660,7 +581,12 @@ impl CoreRunner {
             serve(cpu);
             cpu.reset(pc, x0);
         }
-        refresh(sh, cpu);
+        let count = cpu.h.retired();
+        let look = count - self.looked >= LOOK;
+        if look {
+            self.looked = count;
+        }
+        cpu.set_time(if look { sh.clock.now() } else { sh.clock.last() });
         let did = cpu.run(sh.slice);
         if cpu.host_call {
             cpu.host_call = false;
@@ -734,11 +660,7 @@ impl Machine {
             cores: n,
             #[cfg(target_os = "linux")]
             last_call: AtomicU64::new(0),
-            #[cfg(not(target_family = "wasm"))]
-            clock: Clock::new(),
-            base_ticks,
-            skipped: AtomicU64::new(0),
-            ipt: self.cfg.instr_per_tick,
+            clock: Clock::new(base_ticks),
             psci: self.cfg.firmware,
             slice: std::env::var("SUBIMAGO_SLICE").ok().and_then(|v| v.parse().ok()).unwrap_or(SLICE),
             stop: Lock::new(None),
@@ -802,7 +724,7 @@ impl Machine {
                 false
             }
         });
-        let began = sh.now();
+        let began = sh.clock.now();
         let start = sh.retired();
         let mut quiet = 0;
         loop {
@@ -810,7 +732,7 @@ impl Machine {
             sh.answer_calls();
             let (output, requests, parked_for_fetch) = {
                 let _g = sh.lock.lock();
-                let now = sh.now();
+                let now = sh.clock.now();
                 let soc = &mut self.cpu.bus;
                 soc.service(now);
                 sh.sync_lines(soc);
@@ -828,7 +750,7 @@ impl Machine {
             if parked_for_fetch {
                 return Stop::Fetch;
             }
-            if output || requests || sh.retired() - start >= budget || sh.now() - began >= 5_000 * TICKS_PER_US {
+            if output || requests || sh.retired() - start >= budget || sh.clock.now() - began >= 5_000 * TICKS_PER_US {
                 return Stop::Budget;
             }
             // While every core sleeps there is nothing to run, but a core that was just woken has not
@@ -838,7 +760,7 @@ impl Machine {
             quiet = if sh.all_parked() { quiet + 1 } else { 0 };
             let mut wait = Duration::from_micros(300);
             if quiet >= 3 {
-                let now = sh.now();
+                let now = sh.clock.now();
                 let mut wake = sh.ctl().iter().filter(|c| c.running.load(SeqCst)).map(|c| c.wake_at.load(SeqCst)).min().unwrap_or(u64::MAX);
                 if let Some(t) = self.cpu.bus.net.as_ref().and_then(|n| n.gateway.deadline()).map(|us| us * TICKS_PER_US) {
                     wake = wake.min(t);
@@ -847,11 +769,11 @@ impl Machine {
                     return Stop::Idle;
                 }
                 if wake != u64::MAX {
-                    // Wasm keeps time by instructions, and no core is retiring any: idle time passes by decree.
+                    // The cores wake by themselves; a browser's Worker has other things to do until then.
                     #[cfg(target_family = "wasm")]
                     if wake > now {
                         if self.cfg.fast_forward && !self.net_waiting() {
-                            sh.skipped.fetch_add(wake - now, SeqCst);
+                            sh.clock.skip(wake - now);
                             continue;
                         }
                         return Stop::Sleep(wake - now);
