@@ -1,22 +1,11 @@
 # Builds what is offered for download, and uses it on every system it is for, as someone would who has nothing else.
 # A tag such as v0.1.0 also puts it on GitHub as a draft, which only the owner sees: publishing it is up to them.
+# Not for pull requests: it takes long, and waits for Macs. Start it by hand for a change to what it builds (`gh workflow run downloads.yml --ref BRANCH`).
 name: Downloads
 
 on:
   push:
     tags: ["v*"]
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/downloads.yml
-      - crates/**
-      - Cargo.*
-      - scripts/build-*
-      - scripts/install.sh
-      - scripts/kernel.config
-      - scripts/mkinitramfs.py
-      - scripts/toolchain-env.sh
-      - tests/downloads.sh
   workflow_dispatch:
 
 permissions:
@@ -24,7 +13,6 @@ permissions:
 
 concurrency:
   group: downloads-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUST: 1.98.1 # as in tests.yml
@@ -61,15 +49,15 @@ jobs:
           if-no-files-found: error
 
   programs:
-    name: Programs, ${{ matrix.target }}
+    name: Programs, ${{ matrix.name }}
     needs: kernel # the command line knows the checksum
     strategy:
       matrix:
         include:
-          - { target: x86_64-unknown-linux-musl, on: ubuntu-24.04 }
-          - { target: aarch64-unknown-linux-musl, on: ubuntu-24.04-arm }
-          - { target: x86_64-apple-darwin, on: macos-15-intel }
-          - { target: aarch64-apple-darwin, on: macos-15 }
+          - { name: linux-x86_64, targets: x86_64-unknown-linux-musl, on: ubuntu-24.04 }
+          - { name: linux-aarch64, targets: aarch64-unknown-linux-musl, on: ubuntu-24.04-arm }
+          # Both on Intel: GitHub often has no Mac with an ARM processor for a quarter of an hour, and then cancels the job.
+          - { name: macos, targets: x86_64-apple-darwin aarch64-apple-darwin, on: macos-15-intel }
     runs-on: ${{ matrix.on }}
     timeout-minutes: 30
     steps:
@@ -78,7 +66,8 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: |
-          rustup toolchain install "$RUST" --profile minimal --target ${{ matrix.target }}
+          rustup toolchain install "$RUST" --profile minimal
+          rustup target add --toolchain "$RUST" ${{ matrix.targets }}
           rustup default "$RUST"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -88,10 +77,13 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
         run: cargo test --locked -p subimago-cli -p subimago-server --target-dir target/test
-      - run: scripts/build-downloads.py programs ${{ matrix.target }}
+      - run: for target in ${{ matrix.targets }}; do scripts/build-downloads.py programs "$target"; done
+      - name: The programs are signed, or a Mac with an ARM processor does not start them
+        if: runner.os == 'macOS'
+        run: codesign --verify --verbose target/downloads/aarch64-apple-darwin/release/subimago target/downloads/aarch64-apple-darwin/release/subimago-server
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: part-${{ matrix.target }}
+          name: part-${{ matrix.name }}
           path: |
             image/cache/downloads/subimago-[0-9]*.tar.gz
             image/cache/downloads/subimago-server-[0-9]*.tar.gz
@@ -113,7 +105,7 @@ jobs:
           merge-multiple: true
           path: image/cache/downloads
       - run: scripts/build-downloads.py finish
-      - run: shellcheck image/cache/downloads/install.sh tests/downloads.sh
+      - run: shellcheck image/cache/downloads/install.sh image/cache/downloads/uninstall.sh tests/downloads.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: downloads
@@ -127,7 +119,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        on: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-15]
+        on: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel]
     runs-on: ${{ matrix.on }}
     timeout-minutes: 15
     steps:
@@ -152,6 +144,22 @@ jobs:
               /w/old/subimago run alpine --fast-forward --until "userspace is up" </dev/null | tail -1' 2>&1 || {
               echo "$image failed"; exit 1; }
           done
+
+  # Apart, so that the draft does not wait for such a Mac. Look at it before publishing.
+  try-arm-mac:
+    name: Try them, macos-15
+    needs: finish
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: downloads
+          path: downloads
+      - run: tests/downloads.sh downloads
 
   draft:
     name: Draft on GitHub

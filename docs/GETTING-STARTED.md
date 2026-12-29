@@ -15,7 +15,8 @@ curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.s
 ```
 
 This puts one file, `subimago`, in `~/.local/bin`. If that is not in your `PATH`, the installer says what to add. To see what it does
-first, open the address in a browser: it is a short script. To undo it, delete the file.
+first, open the address in a browser: it is a short script. To undo it, delete the file, or run
+`uninstall.sh` from the same address, which also removes the server and the downloads that were kept.
 
 ## 2. Start a project
 

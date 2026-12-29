@@ -71,6 +71,31 @@ test('unfinished work goes to @dev, and only who asks for it gets it', async () 
   project('0.2.0');
 });
 
+test('a project with several releases pushes all of them, or those that are named', async () => {
+  const several = (tools) => project('0.5.0', `layer = "alpine"\n[releases."acme/one"]\nlayer = "alpine"\n[releases."acme/tools"]\nlayer = "hello"\nversion = "${tools}"\ndata = ["/home"]`, 'acme/several');
+  const remote = new Remote(server.url), version = async (name) => (await remote.release(name)).version;
+  several('2.0.0');
+  assert.match((await good('push', 'acme/tools')).out, /^pushed acme\/tools@2\.0\.0 to \S+, .* sent$/);
+  await assert.rejects(remote.release('acme/one'));
+  const { out } = await good('push');
+  assert.match(out, /^pushed acme\/several@0\.5\.0 .*\npushed acme\/one@0\.5\.0 .*\nacme\/tools@2\.0\.0 is at .* already/);
+  assert.deepEqual([await version('acme/several'), await version('acme/one'), await version('acme/tools')], ['0.5.0', '0.5.0', '2.0.0']);
+  assert.deepEqual([(await remote.release('acme/tools')).data, (await remote.release('acme/one')).data], [['/home'], []]);
+  assert.equal((await good('push', '--dev')).out.split('\n').length, 3);
+
+  // One that the server refuses does not keep the others back, but the command fails.
+  several('1.0.0');
+  writeFileSync(`${dir}/subimago.toml`, readFileSync(`${dir}/subimago.toml`, 'utf8').replace('0.5.0', '0.6.0'));
+  const r = await refused(/acme\/tools: .*at 2\.0\.0 already[^]*1 of 3 releases not pushed: acme\/tools/, ['push']);
+  assert.match(r.out, /several@0\.6\.0[^]*one@0\.6\.0/);
+  // A mistake in one is found before any is sent.
+  project('0.7.0', 'layer = "alpine"\n[releases."acme/tools"]\nversion = "3.0.0"', 'acme/several');
+  await refused(/`layer` in \[releases\."acme\/tools"\]/, ['push']);
+  assert.equal(await version('acme/several'), '0.6.0');
+  await refused(/no release "acme\/other": there are acme\/several, acme\/tools/, ['push', 'acme/other']);
+  project('0.2.0');
+});
+
 test('what is missing for a push is said before anything is sent', async () => {
   const { err } = await refused(/refused the token in SUBIMAGO_PUSH_TOKEN/, ['push'], { SUBIMAGO_PUSH_TOKEN: 'wrong' });
   assert.doesNotMatch(err, /sending/);

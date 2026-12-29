@@ -34,8 +34,28 @@ layer = "python"               # with everything it was made on
 data = ["/home"]               # folders whose files belong to the user; can be left out
 ```
 
-A project makes one release. `data` cannot change later under the same name: it is a promise to those who have files there. Keeping those files
+`data` cannot change later under the same name: it is a promise to those who have files there. Keeping those files
 between visits is not built yet.
+
+### More than one
+
+`[release]` has the project's name. A project can have any number of others, with or without that one, each in a section with its name in quotes:
+
+```toml
+[layers]
+python = "recipes/python.recipe"
+tools = "recipes/tools.recipe"      # begins with FROM python
+
+[releases."acme/python"]
+layer = "python"
+data = ["/home"]
+
+[releases."acme/tools"]
+layer = "tools"
+version = "1.2.0"                   # without it, the project's
+```
+
+They share layers, and the server keeps those once.
 
 ## Push it
 
@@ -48,6 +68,10 @@ subimago build
 subimago run python                            # try it first
 subimago push
 ```
+
+This pushes all releases of the project. `subimago push acme/tools` pushes only that one. A release whose version is on the server already, with the same
+content, is left as it is. With other content the server refuses it, so give releases that change at different times a `version` each. If one is
+refused, the others are still pushed, and the command fails and says which.
 
 `push` sends only what the server does not have yet. Until all of it has arrived and was checked, nobody sees anything, so if it is
 interrupted, run it again.

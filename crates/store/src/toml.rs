@@ -18,7 +18,7 @@ impl std::fmt::Display for Value {
     }
 }
 
-/// `key = value` of a line, or the `[section]` it starts, or neither.
+/// `key = value` of a line, or the `[section]` it starts, or neither. `[releases."acme/python"]` is the section `releases.acme/python`.
 pub enum Line {
     Section(String),
     Pair(String, Value),
@@ -60,6 +60,23 @@ fn parse_list(s: &str) -> Result<(Vec<String>, &str), String> {
     }
 }
 
+/// The name of a section, whose last part can be in quotes. It has to be, as in all of TOML, if there is more in it than letters, digits, - and _.
+fn parse_section(name: &str) -> Result<String, String> {
+    let bare = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    let quoted = name.split_once('.').filter(|(_, own)| own.starts_with(['"', '\'']));
+    let (first, own) = match quoted {
+        Some((first, own)) => match parse_text(own)? {
+            Some((own, "")) => (first, Some(own)),
+            _ => return Err("unexpected text after the name in quotes".into()),
+        },
+        None => (name, None),
+    };
+    if !bare(first) {
+        return Err("a section is written [name] or [name.\"acme/python\"]: a name with a slash goes in quotes".into());
+    }
+    Ok(own.map_or(first.into(), |own| format!("{first}.{own}")))
+}
+
 pub fn parse_line(line: &str) -> Result<Line, String> {
     let only_comment = |rest: &str| rest.trim_start().is_empty() || rest.trim_start().starts_with('#');
     let line = line.trim();
@@ -68,7 +85,7 @@ pub fn parse_line(line: &str) -> Result<Line, String> {
     }
     if let Some(rest) = line.strip_prefix('[') {
         let (name, rest) = rest.split_once(']').ok_or("a section is written [name]")?;
-        return if only_comment(rest) { Ok(Line::Section(name.trim().into())) } else { Err("unexpected text after the section".into()) };
+        return if only_comment(rest) { parse_section(name.trim()).map(Line::Section) } else { Err("unexpected text after the section".into()) };
     }
     let (key, value) = line.split_once('=').ok_or("expected key = value")?;
     let value = value.trim_start();

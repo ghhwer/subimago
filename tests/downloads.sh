@@ -83,10 +83,11 @@ cat "$T/server" "$T/err"
 [ ! -s "$T/err" ]
 url="$(sed -n 's/^subimago-server on \(.*\)\/ (releases and network)$/\1/p' "$T/server")"
 sed -i.bak 's|^name = .*|name = "acme/greeter"|' subimago.toml
-printf '\n[layers]\ngreeting = "hello.recipe"\n\n[release]\nlayer = "greeting"\n' >> subimago.toml
+printf '\n[layers]\ngreeting = "hello.recipe"\n\n[release]\nlayer = "greeting"\n\n[releases."acme/plain"]\nlayer = "alpine"\nversion = "2.0.0"\n' >> subimago.toml
 subimago remote set "$url"
 subimago push
 "$server" list | grep "^acme/greeter@0.1.0 "
+"$server" list | grep "^acme/plain@2.0.0 "
 curl -fsS "$url/releases/acme/greeter" >"$T/release"
 greeting="$(cat .subimago/store/names/greeting.digest)"
 grep -x "layer $greeting" "$T/release"
@@ -116,4 +117,18 @@ if SUBIMAGO_DOWNLOADS="$T/bad" subimago init "$T/none"; then exit 1; fi
 echo "== one variable says where everything is"
 SUBIMAGO_DOWNLOADS="file://$D" subimago init "$T/none"
 [ -s "$T/none/.subimago/Image" ]
+
+echo "== uninstall, and install again"
+touch "$HOME/.local/bin/other"
+sh "$D/uninstall.sh" | tee "$T/out"
+grep "^kept $HOME/.local/share/subimago-server" "$T/out"
+[ "$(ls "$HOME/.local/bin")" = other ]
+[ ! -e "$HOME/.cache/subimago" ]
+[ -s "$HOME/.local/share/subimago-server/server.toml" ] && [ -s "$T/none/.subimago/Image" ]
+SUBIMAGO_BIN="$T/server-bin" sh "$D/uninstall.sh"
+[ ! -e "$T/server-bin/subimago-server" ]
+sh "$D/uninstall.sh" | grep "nothing to remove"
+if sh "$D/uninstall.sh" --all; then exit 1; fi
+SUBIMAGO_DOWNLOADS="$D" sh "$D/install.sh"
+(cd "$T/none" && subimago layer show alpine)
 echo "== all good"
