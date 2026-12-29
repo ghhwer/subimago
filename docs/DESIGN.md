@@ -53,7 +53,7 @@ network" needs a relay somewhere. Decisions:
 As built:
 
 - The gateway is sans-I/O: it takes ethernet frames and emits relay-protocol frames, so
-  the wasm module still has no imports and the host is the `Transport`.
+  the wasm module has no import for it and the host is the `Transport`.
 - The guest's SYN is held until the outside connection succeeds, so `connect` reports the
   real result. DHCP and DNS are answered by hand-written code; smoltcp does ARP, ICMP echo
   (to the gateway) and TCP. UDP flows and pings to other hosts are passed to the host
@@ -89,7 +89,7 @@ terminal or file operation. The guest's kernel brings the flow control, so one t
 - **Only the host opens streams.** One from the guest is refused. The agent tries one when it is ready: until the device has
   seen that, streams wait, so nothing has to be timed or repeated.
 - **Frames**, in the relay's format, carry the streams between the module and its host (`sm_vsock_take`, `sm_vsock_deliver`),
-  so the module still has no imports. Without `sm_vsock_attach` the device does not exist.
+  so the module has no import for it. Without `sm_vsock_attach` the device does not exist.
 - **Limits**: 64 streams, 256 KiB on the way in each direction of each, and 256 KiB of input a command has not read, which
   leaves room for signals. The host treats everything that comes back as untrusted.
 - **Ends.** Each command has a session of its own. It is over when its own process ends, whatever that left running. When the
@@ -113,7 +113,7 @@ instructions, plus LSE atomics and CRC32. `Cpu::run` interprets decoded blocks a
   dropped when the guest invalidates its instruction cache.
 - **Wasm JIT** (`crates/core/src/jit.rs`, `jit_simd.rs`). WebAssembly cannot patch its own code, so the emulator *writes* a wasm
   module into an outbox and the host compiles it between `run()` slices. All regions found in one slice are one module, which
-  puts its functions into the emulator's own function table itself. The emulator still has no imports; compiled code imports
+  puts its functions into the emulator's own function table itself. The emulator has no import for that; compiled code imports
   the emulator's memory and a few helpers.
   - A *region* is a hot block (2400 hits) and what its direct branches reach on the same physical page, up to 400
     instructions. The dominator tree gives structured control flow, so guest loops are wasm loops, and registers stay in

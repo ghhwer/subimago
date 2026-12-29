@@ -37,14 +37,13 @@ const counts = (sm) => new BigUint64Array(sm.raw.memory.buffer, sm.counts, 16);
 const state = (sm) => new BigUint64Array(sm.mem.slice(sm.x.sm_ret_ptr(), sm.x.sm_ret_ptr() + sm.x.sm_ret_len()).buffer);
 const sameRam = (a, b) => Buffer.compare(Buffer.from(a.ramWords().buffer, a.ramWords().byteOffset, a.ramWords().byteLength), Buffer.from(b.ramWords().buffer, b.ramWords().byteOffset, b.ramWords().byteLength)) === 0;
 
-test('the module exports a growable function table and still needs no imports', async () => {
+test('the module exports a growable function table', async () => {
   const mod = await WebAssembly.compile(readFileSync(wasm));
-  assert.deepEqual(WebAssembly.Module.imports(mod), []);
   const names = WebAssembly.Module.exports(mod).map((e) => e.name);
   for (const n of ['__indirect_function_table', 'sm_jit_slots', 'sm_jit_enable', 'sm_jit_outbox_ptr', 'sm_jit_ack', 'sm_jit_ld', 'sm_jit_st']) {
     assert.ok(names.includes(n), n);
   }
-  const { instance } = await WebAssembly.instantiate(readFileSync(wasm), {});
+  const { instance } = await WebAssembly.instantiate(readFileSync(wasm), { env: { clock_ms: () => 0 } });
   const t = instance.exports.__indirect_function_table;
   const wide = typeof t.length === 'bigint'; // wasm64: table64, indices are BigInt
   const before = BigInt(t.length);

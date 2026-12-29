@@ -6,8 +6,8 @@ the same device tree, PSCI calls and per-core timers, so the same kernel image r
 | | Taking turns (default) | At once (`--processes` in the CLI, Workers in the page) |
 |---|---|---|
 | Cores run | one after another on the emulator's thread, `quantum` instructions each (4096) | each in its own host process or Worker |
-| Deterministic | yes, unless it is given the host's clock: same input, same run, same instruction counts | no |
-| Guest time | instructions retired (a round of turns lasts as long as its longest turn), or the host's clock, see below | the host's clock |
+| Deterministic | with `fast_forward`: same input, same run, same instruction counts | no |
+| Guest time | the host's clock; with `fast_forward`, instructions retired: a round of turns lasts as long as its longest turn | the host's clock |
 | Host speed-up | none (the same work, in slices) | up to the number of host cores |
 | Works in | the browser (wasm32 and wasm64), CLI | CLI on Linux; the page, where memory can be shared (see below); wasm under Node (`scripts/threads-wasm.mjs`) |
 | Tests | `tests/jit.test.mjs` boots 4 cores in lock step with and without the JIT | an atomics test and Linux on 4 processes (`crates/machine/tests`), Linux on 4 Workers (`make test-threads`) |
@@ -16,13 +16,17 @@ the same device tree, PSCI calls and per-core timers, so the same kernel image r
 
 `Machine` keeps the running core in `cpu` and the others in `slots`; a turn swaps a `Core` (registers, system registers,
 TLB, exclusive monitor) in and out. The decoded blocks and the compiled code are shared, since they are keyed by
-physical address. Time advances by the longest turn of each round, so four busy cores see the same time as one. Idle
-cores are skipped (`wfi` with nothing pending); when none can run, time jumps to the next timer.
+physical address. Idle cores are skipped (`wfi` with nothing pending).
 
-**Time.** Counted in instructions, guest time is the same in every run, but on a fast host a busy guest's clock runs ahead. Tests and
-`--fast-forward` count it so. Otherwise whoever calls `run` also says what the host's clock shows, before and after it
-(`Machine::run_at`, `sm_host_time`, `realTime` in `sdk/emulator.js`). Within a run time still passes with the instructions, as
-many to a tick as the host has lately managed. If the guest got ahead, it goes slower until the two agree: it never goes back.
+Tests and the CLI's `--fast-forward` count time in instructions: it advances by the longest turn of each round, so four busy
+cores see the same time as one, and when none can run it jumps to the next timer.
+
+## Time
+
+`crates/machine/src/clock.rs` is the one place that reads the host's clock (natively the TSC, calibrated once; in wasm the
+function `clock_ms`, the module's only import besides shared memory). It is read when the guest reads its counter or sets a timer,
+when a core sleeps or wakes, and every 131072 instructions to see whether a timer is due. Not more often, because on some
+hosts it takes microseconds. Workers' clocks can differ a little, so the latest time anyone was told is shared: it never goes back.
 
 ## At once
 
@@ -34,7 +38,6 @@ gets control back for console output or network requests. Each core runs a `Cpu<
 - **Interrupts and invalidations** are flags: an interrupt sets the target's flag and wakes it; a broadcast `tlbi` or `ic` is a
   request the target serves at its next slice.
 - **The interrupt controller** is shared, behind a lock.
-- **Time** is the host's clock (natively, the TSC, calibrated once).
 
 ### Natively: processes
 
@@ -55,16 +58,14 @@ Threads, which this replaced, were as fast (four cores, seconds, medians of 3):
 
 The same loop, built with shared memory and atomics (`make web-threads`, which needs `rust-src` as the wasm64 build does):
 
-- The module **imports** its memory (shared memory must be created by the host). The ordinary modules still import nothing,
-  and there is a test that says so.
+- The module **imports** its memory (shared memory must be created by the host). The ordinary modules import only the
+  clock, and there is a test that says so.
 - One instance of the module per core, each in its own Worker, all on the same memory. The page's emulator Worker boots the
   machine, calls `sm_mt_prepare`, then `sm_run` as before. A core's Worker gives its instance a stack and TLS block from
   the shared heap (`__stack_pointer`, `__wasm_init_tls`), calls `sm_mt_core_new(h)`, then `sm_mt_core_slice()` in a loop.
   `scripts/threads-wasm.mjs` is a working driver in Node.
 - Each core installs its own compiled code (`sm_mt_jit_*`) into its own instance's function table.
-- Sleeping is `memory.atomic.wait32`/`notify`. The module also imports `clock_ms`, the clock it goes by. Reading it
-  can take microseconds, so a core does it about once a millisecond and when it wakes, and goes by its instructions in between, as
-  above. The cores share the latest time any of them has seen, so it never goes back from one to another.
+- Sleeping is `memory.atomic.wait32`/`notify`.
 - Serving the page needs `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`;
   `examples/demo/serve.py` sends both. The server with the layers can be elsewhere: `subimago-server` allows it. The page must also be a secure context: localhost or https.
 

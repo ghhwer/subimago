@@ -325,8 +325,7 @@ fn main() {
         }
     };
     let code = loop {
-        // --fast-forward counts instructions instead, for the same run every time.
-        let stop = if fast_forward { m.run(2_000_000) } else { m.run_at(2_000_000, || started.elapsed().as_nanos() as u64 / 100) };
+        let stop = m.run(2_000_000);
         let chunk = m.take_output();
         out.write_all(&chunk).and_then(|_| out.flush()).ok();
         if let Some(needle) = &until {
@@ -351,7 +350,7 @@ fn main() {
         // Deliver input. When the guest is idle, wait for it (or the network, or its next timer) instead of spinning.
         let mut events = Vec::new();
         if let Stop::Sleep(ticks) = stop {
-            // 10 MHz timebase: 1 tick = 100 ns. Wake early on an event; tell the guest how long it really slept.
+            // 10 MHz timebase: 1 tick = 100 ns. Wake early on an event; tell the guest how long it slept, if its time is counted.
             let began = Instant::now();
             events.extend(rx.recv_timeout(Duration::from_nanos(ticks.saturating_mul(100))).ok());
             m.skip_time((began.elapsed().as_nanos() as u64 / 100).min(ticks));

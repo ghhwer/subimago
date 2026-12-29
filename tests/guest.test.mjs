@@ -15,7 +15,7 @@ const dec = new TextDecoder();
 
 /** A machine that runs by itself, as in sdk/worker.js. */
 async function boot({ cores = Number(process.env.CORES ?? 1), kernel = 'Image' } = {}) {
-  const sm = (await Subimago.load(readFileSync(wasm))).create({ ramMib: 256, fastForward: false, realTime: true, cores });
+  const sm = (await Subimago.load(readFileSync(wasm))).create({ ramMib: 256, fastForward: false, cores });
   sm.enableJit();
   const digest = readFileSync(`${linux}store/names/alpine.digest`, 'utf8').trim();
   sm.putBlob(readFileSync(`${linux}store/${digest}`));
@@ -36,12 +36,11 @@ async function boot({ cores = Number(process.env.CORES ?? 1), kernel = 'Image' }
       if (r === 'exit' || r === 'reboot') { m.guest.end('the machine powered off'); return; }
       if (r === 'fetch') { for (const d of sm.fsWanted()) sm.putBlob(readFileSync(`${linux}store/${d}`)); sm.fsResume(); continue; }
       if (r === 'sleep' || r === 'idle') {
-        const began = performance.now(), ticks = sm.sleepTicks;
+        const ticks = sm.sleepTicks;
         let timer;
         await Promise.race([new Promise((f) => { wake = f; }), new Promise((f) => { if (r === 'sleep') timer = setTimeout(f, ticks / TICKS_PER_MS); })]);
         clearTimeout(timer);
         wake = null;
-        if (r === 'sleep') sm.skipTime(Math.min(ticks, Math.floor((performance.now() - began) * TICKS_PER_MS)));
       } else await new Promise((f) => setImmediate(f));
     }
   })();

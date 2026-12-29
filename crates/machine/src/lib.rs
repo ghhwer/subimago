@@ -7,6 +7,7 @@
 
 #![cfg_attr(all(target_family = "wasm", target_feature = "atomics"), feature(stdarch_wasm_atomic_wait))]
 
+mod clock;
 mod dtb;
 mod fdt;
 mod gic;

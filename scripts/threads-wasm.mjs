@@ -8,8 +8,7 @@
 import { Worker, isMainThread, workerData, parentPort } from 'node:worker_threads';
 import { readFileSync, writeSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
-import { Subimago, TICKS_PER_MS } from '../sdk/emulator.js';
-import { clock_ms } from '../sdk/cores.js';
+import { Subimago, TICKS_PER_MS, clock_ms } from '../sdk/emulator.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const WASM = process.env.THREADS_WASM ?? `${root}target/wasm-mt/wasm32-unknown-unknown/release/subimago_web.wasm`;
@@ -76,7 +75,7 @@ if (!isMainThread) {
   const bytes = readFileSync(WASM);
   const module = await WebAssembly.compile(bytes);
   const memory = new WebAssembly.Memory({ initial: 256, maximum: 16384, shared: true });
-  const sm = await Subimago.load(bytes, { env: { memory, clock_ms } });
+  const sm = await Subimago.load(bytes, { env: { memory } });
   const alloc = (n) => sm.x.sm_alloc(n);
   setupThread(sm.raw, alloc, 0);
   sm.create({ ramMib: 256, firmware: true, fastForward: !realTime, cores });

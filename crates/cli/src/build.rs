@@ -251,13 +251,12 @@ struct Guest<F: Fn(Vec<u8>) + Clone + Send + 'static> {
     streams: u32,
     /// Its agent has answered.
     met: bool,
-    began: Instant,
 }
 
 impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
     /// Run a slice of the guest and do its networking.
     fn step(&mut self) -> Result<(), String> {
-        let stop = self.m.run_at(2_000_000, || self.began.elapsed().as_nanos() as u64 / 100);
+        let stop = self.m.run(2_000_000);
         self.console.extend(self.m.take_output());
         self.console.drain(..self.console.len().saturating_sub(4096));
         self.sockets.run(&self.m.net_commands());
@@ -266,12 +265,10 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
             Stop::Reboot => return Err("the guest rebooted".into()),
             Stop::Fetch => return Err("the store is missing chunks of the base".into()),
             Stop::Sleep(ticks) => {
-                // 10 MHz timebase. Wake early for the network; tell the guest how long it slept.
-                let began = Instant::now();
+                // 10 MHz timebase. Wake early for the network.
                 if let Ok(frames) = self.net.recv_timeout(Duration::from_nanos(ticks.saturating_mul(100))) {
                     self.m.net_deliver(&frames).expect("frames from our own sockets");
                 }
-                self.m.skip_time((began.elapsed().as_nanos() as u64 / 100).min(ticks));
             }
             Stop::Idle => {
                 if let Ok(frames) = self.net.recv_timeout(Duration::from_millis(10)) {
@@ -481,7 +478,7 @@ pub fn build(o: &Options) -> Result<Built, String> {
         let sockets = net::Host::new(true, move |frames| {
             let _ = tx.send(frames);
         });
-        let g = guest.insert(Guest { m, sockets, net: rx, console: Vec::new(), streams: 0, met: false, began: Instant::now() });
+        let g = guest.insert(Guest { m, sockets, net: rx, console: Vec::new(), streams: 0, met: false });
         eprintln!("subimago: booting ({memory} MiB of memory, {disk} MiB of disk, {cores} core{})", if cores == 1 { "" } else { "s" });
         g.command("true", Instant::now() + Duration::from_secs(300))?;
 

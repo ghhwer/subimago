@@ -65,7 +65,7 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 - No URL in `sdk/` may be relative to the page: use `import.meta.url` or an option. The worker's own base is `/sdk/`.
 - Releases and the network come from another address than the page (`subimago-server`). What it sends needs CORS.
 - Layers, stacks and kernels are not in the public API: an app names a release. Don't bring them back for the demo's sake.
-- The emulator module has no imports. Keep it that way; there is a test.
+- The emulator module depends on nothing: all it imports is a clock, which `sdk/emulator.js` gives it. Keep it that way; there is a test.
 - The same Rust builds for wasm32 and wasm64. Every integer crossing to JS is 64-bit
   (`sm_jit_ld` and `sm_jit_st` take a `u32` size, but only compiled code calls them).
   `sdk/emulator.js` converts.

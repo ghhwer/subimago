@@ -1,6 +1,8 @@
+use crate::clock::{Clock, LOOK};
 use crate::dtb::{self, DtbConfig};
 use crate::psci::{self, PsciEnv};
 use crate::soc::{Soc, MAX_CORES, RAM_BASE};
+use std::sync::Arc;
 use subimago_core::{Bus, Cpu, Core, Stats, PPI_VTIMER};
 use crate::net::{Gateway, NetConfig, NetStats};
 use crate::vfs::{self, P9Server, Vfs};
@@ -17,10 +19,11 @@ pub struct MachineConfig {
     pub ram_mib: usize,
     /// Act as the firmware: answer PSCI calls.
     pub firmware: bool,
-    /// Retired instructions per timer tick, unless the embedder says what time it is ([`Machine::run_at`]).
+    /// Retired instructions per timer tick, with `fast_forward`.
     pub instr_per_tick: u64,
-    /// When the guest idles with a timer armed: skip straight to the deadline (deterministic and
-    /// instant: tests, CI) or, if false, return [`Stop::Sleep`] so the host can wait in real time.
+    /// Guest time is counted in instructions, and when the guest idles with a timer armed it skips straight to the
+    /// deadline (deterministic and instant: tests, CI). If false, guest time is the host's clock, and [`Stop::Sleep`] is
+    /// returned so the host can wait.
     pub fast_forward: bool,
     /// Number of cores. Core 0 starts running; the others wait for PSCI `CPU_ON`.
     pub cores: usize,
@@ -45,8 +48,8 @@ pub enum Stop {
     /// (e.g. console input). Feed input, then call `run` again.
     Idle,
     /// The guest is idle until its next timer, this many `time` ticks away
-    /// (`TIMEBASE_HZ` per second). Wait that long (or until input arrives),
-    /// then report the elapsed ticks with [`Machine::skip_time`].
+    /// (`TIMEBASE_HZ` per second). Wait that long, or until input arrives. With `fast_forward` (it waits
+    /// for the network), then report the elapsed ticks with [`Machine::skip_time`].
     Sleep(u64),
     /// The guest powered off (PSCI `SYSTEM_OFF` or the test finisher).
     Exit(i32),
@@ -65,71 +68,6 @@ pub(crate) struct Slot {
     pub parked: bool,
 }
 
-/// Guest time while cores take turns: it passes with the instructions retired. Counted alone, that is the same in every run. Given
-/// the host's clock before and after each `run`, it follows that instead.
-pub(crate) struct Pace {
-    /// Guest time in ticks when `at` instructions had been counted. Idle time that was skipped goes in here.
-    pub ticks: u64,
-    at: u64,
-    /// How many instructions 1024 ticks last from there on.
-    pub pace: u64,
-    host: Option<Host>,
-}
-
-/// Instructions in a run, before there was one.
-const USUAL: u64 = 1 << 18;
-
-/// What is known of the host's clock.
-struct Host {
-    /// What it showed at guest time 0.
-    zero: u64,
-    /// What it showed, and how many instructions had been counted, when `run` was last called.
-    began: (u64, u64),
-    /// How many instructions the host really runs in 1024 ticks, and in one call of `run`.
-    speed: u64,
-    usual: u64,
-}
-
-impl Pace {
-    pub fn new(ticks: u64, instr_per_tick: u64) -> Self {
-        Self { ticks, at: 0, pace: instr_per_tick << 10, host: None }
-    }
-
-    /// For a host's clock that shows guest time.
-    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    pub fn on(mut self) -> Self {
-        self.host = Some(Host { zero: 0, began: (0, 0), speed: self.pace, usual: USUAL });
-        self
-    }
-
-    pub fn now(&self, count: u64) -> u64 {
-        self.ticks + ((count - self.at) << 10) / self.pace
-    }
-
-    pub fn before(&mut self, count: u64, host: u64) {
-        let now = self.now(count);
-        let h = self.host.get_or_insert(Host { zero: host.wrapping_sub(now), began: (0, 0), speed: self.pace, usual: USUAL });
-        h.began = (host, count);
-        let real = host.wrapping_sub(h.zero);
-        // Behind: the guest did not run for a while, or slower than expected. Ahead: time cannot go back, so it goes slower, to be right
-        // at the end of this run.
-        let ahead = now.saturating_sub(real);
-        let usual = (h.usual << 10) / h.speed;
-        let pace = h.speed as u128 * usual.max(1) as u128 / usual.saturating_sub(ahead).max(usual / 16).max(1) as u128;
-        *self = Self { ticks: now.max(real), at: count, pace: pace as u64, host: self.host.take() };
-    }
-
-    pub fn after(&mut self, count: u64, host: u64) {
-        let Some(h) = &mut self.host else { return };
-        let (did, took) = (count - h.began.1, host.saturating_sub(h.began.0));
-        // A short run says little.
-        if did >= 1 << 15 && took > 0 {
-            h.speed = (h.speed * 3 + ((did << 10) / took).clamp(1 << 6, 1 << 20)) / 4;
-            h.usual = did;
-        }
-    }
-}
-
 pub struct Machine {
     // Before `cpu`: the cores stop before the devices go.
     pub(crate) mt: Option<crate::mt::Mt>,
@@ -137,10 +75,14 @@ pub struct Machine {
     pub(crate) cfg: MachineConfig,
     pub(crate) cur: usize,
     pub(crate) slots: Vec<Slot>,
-    pace: Pace,
+    /// Time skipped while the guest was idle.
+    skipped: u64,
     /// With several cores: instructions of guest time that have passed (a round of turns lasts as
     /// long as its longest turn).
     clock: u64,
+    /// The host's clock, if guest time is that, and `counted` when it was last looked at.
+    real: Option<Arc<Clock>>,
+    looked: Option<u64>,
     pub(crate) stop: Option<Stop>,
     rng_seed: Vec<u8>,
 }
@@ -152,10 +94,14 @@ impl Machine {
         cfg.quantum = cfg.quantum.clamp(1, 1 << 30);
         let soc = Soc::new(cfg.ram_mib.checked_mul(1 << 20).expect("guest RAM size does not fit this build's address space"), cfg.cores, cfg.processes);
         let mut cpu = Cpu::new(soc);
-        let pace = Pace::new(0, cfg.instr_per_tick);
-        cpu.pace = pace.pace;
+        cpu.instr_per_tick = cfg.instr_per_tick;
+        // Cores that run at once make their own, to share.
+        let real = (!cfg.fast_forward && !cfg.processes).then(|| Arc::new(Clock::new(0)));
+        if let Some(c) = real.clone() {
+            cpu.clock = Some(Box::new(move || c.now()));
+        }
         let slots = (0..cfg.cores).map(|h| Slot { core: Core::new(h), running: h == 0, parked: false }).collect();
-        Self { mt: None, cpu, cfg, cur: 0, slots, pace, clock: 0, stop: None, rng_seed: Vec::new() }
+        Self { mt: None, cpu, cfg, cur: 0, slots, skipped: 0, clock: 0, real, looked: None, stop: None, rng_seed: Vec::new() }
     }
 
     /// Attach a guest filesystem, shown to Linux as a virtio-9p device with this mount tag.
@@ -302,35 +248,30 @@ impl Machine {
     /// Current guest time in timer ticks.
     pub fn now(&self) -> u64 {
         if let Some(m) = &self.mt {
-            return m.sh.now();
+            return m.sh.clock.now();
         }
-        self.pace.now(self.counted())
+        match &self.real {
+            Some(c) => c.now(),
+            None => self.counted() / self.cfg.instr_per_tick + self.skipped,
+        }
     }
 
-    /// The instructions that guest time goes by.
     fn counted(&self) -> u64 {
         if self.slots.len() > 1 { self.clock } else { self.cpu.h.retired() }
     }
 
-    /// Like `run`, with guest time following the host's `clock` (in ticks, from any start). Not reproducible.
-    pub fn run_at(&mut self, budget: u64, clock: impl Fn() -> u64) -> Stop {
-        self.before_run(clock());
-        let stop = self.run(budget);
-        self.after_run(clock());
-        stop
-    }
-
-    /// For who cannot use `run_at`: what the host's clock shows just before `run`, and just after it. Cores that run at once
-    /// read it themselves.
-    pub fn before_run(&mut self, host: u64) {
-        if self.mt.is_none() && !self.cfg.processes {
-            self.pace.before(self.counted(), host);
-            self.cpu.pace = self.pace.pace;
+    /// The time for this round of turns. The host's clock is not read for each: see [`LOOK`].
+    fn look(&mut self) -> u64 {
+        let n = self.counted();
+        // Nobody runs: it matters when exactly the next timer is due.
+        let idle = self.slots.iter().all(|s| s.parked || !s.running);
+        match &self.real {
+            Some(c) if !idle && self.looked.is_some_and(|at| n - at < LOOK) => c.last(),
+            _ => {
+                self.looked = Some(n);
+                self.now()
+            }
         }
-    }
-
-    pub fn after_run(&mut self, host: u64) {
-        self.pace.after(self.counted(), host);
     }
 
     /// Instructions retired by all cores.
@@ -348,12 +289,10 @@ impl Machine {
         }
     }
 
-    /// Advance guest time by `ticks` without executing anything (the host waited while the guest slept).
+    /// Advance guest time by `ticks` without executing anything (the host waited while the guest slept). For time that is
+    /// counted: on the host's clock it has passed.
     pub fn skip_time(&mut self, ticks: u64) {
-        // Cores that run at once have the host's clock, on which it has passed.
-        if self.mt.is_none() {
-            self.pace.ticks += ticks;
-        }
+        self.skipped += ticks;
     }
 
     pub fn push_input(&mut self, bytes: &[u8]) {
@@ -365,8 +304,7 @@ impl Machine {
     }
 
     /// Devices, timers and interrupt lines, brought up to date.
-    fn poll(&mut self) {
-        let now = self.now();
+    fn poll(&mut self, now: u64) {
         self.cpu.bus.service(now);
         for h in 0..self.slots.len() {
             let level = self.core(h).timer_deadline().is_some_and(|d| now >= d);
@@ -426,6 +364,7 @@ impl Machine {
     }
 
     fn run_inner(&mut self, budget: u64) -> Stop {
+        self.looked = None; // the caller may have waited
         let mut left = budget;
         while left > 0 {
             let (stop, did) = self.round(left.min(self.cfg.quantum), None);
@@ -449,11 +388,11 @@ impl Machine {
         if let Some(code) = self.cpu.bus.exit {
             return (Stop::Exit(code), all);
         }
-        self.poll();
+        let now = self.look();
+        self.poll(now);
         if self.cpu.bus.virtio.as_ref().is_some_and(|v| v.parked()) {
             return (Stop::Fetch, all);
         }
-        let now = self.now();
         let mut ran = false;
         for h in 0..self.slots.len() {
             if !self.slots[h].running {
@@ -477,10 +416,9 @@ impl Machine {
         }
         self.clock += all.iter().max().unwrap();
         if !ran {
-            let now = self.now();
             match self.next_wakeup(now) {
                 // Time is not skipped while the outside world may still answer.
-                Some(t) if self.cfg.fast_forward && !self.net_waiting() => self.pace.ticks += t - now,
+                Some(t) if self.cfg.fast_forward && !self.net_waiting() => self.skipped += t - now,
                 Some(t) => return (Stop::Sleep(t - now), all),
                 None => return (Stop::Idle, all),
             }
@@ -518,46 +456,6 @@ impl PsciEnv for Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Runs of 300000 instructions on a host that does `mips(i)` of them in a microsecond, with `away(i)` ticks between two runs. Returns
-    /// how far guest time was from the host's after a run, at most, not counting the first 50.
-    fn worst(mips: impl Fn(u64) -> u64, away: impl Fn(u64) -> u64) -> u64 {
-        let zero = 5_000_000;
-        let (mut p, mut host, mut count, mut last, mut worst) = (Pace::new(0, 10), zero, 0, 0, 0);
-        for i in 0..2000 {
-            p.before(count, host);
-            for part in 0..=3 {
-                let now = p.now(count + part * 100_000);
-                assert!(now >= last, "time went back in run {i}");
-                last = now;
-            }
-            count += 300_000;
-            host += 300_000 * TICKS_PER_US / mips(i);
-            p.after(count, host);
-            if i >= 50 {
-                worst = worst.max((host - zero).abs_diff(p.now(count)));
-            }
-            host += away(i);
-        }
-        worst
-    }
-
-    #[test]
-    fn guest_time_follows_the_hosts_and_never_goes_back() {
-        let ms = 1000 * TICKS_PER_US;
-        for mips in [5, 40, 100, 400, 2000] {
-            assert!(worst(|_| mips, |_| 0) <= ms / 10, "{mips} MIPS");
-            assert!(worst(|_| mips, |i| i % 7 * 3 * ms) <= ms / 10, "{mips} MIPS, with pauses");
-        }
-        // A host that is ten times as fast now and then is off by a few runs, no more.
-        assert!(worst(|i| if i / 40 % 2 == 0 { 40 } else { 400 }, |_| 0) <= 25 * ms);
-    }
-
-    #[test]
-    fn without_the_hosts_clock_time_is_counted_in_instructions() {
-        let p = Pace::new(7, 10);
-        assert_eq!([0, 9, 10, 12_345_678_901].map(|n| p.now(n)), [7, 7, 8, 1_234_567_897]);
-    }
 
     fn fake_image(size: u64) -> Vec<u8> {
         let mut img = vec![0u8; 4096];

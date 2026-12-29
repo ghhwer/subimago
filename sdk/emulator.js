@@ -4,6 +4,9 @@
  * Whether this engine can run the 64-bit-memory build (wasm64 / memory64: >4 GiB of guest RAM).
  * The module is a tiny one declaring a 64-bit memory.
  */
+/** The clock the module imports, in milliseconds. All Workers of a page count from the same moment. */
+export const clock_ms = () => performance.timeOrigin + performance.now();
+
 export const hasMemory64 = () => WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1]));
 
 // The module's ABI is 64-bit integers throughout (identical for the wasm32 and wasm64 builds), which
@@ -49,13 +52,13 @@ const unhex = (s) => Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16
 export class Subimago {
   /**
    * @param {BufferSource | WebAssembly.Module | Response | string} source wasm bytes, a compiled module, a fetch Response, or a URL
-   * @param {WebAssembly.Imports} [imports] none for the ordinary module; the build with threads imports its shared memory
+   * @param {WebAssembly.Imports} [imports] for the build with threads: its shared memory. The clock is always given
    */
   static async load(source, imports = {}) {
     let bytes = source;
     if (typeof source === 'string') bytes = await fetch(source);
     if (typeof Response !== 'undefined' && bytes instanceof Response) bytes = await bytes.arrayBuffer();
-    const made = await WebAssembly.instantiate(bytes, imports);
+    const made = await WebAssembly.instantiate(bytes, { env: { clock_ms, ...imports.env } });
     const instance = made.instance ?? made; // given a module, it returns the instance itself
     return new Subimago(instance.exports, imports.env?.memory);
   }
@@ -134,15 +137,12 @@ export class Subimago {
   }
 
   /**
-   * @param {{ramMib?: number, firmware?: boolean, fastForward?: boolean, realTime?: boolean, cores?: number, quantum?: number}} [o]
-   *   firmware: answer PSCI calls, as Linux needs. fastForward: skip idle time instantly (tests); false: run() returns
-   *   'sleep' and the host waits sleepTicks / TICKS_PER_MS milliseconds, then calls skipTime().
-   *   realTime: the guest's clock follows this computer's, for who waits in real time too. false: it goes by the instructions run, the same
-   *   in every run (tests). Cores with Workers of their own always have the real one.
+   * @param {{ramMib?: number, firmware?: boolean, fastForward?: boolean, cores?: number, quantum?: number}} [o]
+   *   firmware: answer PSCI calls, as Linux needs. fastForward: the guest's time is counted in instructions, and idle time is
+   *   skipped instantly (tests); false: it is the real time, run() returns 'sleep' and the host waits sleepTicks / TICKS_PER_MS milliseconds.
    *   cores: how many cores the guest sees (1 to 16); they take turns on this thread, `quantum` instructions at a time.
    */
-  create({ ramMib = 256, firmware = true, fastForward = true, realTime = false, cores = 1, quantum = 0 } = {}) {
-    this._realTime = realTime;
+  create({ ramMib = 256, firmware = true, fastForward = true, cores = 1, quantum = 0 } = {}) {
     if (cores > 1 || quantum) this._check(this.x.sm_create_smp(ramMib, firmware ? 1 : 0, fastForward ? 1 : 0, cores, quantum));
     else this._check(this.x.sm_create(ramMib, firmware ? 1 : 0, fastForward ? 1 : 0));
     return this;
@@ -199,10 +199,7 @@ export class Subimago {
 
   /** Run up to `budget` instructions: 'budget' | 'idle' | 'exit' | 'reboot'. */
   run(budget) {
-    const tell = (ran) => { if (this._realTime) this.x.sm_host_time(BigInt(Math.floor(performance.now() * TICKS_PER_MS)), ran); };
-    tell(0);
     const r = STOP[this._check(this.x.sm_run(budget))];
-    tell(1);
     if (this.jit) {
       const t = performance.now();
       this._jitInstall();
@@ -243,7 +240,7 @@ export class Subimago {
   /** After run() returned 'sleep': how many ticks until the guest's next timer. */
   get sleepTicks() { return Number(this.x.sm_sleep_ticks()); }
 
-  /** Tell the guest `ticks` of time passed while the host waited. Cores with Workers of their own know it already. */
+  /** With fastForward, tell the guest `ticks` of time passed while the host waited all the same (for the network). */
   skipTime(ticks) { this.x.sm_skip_time(BigInt(Math.max(0, Math.floor(ticks)))); }
 
   _ret() {

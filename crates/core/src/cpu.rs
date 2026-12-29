@@ -274,10 +274,10 @@ pub struct Cpu<B: Bus> {
     /// Per RAM page: 0 while no code was decoded from it, else a count that invalidations advance.
     pub(crate) page_gen: Vec<u32>,
     pub(crate) jit: crate::jit::Jit,
-    /// How many instructions 1024 ticks of `time` last.
-    pub pace: u64,
-    /// Reads the current time for an embedder with a real clock. It is given what the time would be by `pace`.
-    pub clock: Option<Box<dyn Fn(u64) -> u64>>,
+    /// `time` ticks per this many instructions; 0: `h.time` is brought up to date by the embedder.
+    pub instr_per_tick: u64,
+    /// Reads the current time for an embedder with a real clock.
+    pub clock: Option<Box<dyn Fn() -> u64>>,
 }
 
 pub(crate) fn slot_of(pa: u64) -> usize {
@@ -301,7 +301,7 @@ impl<B: Bus> Cpu<B> {
             blocks,
             page_gen: vec![0; len >> 12],
             jit: crate::jit::Jit::new(),
-            pace: 10 << 10,
+            instr_per_tick: 10,
             clock: None,
         }
     }
@@ -342,20 +342,26 @@ impl<B: Bus> Cpu<B> {
 
     /// Guest time (`cntvct`) right now.
     pub fn now(&self) -> u64 {
-        let counted = self.h.time + ((self.h.retired() - self.h.time_at) << 10) / self.pace;
-        self.clock.as_ref().map_or(counted, |c| c(counted))
+        if let Some(c) = &self.clock {
+            return c();
+        }
+        self.h.time + (self.h.retired() - self.h.time_at) / self.instr_per_tick
     }
 
     /// Say what time it is; it advances from here with the instructions retired.
     pub fn set_time(&mut self, now: u64) {
         self.h.time = now;
         self.h.time_at = self.h.retired();
-        self.update_timer();
+        self.timer_at(now);
     }
 
     /// Bring the timer's interrupt and the interrupt line up to date.
     pub(crate) fn update_timer(&mut self) {
-        let level = self.h.timer_deadline().is_some_and(|d| self.now() >= d);
+        self.timer_at(self.now());
+    }
+
+    fn timer_at(&mut self, now: u64) {
+        let level = self.h.timer_deadline().is_some_and(|d| now >= d);
         self.bus.set_ppi(self.h.core, PPI_VTIMER, level);
         self.h.irq = self.bus.irq_line(self.h.core);
     }

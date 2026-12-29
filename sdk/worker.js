@@ -175,15 +175,13 @@ async function loop() {
       continue;
     }
     if (r === 'sleep') {
-      // Idle until a timer: wait in real time (or until a keystroke), then tell the guest how long it slept (cores with Workers of their own know).
+      // Idle until a timer: wait for it (or for a keystroke).
       status('idle', true);
       const want = sm.sleepTicks / TICKS_PER_MS;
-      const began = performance.now();
       enter('idle');
       await Promise.race([new Promise((res) => setTimeout(res, want)), new Promise((res) => (wake = res))]);
       wake = null;
       enter('other');
-      sm.skipTime(Math.min(sm.sleepTicks, (performance.now() - began) * TICKS_PER_MS));
       continue;
     }
     if (r === 'idle') {
@@ -205,7 +203,7 @@ onmessage = async (e) => {
     if (m.type === 'start') {
       const shared = m.threads ? await loadShared(m.wasm) : null;
       const cores = m.cores ?? 1;
-      sm = (shared?.sm ?? await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, firmware: true, fastForward: false, realTime: true, cores });
+      sm = (shared?.sm ?? await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, firmware: true, fastForward: false, cores });
       if (shared) slice = SLICE * cores; // counted over all of them
       // Compile hot blocks to wasm (see crates/core/src/jit.rs). `nojit` turns it off.
       let jitWhy = m.nojit ? 'off' : null;
