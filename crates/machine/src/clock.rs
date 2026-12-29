@@ -5,7 +5,7 @@
 use crate::machine::TICKS_PER_US;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 #[cfg(not(target_family = "wasm"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// How many instructions a core runs, at most, before the clock is read to see whether a timer is due: a millisecond or less at full
 /// speed. Not every slice, because on some hosts reading it takes as long as running one.
@@ -94,7 +94,7 @@ impl Host {
         {
             let tsc0 = unsafe { core::arch::x86_64::_rdtsc() };
             // Calibrate over a few milliseconds.
-            while t0.elapsed() < Duration::from_millis(4) {
+            while t0.elapsed() < std::time::Duration::from_millis(4) {
                 std::hint::spin_loop();
             }
             let (tsc1, ns) = (unsafe { core::arch::x86_64::_rdtsc() }, t0.elapsed().as_nanos() as u64);
