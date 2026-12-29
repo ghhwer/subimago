@@ -21,6 +21,8 @@ use subimago_machine::vfs::{hex, parse_hex};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXPECTED: Option<&str> = option_env!("SUBIMAGO_KERNEL_SHA256");
 const DOWNLOADS: &str = "https://github.com/ghhwer/subimago/releases/download";
+/// The environment variable with another place, a folder or an address, for trying builds that are not public. `scripts/install.sh` reads it too.
+const DOWNLOADS_FROM: &str = "SUBIMAGO_DOWNLOADS";
 use subimago_store::INITRAMFS;
 /// Next to the kernel: the checksum of the archive it came from. Without it, the kernel is one that somebody built.
 const MARK: &str = "download.sha256";
@@ -218,7 +220,8 @@ fn fill(state: &Path, want: &Wanted, from: Option<&str>, cache: Option<&Path>, f
         return Err(format!("{} is there, and was not downloaded: --force replaces the kernel and the bases. Layers are kept, with the base they were made on", own.display()));
     }
 
-    let from = from.map_or_else(|| format!("{DOWNLOADS}/v{}", want.version), String::from);
+    let from = from.map(String::from).or_else(|| std::env::var(DOWNLOADS_FROM).ok().filter(|v| !v.is_empty()));
+    let from = from.unwrap_or_else(|| format!("{DOWNLOADS}/v{}", want.version));
     let new = !state.exists();
     at(state, std::fs::create_dir_all(state))?;
     let done = (|| {

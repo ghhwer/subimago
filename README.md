@@ -156,6 +156,15 @@ Without `state` they are in `.subimago`, next to the file. That folder has a `.g
 `subimago sync` gets exactly those into `.subimago`, and `subimago build` makes the layers. To move the project to another version's kernel and
 bases, change `kernel` in `subimago.toml` and run `subimago sync`, which updates the lock file. Nothing else downloads them.
 
+To try a build that is not public, put its downloads in a folder or on a web server and say where that is. The installer, `init` and `sync` use it
+instead of GitHub, and still check every checksum. `--from` wins over it:
+
+```sh
+export SUBIMAGO_DOWNLOADS="$HOME/subimago-0.1.0"     # or http://192.168.1.10:8000
+sh "$SUBIMAGO_DOWNLOADS/install.sh"                  # or curl -fsSL "$SUBIMAGO_DOWNLOADS/install.sh" | sh
+subimago init my-app
+```
+
 This repository has a `subimago.toml` too, with `image/cache/linux`.
 `~/.config/subimago/config.toml` can have a `[build]` and a `remote` for all projects.
 

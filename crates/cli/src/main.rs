@@ -57,7 +57,7 @@ init:
   --name NAME                               the project's name, such as acme/python; default: the directory's
   --state DIR                               where the kernel and the layers go, if not in .subimago
 init and sync:
-  --from DIR|ADDRESS                        where the archive is, if not at GitHub
+  --from DIR|ADDRESS                        where the archive is, if not at GitHub; default: SUBIMAGO_DOWNLOADS
   --force                                   replace a kernel and bases that you built, or repair them
 
 run:

@@ -12,7 +12,7 @@ set -eu
 
 version='@VERSION@'
 sums='@SUMS@'
-from="${SUBIMAGO_DOWNLOADS:-https://github.com/ghhwer/subimago/releases/download/v$version}" # for trying other builds
+from="${SUBIMAGO_DOWNLOADS:-https://github.com/ghhwer/subimago/releases/download/v$version}" # a folder or an address, for trying other builds
 bin="${SUBIMAGO_BIN:-$HOME/.local/bin}"
 
 fail() {
@@ -26,7 +26,10 @@ get() {
   want="$(echo "$sums" | sed -n "s/^\([0-9a-f]\{64\}\)  $name\.tar\.gz\$/\1/p")"
   [ -n "$want" ] || fail "there is no download of $1 for $os on $cpu"
   echo "getting $1 $version for $os on $cpu"
-  curl -fsSL --retry 3 -o "$tmp/$name.tar.gz" "$from/$name.tar.gz" || fail "cannot download $from/$name.tar.gz"
+  case "$from" in
+    *://*) curl -fsSL --retry 3 -o "$tmp/$name.tar.gz" "$from/$name.tar.gz" || fail "cannot download $from/$name.tar.gz" ;;
+    *) cp "$from/$name.tar.gz" "$tmp/$name.tar.gz" || fail "cannot copy $from/$name.tar.gz" ;;
+  esac
   if command -v sha256sum >/dev/null; then
     got="$(sha256sum "$tmp/$name.tar.gz")"
   else

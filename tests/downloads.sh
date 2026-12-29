@@ -7,12 +7,12 @@ T="$(mktemp -d)"
 SERVER=
 trap '[ -z "$SERVER" ] || kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
 export HOME="$T/home" PATH="$T/home/.local/bin:$PATH"
-unset SUBIMAGO_STATE SUBIMAGO_PUSH_TOKEN SUBIMAGO_SERVER_DATA SUBIMAGO_NETWORK_TOKEN XDG_DATA_HOME SUBIMAGO_BIN XDG_CONFIG_HOME XDG_CACHE_HOME
+unset SUBIMAGO_STATE SUBIMAGO_DOWNLOADS SUBIMAGO_PUSH_TOKEN SUBIMAGO_SERVER_DATA SUBIMAGO_NETWORK_TOKEN XDG_DATA_HOME SUBIMAGO_BIN XDG_CONFIG_HOME XDG_CACHE_HOME
 mkdir -p "$HOME" "$T/project"
 cd "$T/project"
 
 echo "== install"
-SUBIMAGO_DOWNLOADS="file://$D" sh "$D/install.sh"
+SUBIMAGO_DOWNLOADS="$D" sh "$D/install.sh"
 [ "$(command -v subimago)" = "$HOME/.local/bin/subimago" ]
 subimago --version
 [ ! -e "$HOME/.local/bin/subimago-server" ] # a program of its own
@@ -24,7 +24,7 @@ for command in "run alpine" "build" "layer list" "config set build.cores 2" "syn
   grep "subimago init" "$T/err"
 done
 [ -z "$(ls -A)" ]
-subimago init --from "$D"
+SUBIMAGO_DOWNLOADS=/nowhere subimago init --from "$D" # what is given on the command line wins
 [ -s .subimago/Image ]
 subimago sync --from /nowhere | grep "were already in"
 if subimago init --from "$D" 2>"$T/err"; then exit 1; fi
@@ -110,5 +110,10 @@ if SUBIMAGO_DOWNLOADS="file://$D" SUBIMAGO_BIN="$T/none" sh "$D/install.sh" --se
 [ ! -e "$T/none/subimago" ]
 rm -r "$HOME/.cache/subimago"
 if subimago init "$T/none" --from "$T/bad"; then exit 1; fi
+if SUBIMAGO_DOWNLOADS="$T/bad" subimago init "$T/none"; then exit 1; fi
 [ ! -e "$T/none" ]
+
+echo "== one variable says where everything is"
+SUBIMAGO_DOWNLOADS="file://$D" subimago init "$T/none"
+[ -s "$T/none/.subimago/Image" ]
 echo "== all good"
