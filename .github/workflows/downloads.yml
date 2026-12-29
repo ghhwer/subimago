@@ -1,23 +1,11 @@
 # Builds what is offered for download, and uses it on every system it is for, as someone would who has nothing else.
 # A tag such as v0.1.0 also puts it on GitHub as a draft, which only the owner sees: publishing it is up to them.
+# Not for pull requests: it takes long, and waits for Macs. Start it by hand for a change to what it builds (`gh workflow run downloads.yml --ref BRANCH`).
 name: Downloads
 
 on:
   push:
     tags: ["v*"]
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/downloads.yml
-      - crates/**
-      - Cargo.*
-      - scripts/build-*
-      - scripts/install.sh
-      - scripts/uninstall.sh
-      - scripts/kernel.config
-      - scripts/mkinitramfs.py
-      - scripts/toolchain-env.sh
-      - tests/downloads.sh
   workflow_dispatch:
 
 permissions:
@@ -25,7 +13,6 @@ permissions:
 
 concurrency:
   group: downloads-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUST: 1.98.1 # as in tests.yml
