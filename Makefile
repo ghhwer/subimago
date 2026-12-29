@@ -3,7 +3,7 @@ CARGO ?= cargo
 NODE  ?= node
 
 
-.PHONY: help alias build wasm web web-threads serve test-web test-threads bench test test-rust test-relay baremetal programs linux layer boot check fmt clean distclean FORCE
+.PHONY: help alias build wasm web web-threads serve test-web test-threads test-install bench test test-rust test-relay baremetal programs linux layer boot check fmt clean distclean FORCE
 
 help: ## Show this help
 	@awk 'BEGIN{FS=":.*## "} /^[a-zA-Z_-]+:.*## /{printf "  \033[1m%-12s\033[0m %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -14,7 +14,7 @@ build: ## Build all crates (native, debug)
 wasm: ## Build the CPU core for wasm32 (release)
 	$(CARGO) build -p subimago-core --target wasm32-unknown-unknown --release
 
-test: test-rust test-relay test-web test-threads ## Everything: unit tests, relay e2e, plus the bare-metal and instruction-set programs when built
+test: test-rust test-relay test-web test-threads test-install ## Everything: unit tests, relay e2e, installing, plus the bare-metal and instruction-set programs when built
 
 test-rust: ## Rust unit + integration tests
 	$(CARGO) test --workspace
@@ -63,6 +63,9 @@ test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), SDK
 
 test-threads: ## Linux with a Worker per core on the shared-memory wasm build (needs rust-src and `make linux`)
 	@if $(MAKE) web-threads; then $(NODE) --test tests/threads-wasm.test.mjs; else echo "note: skipped the threaded wasm test (needs the rust-src component)"; fi
+
+test-install: ## Pack the programs for this machine, install them in a temporary home, use them there and uninstall them (needs `make linux layer`, and on Linux the musl Rust target)
+	@if [ -f image/cache/linux/store/names/alpine.digest ]; then scripts/build-downloads.py test && tests/downloads.sh; else echo "note: skipped installing (needs \`make linux layer\`)"; fi
 
 linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initramfs (~200 MB download, ~10+ min)
 	scripts/build-rootfs.sh

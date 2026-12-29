@@ -11,14 +11,16 @@ filesystem and the relay.
 |---|---|
 | `make check` | fast type-check |
 | `make test` | everything |
-| `make test-rust` / `test-web` / `test-relay` / `test-threads` | one part |
+| `make test-rust` / `test-web` / `test-relay` / `test-threads` / `test-install` | one part |
 | `make web` | rebuild the wasm modules the page serves |
 | `make bench` | time guest workloads in wasm (builds the Python and Node layers first) |
 
 - `cargo build` and `make test-web` do **not** update `sdk/*.wasm`. Run `make web`
   before trying a change in the browser.
-- What is offered for download is built by `scripts/build-downloads.py` in `.github/workflows/downloads.yml`, for a version tag or by hand, not for pull requests. Pull requests get `mac.yml`: the programs' tests on an Intel Mac, and a build for ARM. `tests/downloads.sh` uses it as a new
-  user would. A version is a tag `v` and the version in `crates/cli/Cargo.toml`, which `crates/server/Cargo.toml` shares.
+- `.github/workflows/tests.yml` tests and `downloads.yml` builds what is offered for download, for a version tag or by hand. Keep them apart: no
+  tests in the second, no release builds in the first. The tests are one suite, `make test`, on every system; an ARM Mac only for a version tag.
+- `make test-install` packs the programs for this machine and uses them as a new user would (`tests/downloads.sh`), from installing to
+  uninstalling. A version is a tag `v` and the version in `crates/cli/Cargo.toml`, which `crates/server/Cargo.toml` shares.
 - `crates/agent` runs in the guest: after a change to it, run `make layer`. Its own tests run on this machine.
 - Keep builds free of compiler warnings, on native and on both wasm targets.
 - The code is not `rustfmt`-clean. Don't run `make fmt`: it would bury your change
@@ -35,6 +37,7 @@ be built there too.
 | `make programs` | the instruction-set programs (interpreter and JIT) and the bare-metal machine tests; `make baremetal` builds only the latter |
 | `make linux` | Linux boot, JIT lock-step, process and threaded wasm tests |
 | `make linux layer web` | guest networking test (`tests/net.test.mjs`) |
+| `make linux layer`, the musl Rust target of this machine and Docker | installing (`make test-install`; the target and Docker on Linux only) |
 | `make linux layer` | layered filesystem tests, and commands, terminals and files in a real guest (`tests/guest.test.mjs`; `CORES=4` for several cores) |
 | `rustup target add aarch64-unknown-linux-musl` | building the guest's agent (`make layer`) |
 | `npm i --no-save jsdom fake-indexeddb` | page tests (`tests/page.test.mjs`) |

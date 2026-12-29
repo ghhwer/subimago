@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Use the downloads the way someone does who has nothing else: install, start a project, build a layer, run it, release it to a server.
-# Everything goes into a new home, in a temporary folder. Usage: tests/downloads.sh [DIR], the folder with the downloads
+# Everything goes into a new home, in a temporary folder. Usage: tests/downloads.sh [DIR], the folder with the downloads. `make test-install`
+# makes some for this machine, and tries those.
 set -euo pipefail
-D="$(cd "${1:-$(dirname "$0")/../image/cache/downloads}" && pwd)"
+D="$(cd "${1:-$(dirname "$0")/../image/cache/test-downloads}" && pwd)"
 T="$(mktemp -d)"
 SERVER=
 trap '[ -z "$SERVER" ] || kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
@@ -131,4 +132,21 @@ sh "$D/uninstall.sh" | grep "nothing to remove"
 if sh "$D/uninstall.sh" --all; then exit 1; fi
 SUBIMAGO_DOWNLOADS="$D" sh "$D/install.sh"
 (cd "$T/none" && subimago layer show alpine)
+
+if [ "$(uname -s)" = Linux ]; then
+  if docker info >/dev/null 2>&1; then
+    SUBIMAGO_DOWNLOADS="$D" sh "$D/install.sh" --server
+    for image in debian:10-slim alpine:3.18; do
+      echo "== $image: an old Linux, or one without glibc"
+      docker run --rm -v "$HOME/.local/bin:/programs:ro" -v "$D:/downloads:ro" "$image" sh -ec '
+        /programs/subimago-server --version
+        /programs/subimago init /project --from /downloads
+        cd /project
+        /programs/subimago run alpine --fast-forward --until "userspace is up" </dev/null' >"$T/out" 2>&1 || { cat "$T/out"; exit 1; }
+      grep "userspace is up" "$T/out"
+    done
+  else
+    echo "note: skipped the programs on an old Linux (needs docker)"
+  fi
+fi
 echo "== all good"

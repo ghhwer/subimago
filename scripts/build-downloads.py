@@ -6,10 +6,12 @@
   build-downloads.py programs TARGET   the command line and subimago-server for a Rust target. The command line knows the
                                        checksum of the `kernel` archive, which must be here already
   build-downloads.py finish            the installer, the uninstaller and SHA256SUMS, when everything else is here
+  build-downloads.py test              the same for this machine only and to be tried, not given to anyone: the kernel without
+                                       its source and licenses, and programs that are built faster. In image/cache/test-downloads
 
 The same input gives the same archives, whoever builds them and when.
 """
-import gzip, hashlib, io, json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile, urllib.request
+import gzip, hashlib, io, json, os, platform, re, shutil, stat, subprocess, sys, tarfile, tempfile, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LINUX = os.path.join(ROOT, "image/cache/linux")
@@ -252,17 +254,17 @@ of Subimago's folder first. A package of Alpine is built with `abuild` in its fo
     })
 
 
-def programs(target):
+def programs(target, built="target/downloads", faster={}):
     system = {t: s for s, t in TARGETS.items()}.get(target) or sys.exit(f"no download is made for {target}")
     archive = os.path.join(OUT, KERNEL)
     if not os.path.exists(archive):
         sys.exit(f"{archive} is not here: run `build-downloads.py kernel` first")
-    env = {**os.environ, "SUBIMAGO_KERNEL_SHA256": file_hash(archive)}
+    env = {**os.environ, **faster, "SUBIMAGO_KERNEL_SHA256": file_hash(archive)}
     flags = ["-C strip=symbols", f"--remap-path-prefix={ROOT}=/subimago", f"--remap-path-prefix={os.path.expanduser('~')}=/home"]
     if "linux-musl" in target:  # Rust brings all it takes, and the program runs on any Linux
         flags += ["-C linker=rust-lld", "-C link-self-contained=yes", "-C target-feature=+crt-static"]
     env["RUSTFLAGS"] = " ".join(flags)
-    built = os.path.join(ROOT, "target/downloads")
+    built = os.path.join(ROOT, built)
     musl = {}
     if "linux-musl" in target:
         with tarfile.open(archive) as tar:  # the same C library is in the programs
@@ -272,13 +274,15 @@ def programs(target):
     for program, folder in PROGRAMS.items():
         package = f"subimago-{folder}"
         subprocess.run(["cargo", "build", "--locked", "--release", "-p", package, "--target", target, "--target-dir", built], check=True, cwd=ROOT, env=env)
+        if "apple" in target:  # a Mac with an ARM processor does not start a program that is not signed
+            run("codesign", "--verify", os.path.join(built, target, "release", program))
         pack(f"{program}-{VERSION}-{system}.tar.gz", {
             program: os.path.join(built, target, "release", program), **own_licenses(), **rust_licenses(package, target), **musl,
         })
 
 
-def finish():
-    names = [KERNEL, KERNEL.replace(".tar.gz", "-source.tar"), *(f"{p}-{VERSION}-{s}.tar.gz" for p in PROGRAMS for s in TARGETS)]
+def finish(systems=TARGETS, source=[KERNEL.replace(".tar.gz", "-source.tar")]):
+    names = [KERNEL, *source, *(f"{p}-{VERSION}-{s}.tar.gz" for p in PROGRAMS for s in systems)]
     missing = [n for n in names if not os.path.exists(os.path.join(OUT, n))]
     if missing:
         sys.exit("missing: " + ", ".join(missing))
@@ -293,6 +297,16 @@ def finish():
     print("\n".join(sums))
 
 
+def test():
+    global OUT
+    OUT = os.path.join(ROOT, "image/cache/test-downloads")
+    shutil.rmtree(OUT, ignore_errors=True)
+    system = {"Linux": "linux", "Darwin": "macos"}[platform.system()] + "-" + {"arm64": "aarch64"}.get(platform.machine(), platform.machine())
+    pack(KERNEL, {**{n: os.path.join(LINUX, n) for n in ("Image", "initramfs-9p.cpio.gz")}, **store_files(), **{f"licenses/{n}": f for n, f in own_licenses().items()}})
+    programs(TARGETS[system], "target/test-downloads", {"CARGO_PROFILE_RELEASE_LTO": "false", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"})
+    finish([system], [])
+
+
 if __name__ == "__main__":
     match sys.argv[1:]:
         case ["kernel"]:
@@ -301,5 +315,7 @@ if __name__ == "__main__":
             programs(target)
         case ["finish"]:
             finish()
+        case ["test"]:
+            test()
         case _:
             sys.exit(__doc__)

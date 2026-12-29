@@ -1,6 +1,5 @@
-# Builds what is offered for download, and uses it on every system it is for, as someone would who has nothing else.
-# A tag such as v0.1.0 also puts it on GitHub as a draft, which only the owner sees: publishing it is up to them.
-# Not for pull requests: it takes long, and waits for Macs. Start it by hand for a change to what it builds (`gh workflow run downloads.yml --ref BRANCH`).
+# Builds what is offered for download. A tag such as v0.1.0 also puts it on GitHub as a draft, which only the owner sees: publishing it is up to them.
+# Nothing is tested here: tests.yml does that, for each pull request and for main, and for a tag on an ARM Mac. Look at that one before publishing.
 name: Downloads
 
 on:
@@ -56,7 +55,7 @@ jobs:
         include:
           - { name: linux-x86_64, targets: x86_64-unknown-linux-musl, on: ubuntu-24.04 }
           - { name: linux-aarch64, targets: aarch64-unknown-linux-musl, on: ubuntu-24.04-arm }
-          # Both on Intel: GitHub often has no Mac with an ARM processor for a quarter of an hour, and then cancels the job.
+          # Both on Intel: GitHub often has no ARM Mac for a quarter of an hour, and then cancels the job.
           - { name: macos, targets: x86_64-apple-darwin aarch64-apple-darwin, on: macos-15-intel }
     runs-on: ${{ matrix.on }}
     timeout-minutes: 30
@@ -73,14 +72,7 @@ jobs:
         with:
           name: part-kernel
           path: image/cache/downloads
-      - name: Test
-        env:
-          RUSTFLAGS: -D warnings
-        run: cargo test --locked -p subimago-cli -p subimago-server --target-dir target/test
       - run: for target in ${{ matrix.targets }}; do scripts/build-downloads.py programs "$target"; done
-      - name: The programs are signed, or a Mac with an ARM processor does not start them
-        if: runner.os == 'macOS'
-        run: codesign --verify --verbose target/downloads/aarch64-apple-darwin/release/subimago target/downloads/aarch64-apple-darwin/release/subimago-server
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: part-${{ matrix.name }}
@@ -105,7 +97,6 @@ jobs:
           merge-multiple: true
           path: image/cache/downloads
       - run: scripts/build-downloads.py finish
-      - run: shellcheck image/cache/downloads/install.sh image/cache/downloads/uninstall.sh tests/downloads.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: downloads
@@ -113,58 +104,10 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  try:
-    name: Try them, ${{ matrix.on }}
-    needs: finish
-    strategy:
-      fail-fast: false
-      matrix:
-        on: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel]
-    runs-on: ${{ matrix.on }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: downloads
-          path: downloads
-      - run: tests/downloads.sh downloads
-      - name: The same on an old Linux and on one without glibc
-        if: runner.os == 'Linux'
-        run: |
-          mkdir old && tar -xzf downloads/subimago-[0-9]*-linux-"$(uname -m)".tar.gz -C old --strip-components=1
-          tar -xzf downloads/subimago-server-[0-9]*-linux-"$(uname -m)".tar.gz -C old --strip-components=1
-          for image in debian:10-slim alpine:3.18; do
-            docker run --rm -v "$PWD:/w:ro" "$image" sh -ec '
-              /w/old/subimago-server --version
-              /w/old/subimago init /project --from /w/downloads
-              cd /project
-              /w/old/subimago run alpine --fast-forward --until "userspace is up" </dev/null | tail -1' 2>&1 || {
-              echo "$image failed"; exit 1; }
-          done
-
-  # Apart, so that the draft does not wait for such a Mac. Look at it before publishing.
-  try-arm-mac:
-    name: Try them, macos-15
-    needs: finish
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: downloads
-          path: downloads
-      - run: tests/downloads.sh downloads
-
   draft:
     name: Draft on GitHub
     if: github.ref_type == 'tag'
-    needs: try
+    needs: finish
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
