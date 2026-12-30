@@ -1,4 +1,4 @@
-# Builds the programs that are offered for download. The kernel and the bases have versions of their own (kernel-and-bases.yml), and must be published before:
+# Builds what is offered for download: the programs, and the SDK for web apps. The kernel and the bases have versions of their own (kernel-and-bases.yml), and must be published before:
 # the command line knows their checksums (kernel-and-bases/manifest.toml). A tag such as v0.1.0 also puts it on GitHub as a draft, which only the owner sees: publishing it is up to them.
 # Nothing is tested here: tests.yml does that, for each pull request and for main, and for a tag on an ARM Mac. Look at that one before publishing.
 name: Downloads
@@ -74,9 +74,30 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  sdk:
+    name: SDK
+    needs: kernel-and-bases # only for its check of the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --component rust-src --target wasm32-unknown-unknown
+          rustup default "$RUST"
+      - run: scripts/build-downloads.py sdk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: part-sdk
+          path: image/cache/downloads/v*
+          compression-level: 0
+          if-no-files-found: error
+
   finish:
     name: Installer and checksums
-    needs: programs
+    needs: [programs, sdk]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -124,6 +145,8 @@ jobs:
           \`\`\`
 
           The server for web apps is a program of its own: \`| sh -s -- --server\` in the first line installs \`subimago-server\` instead.
+
+          The SDK for web apps, with the emulator's wasm modules, is \`subimago-sdk-${TAG#v}.tar.gz\`: the same file for every system.
 
           The kernel and the bases are in a [release of their own](https://github.com/$GITHUB_REPOSITORY/releases/tag/kernel-and-bases), which \`subimago\` gets when a project uses them.
           NOTES

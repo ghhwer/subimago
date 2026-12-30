@@ -111,6 +111,26 @@ curl -fsS "$url/blob/$greeting" | cmp - ".subimago/store/$greeting"
 if curl -fsS "$url/blob/$(cat .subimago/store/names/hello:*.digest)" -o /dev/null; then echo "a layer that was not released is there" >&2; exit 1; fi
 curl -fsS -X POST -H "Origin: http://localhost:3000" -o /dev/null "$url/relay/v1/session"
 if curl -fsS -X POST -H "Origin: https://app.example" -o /dev/null "$url/relay/v1/session"; then exit 1; fi
+
+echo "== an app with the SDK gets it, too"
+mkdir "$T/app"
+tar -xzf "$D/$V"/subimago-sdk-*.tar.gz -C "$T/app" --strip-components=1
+[ -s "$T/app/LICENSE-MIT" ] && [ -s "$T/app/licenses/rust/standard-library.html" ]
+cat > "$T/app/try.mjs" <<'J'
+import { readFileSync } from 'node:fs';
+import { Machine, Remote } from './index.js';
+import { Subimago } from './emulator.js';
+const read = (name) => readFileSync(new URL(name, import.meta.url));
+const release = await new Remote(process.argv[2]).release('acme/greeter');
+if (release.version !== '0.1.0' || !Machine.boot) throw new Error('not the release');
+for (const [name, bits] of [['subimago.wasm', 32], ['subimago64.wasm', 64]]) {
+  const sm = (await Subimago.load(read(name))).create({ ramMib: 16 });
+  if (sm.bits !== bits) throw new Error(`${name} has ${sm.bits} bits`);
+}
+const shared = WebAssembly.Module.imports(await WebAssembly.compile(read('subimago-mt.wasm')));
+if (!shared.some((i) => i.kind === 'memory')) throw new Error('subimago-mt.wasm has a memory of its own');
+J
+"${NODE:-node}" "$T/app/try.mjs" "$url"
 kill "$SERVER"
 SERVER=
 

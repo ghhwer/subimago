@@ -130,7 +130,7 @@ subimago push
 An app with the [SDK](../README.md#the-sdk) now boots `acme/greeter`, and knows nothing of layers or recipes. More about both sides:
 [Make a release](RELEASES.md) and [Run a server](SERVER.md).
 
-The SDK is not in the downloads yet. To see the demo app with your browser, clone the repository and run `make serve`
+The SDK is `subimago-sdk-0.1.0.tar.gz`, [among the downloads](https://github.com/ghhwer/subimago/releases/latest). To see the demo app with your browser, clone the repository and run `make serve`
 ([from source](../README.md#the-page-from-source)).
 
 ## From source

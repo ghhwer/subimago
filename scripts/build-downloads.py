@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Pack the programs for download, into image/cache/downloads/vVERSION. .github/workflows/downloads.yml runs this. What runs in the machine
+"""Pack the programs and the SDK for download, into image/cache/downloads/vVERSION. .github/workflows/downloads.yml runs this. What runs in the machine
 is packed by kernel-and-bases/pack.py, and has versions of its own.
 
   build-downloads.py programs TARGET   the command line and subimago-server for a Rust target (needs `kernel-and-bases/pack.py fetch`)
+  build-downloads.py sdk               the SDK for web apps, with its wasm modules (needs Rust's rust-src)
   build-downloads.py finish            the installer, the uninstaller and SHA256SUMS, when everything else is here
   build-downloads.py test              the same for this machine only and to be tried, not given to anyone, with the kernel and bases
                                        that `make linux layer` built, without their source and licenses. In image/cache/test-downloads
@@ -26,6 +27,9 @@ TARGETS = {
 }
 
 
+# Where it was built is nobody's business, and would make the archives differ.
+NO_PATHS = [f"--remap-path-prefix={ROOT}=/subimago", f"--remap-path-prefix={os.path.expanduser('~')}=/home"]
+
 # What has a download of its own for each system: the program, and its folder in crates/. They share one version.
 PROGRAMS = {"subimago": "cli", "subimago-server": "server"}
 VERSIONS = {p: re.search(r'^version = "(.+)"$', read(ROOT, "crates", d, "Cargo.toml"), re.M)[1] for p, d in PROGRAMS.items()}
@@ -33,6 +37,7 @@ VERSION = VERSIONS["subimago"]
 if set(VERSIONS.values()) != {VERSION}:
     sys.exit(f"the programs must have the same version: {VERSIONS}")
 TAG = f"v{VERSION}"
+SDK = f"subimago-sdk-{VERSION}.tar.gz"  # the same for every system
 
 
 def programs(target, built="target/downloads", faster={}):
@@ -41,7 +46,7 @@ def programs(target, built="target/downloads", faster={}):
     if not os.path.exists(archive):
         sys.exit(f"{archive} is not here: run `kernel-and-bases/pack.py fetch` first")
     env = {**os.environ, **faster}
-    flags = ["-C strip=symbols", f"--remap-path-prefix={ROOT}=/subimago", f"--remap-path-prefix={os.path.expanduser('~')}=/home"]
+    flags = ["-C strip=symbols", *NO_PATHS]
     if "linux-musl" in target:  # Rust brings all it takes, and the program runs on any Linux
         flags += ["-C linker=rust-lld", "-C link-self-contained=yes", "-C target-feature=+crt-static"]
     env["RUSTFLAGS"] = " ".join(flags)
@@ -62,13 +67,30 @@ def programs(target, built="target/downloads", faster={}):
         })
 
 
+def sdk(env={}):
+    folder = os.path.join(ROOT, "sdk")
+    modules = [os.path.join(folder, f"subimago{kind}.wasm") for kind in ("", "64", "-mt")]
+    for m in modules:  # `make web` goes on without those it cannot build, and an old one must not pass for new
+        if os.path.exists(m):
+            os.remove(m)
+    subprocess.run(["make", "web", "CARGO=cargo --locked"], check=True, cwd=ROOT, env={**os.environ, **env})
+    missing = [os.path.basename(m) for m in modules if not os.path.exists(m)]
+    if missing:
+        sys.exit("not built: " + ", ".join(missing))
+    pack(os.path.join(OUT, TAG), SDK, {
+        **{n: os.path.join(folder, n) for n in os.listdir(folder) if n.endswith((".js", ".wasm"))},
+        **own_licenses(), **rust_licenses("subimago-web", "wasm32-unknown-unknown"),
+    })
+
+
 def finish(systems=TARGETS):
     out = os.path.join(OUT, TAG)
-    names = [f"{p}-{VERSION}-{s}.tar.gz" for p in PROGRAMS for s in systems]
+    programs = [f"{p}-{VERSION}-{s}.tar.gz" for p in PROGRAMS for s in systems]
+    names = [*programs, SDK]
     missing = [n for n in names if not os.path.exists(os.path.join(out, n))]
     if missing:
         sys.exit("missing: " + ", ".join(missing))
-    sums = "\n".join(f"{file_hash(os.path.join(out, n))}  {n}" for n in names)
+    sums = "\n".join(f"{file_hash(os.path.join(out, n))}  {n}" for n in programs)
     script = read(ROOT, "scripts/install.sh").replace("@VERSION@", VERSION).replace("@SUMS@", sums)
     with open(os.path.join(out, "install.sh"), "w") as f:
         f.write(script)
@@ -93,6 +115,7 @@ def test():
         f.write(manifest)
     system = {"Linux": "linux", "Darwin": "macos"}[platform.system()] + "-" + {"arm64": "aarch64"}.get(platform.machine(), platform.machine())
     programs(TARGETS[system], "target/test-downloads", {"SUBIMAGO_MANIFEST": path, "CARGO_PROFILE_RELEASE_LTO": "false", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"})
+    sdk()
     finish([system])
 
 
@@ -100,6 +123,8 @@ if __name__ == "__main__":
     match sys.argv[1:]:
         case ["programs", target]:
             programs(target)
+        case ["sdk"]:
+            sdk({"RUSTFLAGS": " ".join(NO_PATHS)})
         case ["finish"]:
             finish()
         case ["test"]:
