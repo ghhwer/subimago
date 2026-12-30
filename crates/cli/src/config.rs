@@ -8,7 +8,7 @@
 //! [project]                      # only in subimago.toml, as the releases and [layers]
 //! name = "acme/python"           # a name of its own, or with whose it is before a slash
 //! version = "0.1.0"
-//! kernel = "0.1.0"               # the kernel and bases of this version of Subimago
+//! kernel = "6.12.122-1"          # only to choose one: otherwise it is the one in subimago.lock
 //! state = "build/subimago"       # the folder with the kernel and, in `store`, the layers and their names; default .subimago
 //!
 //! [release]                      # what others get, under the project's name
@@ -33,7 +33,7 @@
 use super::build::Settings;
 use subimago_store::release::{check_data, check_project_name, check_release_name, check_version};
 use subimago_store::toml::{pairs, parse_line, Line, Value};
-use subimago_store::{check_name, BASES};
+use subimago_store::{base_of, check_image_version, check_name};
 use std::path::{Path, PathBuf};
 
 pub const PROJECT_FILE: &str = "subimago.toml";
@@ -128,8 +128,9 @@ fn check(key: &str, value: &Value) -> Result<(), String> {
     }
     match release_key(key).map_or(key, |(_, setting)| if setting == "layer" { "release.layer" } else { "project.version" }) {
         "project.name" => return check_project_name(value),
-        "project.version" | "project.kernel" => return check_version(key, value),
-        "release.layer" => return if BASES.contains(&value.as_str()) { Ok(()) } else { check_name(value) },
+        "project.version" => return check_version(key, value),
+        "project.kernel" => return check_image_version(value),
+        "release.layer" => return if base_of(value).is_some() { Ok(()) } else { check_name(value) },
         REMOTE => return check_address(value),
         STATE => {}
         "kernels" | "store" => return Err(format!("there is no setting {key:?} any more: `state` in [project] is the folder with the kernel, and with the layers in `store`")),
@@ -171,7 +172,7 @@ fn parse(text: &str, file: &Path, user: bool) -> Result<Vec<Found>, String> {
         out.push(Found { key, value, from: file.display().to_string() });
     }
     for (line, key, layer) in released {
-        if !BASES.contains(&layer.as_str()) && !out.iter().any(|f| f.key == format!("layers.{layer}")) {
+        if base_of(&layer).is_none() && !out.iter().any(|f| f.key == format!("layers.{layer}")) {
             return Err(format!("{}:{line}: {key} is {layer:?}, which is not in [layers]", file.display()));
         }
     }
@@ -286,7 +287,7 @@ impl Config {
         self.get(key).map(|f| f.value.to_string())
     }
 
-    /// The version of Subimago whose kernel the project uses, if it says so.
+    /// The version of the kernel, if the project's file says one.
     pub fn kernel(&self) -> Option<String> {
         self.text("project.kernel")
     }
@@ -354,9 +355,9 @@ impl Config {
 }
 
 /// What `subimago init` writes.
-pub fn new_project(name: &str, kernel: &str, state: Option<&str>) -> Result<String, String> {
+pub fn new_project(name: &str, state: Option<&str>) -> Result<String, String> {
     let text = format!(
-        "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nkernel = \"{kernel}\" # the Linux kernel and the bases of this version of Subimago\n\n\
+        "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n\
          # The layers that `subimago build` makes, and their recipes:\n# [layers]\n# python = \"recipes/python.recipe\"\n\n\
          # What `subimago push` releases, from one of them and all it is made on:\n# [release]\n# layer = \"python\"\n\
          # Others, each with a name of its own:\n# [releases.\"acme/tools\"]\n# layer = \"tools\"\n"
@@ -419,7 +420,7 @@ mod tests {
             ("[project]\nname = \"Acme/python\"", "acme/python"),
             ("[project]\nversion = \"1.0\"", "three numbers"),
             ("[project]\nversion = \"1.0.01\"", "three numbers"),
-            ("[project]\nkernel = \"v1.0.0\"", "three numbers"),
+            ("[project]\nkernel = \"v1.0.0\"", "6.12.122-1"),
             ("remote = \"example.com\"", "https://"),
             ("remote = \"https://me:pass@example.com\"", "https://"),
             ("remote = \"https://\"", "https://"),
@@ -460,7 +461,7 @@ mod tests {
         assert!(data("[\"/home\", \"/home2\"]").is_ok());
         // The layers may come after it.
         assert_eq!(values("[release]\nlayer = \"x\"\n[layers]\nx = \"r\"").len(), 2);
-        assert_eq!(values("[release]\nlayer = \"alpine\"").len(), 1);
+        assert_eq!(values("[release]\nlayer = \"alpine\"\n[releases.\"a/b\"]\nlayer = \"alpine:3.25.1\"").len(), 2);
         let e = parse("[release]\nlayer = \"y\"\n[layers]\nx = \"r\"", Path::new("f"), false).unwrap_err();
         assert!(e.starts_with("f:2: ") && e.contains("not in [layers]"), "{e}");
     }

@@ -1,0 +1,8 @@
+#!/bin/sh
+# udhcpc hook. resolv.conf lives on tmpfs so a lease never ends up in a committed layer.
+[ "$1" = bound ] || [ "$1" = renew ] || exit 0
+/bin/busybox ip addr flush dev "$interface"
+/bin/busybox ip addr add "$ip/$mask" dev "$interface"
+for r in $router; do /bin/busybox ip route add default via "$r" dev "$interface"; done
+: > /run/resolv.conf
+for d in $dns; do echo "nameserver $d" >> /run/resolv.conf; done

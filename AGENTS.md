@@ -17,8 +17,11 @@ filesystem and the relay.
 
 - `cargo build` and `make test-web` do **not** update `sdk/*.wasm`. Run `make web`
   before trying a change in the browser.
-- `.github/workflows/tests.yml` tests and `downloads.yml` builds what is offered for download, for a version tag or by hand. Keep them apart: no
+- `.github/workflows/tests.yml` tests and `downloads.yml` builds the programs that are offered for download, for a version tag or by hand. Keep them apart: no
   tests in the second, no release builds in the first. The tests are one suite, `make test`, on every system; an ARM Mac only for a version tag.
+- What builds the kernel and the bases is in `image/`, a folder for each, with their versions in `image/manifest.toml`. They are released on their own, by a
+  tag such as `alpine-3.25.1` (`images.yml`; [image/README.md](image/README.md) has the steps). A published version never changes: after a change to what
+  is in one, raise its `version` and take out its `archive`. That includes the agent for the kernel, if old and new cannot talk.
 - `make test-install` packs the programs for this machine and uses them as a new user would (`tests/downloads.sh`), from installing to
   uninstalling. A version is a tag `v` and the version in `crates/cli/Cargo.toml`, which `crates/server/Cargo.toml` shares.
 - `crates/agent` runs in the guest: after a change to it, run `make layer`. Its own tests run on this machine.
@@ -79,6 +82,7 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 
 - What the guest sends over vsock is untrusted, in the device and in `sdk/guest.js`. Only the host opens streams.
 - `crates/agent/src/proto.rs` and `sdk/guest.js` must agree. Raise `VERSION` in both when old and new cannot talk.
+- Commands never change what `subimago.lock` has, only add to it; `sync --upgrade` is what changes it.
 - Layer manifests and chunks are untrusted input: verify digests and validate before
   use.
 - The guest has no network unless a transport is explicitly provided.

@@ -57,8 +57,8 @@ On Linux and macOS, without this repository or a compiler:
 
 ```sh
 curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh
-subimago init my-app && cd my-app    # a project, with the Linux kernel and the Alpine base
-subimago run alpine
+subimago init my-app && cd my-app    # a project
+subimago run alpine                  # gets the Linux kernel and the Alpine base, and boots
 ```
 
 Or [build it from source](docs/GETTING-STARTED.md#from-source).
@@ -114,10 +114,10 @@ The guest builds can also be run on their own:
 
 ```sh
 make linux       # cross compiler, kernel and Alpine userland (~200 MB download, 10+ minutes)
-make layer       # package the userland as a base layer
+make layer       # make the bases of it, and the initramfs that mounts layers
 ```
 
-Downloads and build output go under `image/cache/`.
+What builds them is in [`image/`](image), with a folder for each. Downloads and build output go under `image/cache/`.
 
 To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
@@ -152,16 +152,17 @@ cores = 4
 
 Without `state` they are in `.subimago`, next to the file. That folder has a `.gitignore` that ignores all of it.
 
-`init` also writes `subimago.lock`, which has the checksums of the kernel and the bases. Put both files in git. After a clone,
-`subimago sync` gets exactly those into `.subimago`, and `subimago build` makes the layers. To move the project to another version's kernel and
-bases, change `kernel` in `subimago.toml` and run `subimago sync`, which updates the lock file. Nothing else downloads them.
+The kernel and the bases are downloaded when they are first used: by `run`, by `build` for the recipe's `FROM`, or by `push`. `subimago.lock` then has
+their versions and checksums, and only of those that the project uses. Put both files in git. After a clone the same ones are used, and `subimago sync`
+gets them all at once. They never change by themselves. `subimago sync --upgrade` goes to those that your version of Subimago was released with.
+To choose, write `alpine:3.25.1` instead of `alpine`, and `kernel = "6.12.122-1"` in `[project]`. The [releases on GitHub](https://github.com/ghhwer/subimago/releases) have all versions.
 
-To try a build that is not public, put its downloads in a folder or on a web server and say where that is. The installer, `init` and `sync` use it
-instead of GitHub, and still check every checksum. `--from` wins over it:
+To try a build that is not public, put its downloads in a folder or on a web server, as they are at GitHub: a folder for each version, such as `v0.1.0`
+and `alpine-3.25.1`. Say where that is, and the installer and the command line use it instead of GitHub, and still check every checksum:
 
 ```sh
-export SUBIMAGO_DOWNLOADS="$HOME/subimago-0.1.0"     # or http://192.168.1.10:8000
-sh "$SUBIMAGO_DOWNLOADS/install.sh"                  # or curl -fsSL "$SUBIMAGO_DOWNLOADS/install.sh" | sh
+export SUBIMAGO_DOWNLOADS="$HOME/downloads"          # or http://192.168.1.10:8000
+sh "$SUBIMAGO_DOWNLOADS/v0.1.0/install.sh"           # or curl -fsSL "$SUBIMAGO_DOWNLOADS/v0.1.0/install.sh" | sh
 subimago init my-app
 ```
 
@@ -265,7 +266,7 @@ subimago build recipes/example_python.recipe --name python  # prints the new lay
 ```
 
 ```
-FROM alpine                     # alpine, hello, or a layer by name or digest
+FROM alpine                     # alpine, alpine:3.25.1, hello, or a layer by name or digest
 BUILD memory=1024 cores=4       # the machine that builds (see below); optional
 COPY hello.sh /usr/local/bin/   # from the recipe's directory; only before the first RUN
 RUN apk add --no-cache python3  # stops at the first failure; `\` continues a line
@@ -335,7 +336,8 @@ count. For full coverage run `make programs linux layer` first, and
 | `crates/server` | `subimago-server`: keeps releases, and gives web apps those and a network |
 | `sdk/` | the JavaScript SDK: machines in a Worker, the client of a server, the emulator's wrapper and wasm modules |
 | `examples/demo` | the demo app, which is built on the SDK |
-| `scripts/` | kernel, initramfs, base layer and download builds, and the installer |
+| [`image/`](image) | what builds the kernel and the bases, and the manifest of their versions |
+| `scripts/` | builds of the downloads, and the installer |
 | `tests/` | bare-metal programs and Node tests |
 
 ## Design goals

@@ -1,0 +1,25 @@
+# The images: what runs in the machine, and has a version and a download of its own. Each has a folder here that builds it.
+#
+#   version         `alpine` 3.25.1 is `FROM alpine:3.25.1` in a recipe, and the tag alpine-3.25.1 on GitHub. Pushing that tag makes the download
+#                   (.github/workflows/images.yml). What a published version is never changes: for any change there is a new one, such as 3.25.1-2.
+#   archive         the SHA-256 of the published download. The command line is built with it, and trusts no other for this version. Take the line
+#                   out when the version changes, and put the new one in when that is published: no Subimago is released without.
+#   source          what it is built from, and its SHA-256.
+#
+# A project that names no version gets these. README.md has the steps.
+
+[kernel]
+about = "Linux, and the initramfs that starts it, with busybox and musl of Alpine and Subimago's agent"
+version = "6.12.122-1"
+source = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.122.tar.xz"
+source_sha256 = "9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+
+[alpine]
+about = "Alpine Linux, small and with a package manager"
+version = "3.25.1"
+source = "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz"
+source_sha256 = "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964"
+
+[hello]
+about = "Only a shell, for trying things: busybox and musl, out of the alpine above"
+version = "1"

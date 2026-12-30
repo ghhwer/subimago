@@ -1,0 +1,98 @@
+# Builds one image, the kernel or a base, when its tag is pushed: kernel-6.12.122-1, alpine-3.25.1, hello-1. image/manifest.toml says which versions
+# there are, and image/README.md how to publish one. The result is a draft on GitHub, which only the owner sees. By hand it only builds.
+# Nothing is tested here: tests.yml does that, for each pull request and for main.
+name: Images
+
+on:
+  push:
+    tags: ["kernel-*", "alpine-*", "hello-*"]
+  workflow_dispatch:
+    inputs:
+      image:
+        type: choice
+        options: [kernel, alpine, hello]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}-${{ inputs.image }}
+
+env:
+  RUST: 1.98.1 # as in tests.yml
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Nothing is cached here: what is given to others is built from its source.
+  build:
+    name: Build
+    runs-on: ubuntu-24.04 # scripts/toolchain-env.sh names this release's packages
+    timeout-minutes: 60
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Which image
+        id: image
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          [ "$GITHUB_REF_TYPE" != tag ] || [ -n "$IMAGE" ] || IMAGE="$(image/manifest.py of-tag "$GITHUB_REF_NAME")"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal --target aarch64-unknown-linux-musl
+          rustup default "$RUST"
+      - run: image/alpine/rootfs.sh # every image has something of it
+      - name: Build the kernel
+        if: steps.image.outputs.image == 'kernel'
+        run: |
+          sudo apt-get update
+          image/kernel/build.sh
+          image/kernel/initramfs.sh
+      - name: Build the base
+        if: steps.image.outputs.image != 'kernel'
+        run: image/${{ steps.image.outputs.image }}/build.sh
+      - run: image/pack.py ${{ steps.image.outputs.image }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ steps.image.outputs.image }}
+          path: image/cache/downloads
+          compression-level: 0
+          if-no-files-found: error
+
+  draft:
+    name: Draft on GitHub
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ needs.build.outputs.image }}
+          path: downloads
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<NOTES
+          An image for [Subimago](https://github.com/$GITHUB_REPOSITORY), which gets it when a project first uses it: there is nothing to download by hand.
+
+          It contains software under the GPL and other licenses. Its complete source is in the file that ends in \`-source.tar\`.
+          NOTES
+          # Not the latest: that is always a version of the programs, where install.sh is.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --latest=false --title "$TAG" --notes-file notes.md downloads/*/*
+          {
+            echo "To publish it: \`gh release edit $TAG --draft=false --latest=false\`, and then in image/manifest.toml, under [${{ needs.build.outputs.image }}]:"
+            echo
+            sed -n 's/^\([0-9a-f]*\)  .*\.tar\.gz$/    archive = "\1"/p' downloads/*/SHA256SUMS
+          } >> "$GITHUB_STEP_SUMMARY"

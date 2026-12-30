@@ -17,7 +17,7 @@ flowchart LR
     page["The web app, with the SDK and the machine"]
   end
   net(("Internet"))
-  downloads -- "subimago init, sync" --> cli
+  downloads -- "a kernel or a base, when it is first used" --> cli
   cli -- "releases: subimago push" --> server
   host --> page
   server -- "releases" --> page
@@ -30,13 +30,13 @@ apart, and only talk when you push.
 
 | Service | Needed for | What it sees | Without it |
 |---|---|---|---|
-| **Downloads**, on GitHub | installing, and the first `subimago init` or `sync` with a version | that someone at your address downloads | [build from source](GETTING-STARTED.md#from-source). Nothing else ever asks them, a server included |
+| **Downloads**, on GitHub | installing, and the first use of a version of the kernel or a base | that someone at your address downloads | [build from source](GETTING-STARTED.md#from-source). Nothing else ever asks them, a server included |
 | **`subimago-server`** | web apps: the releases, and a network for the machines | which releases are loaded, never the values of [layers that need a key](../README.md#layers-that-need-a-key). With a network: where machines connect to, and all traffic that is not encrypted | a web app cannot start a machine, and there is nothing to push to. Everything else in a project works |
 | **A host for the web app** | the app itself, as for any other app | what it sees of any app | no app |
 
 ## In the terminal, nothing
 
-`subimago build`, `run` and `layer` need no service. A machine with a network (`run --net`, or a build without `--no-net`) uses your computer's own
+Once a project has its kernel and bases, `subimago build`, `run` and `layer` need no service. A machine with a network (`run --net`, or a build without `--no-net`) uses your computer's own
 connection.
 
 ## In a web app

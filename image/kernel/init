@@ -1,0 +1,34 @@
+#!/bin/sh
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+# The machine has no calendar: the host says on the command line what the date was when it started.
+read -r args < /proc/cmdline
+read -r up _ < /proc/uptime
+for w in $args; do
+  case $w in subimago.epoch=*) date -s "@$((${w#*=} + ${up%%.*}))" >/dev/null ;; esac
+done
+mkdir -p /newroot
+# ignoreqv: without it the kernel caches no file data (our server gives every file version 0, which it takes for
+# "do not cache") and reads and writes page by page. sync: writes go to the host at once, so a commit has them all
+# and a full disk is an error where it happens.
+if ! mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=loose,ignoreqv,sync root /newroot; then
+  echo "subimago: cannot mount the 9p root (was the machine started with --base?)"
+  exec sleep 100000
+fi
+# Scratch space stays in guest memory: it never crosses 9p, so it never lands in a layer.
+mount -t tmpfs tmpfs /newroot/tmp
+mount -t tmpfs tmpfs /newroot/run
+mount -o move /proc /newroot/proc
+mount -o move /sys /newroot/sys
+mount -o move /dev /newroot/dev
+mkdir -p /newroot/dev/shm /newroot/dev/pts
+mount -t tmpfs tmpfs /newroot/dev/shm
+mount -t devpts -o ptmxmode=666 devpts /newroot/dev/pts
+# It lives in memory: nothing of it is in the layers, and nothing in them can be missing for it.
+mkdir -p /newroot/run/subimago
+cp /bin/subimago-agent /newroot/run/subimago/agent
+# It returns when it is listening and goes on in the background (with &, switch_root could be faster than it starts).
+chroot /newroot /run/subimago/agent </newroot/dev/null >/newroot/dev/null 2>&1
+exec switch_root /newroot /sbin/subimago-init

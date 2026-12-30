@@ -36,19 +36,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck scripts/install.sh scripts/uninstall.sh tests/downloads.sh
+      - run: shellcheck scripts/install.sh scripts/uninstall.sh tests/downloads.sh image/*/*.sh
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST" --profile minimal --target aarch64-unknown-linux-musl
           rustup default "$RUST"
 
       # The kernel and the test programs take long to build and seldom change.
+      - name: Which kernel
+        id: source
+        run: echo "sha256=$(image/manifest.py kernel source_sha256)" >> "$GITHUB_OUTPUT"
       - name: Look for a built kernel
         id: kernel
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: image/cache/linux/Image
-          key: kernel-${{ hashFiles('scripts/build-linux.sh', 'scripts/kernel.config', 'scripts/toolchain-env.sh') }}
+          key: kernel-${{ steps.source.outputs.sha256 }}-${{ hashFiles('image/kernel/build.sh', 'image/kernel/config', 'scripts/toolchain-env.sh') }}
       - name: Look for built test programs
         id: programs
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -62,7 +65,7 @@ jobs:
         run: sudo apt-get update
       - name: Build the kernel
         if: steps.kernel.outputs.cache-hit != 'true'
-        run: scripts/build-linux.sh
+        run: image/kernel/build.sh
       - name: Keep the kernel
         if: steps.kernel.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -83,7 +86,7 @@ jobs:
 
       - name: Build the initramfs and the base layers
         run: |
-          scripts/build-rootfs.sh
+          image/alpine/rootfs.sh
           make layer
       - name: Pack them
         run: tar -czf guest.tar.gz image/cache/linux/{Image,initramfs.cpio.gz,initramfs-9p.cpio.gz,store} image/cache/baremetal image/cache/tests/bin

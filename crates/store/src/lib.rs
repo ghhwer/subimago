@@ -1,7 +1,8 @@
 //! The store of a project, which is the layers in a directory: what is there, by what name, and removing it. Only the command line
 //! uses it. What it shares with `subimago-server` is [`release`], and how settings files are written ([`toml`]).
 //!
-//! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which `subimago init` or `make layer` names.
+//! A name is a file `names/NAME.digest` in the store. `alpine` and `hello` are the bases, which are downloaded or come from `make layer`.
+//! `alpine:3.25.1` is the base of that version.
 
 pub mod release;
 pub mod toml;
@@ -68,10 +69,7 @@ impl Layers {
             names.insert(stem.to_string(), d);
         }
         let mut all = BTreeMap::new();
-        let dir = std::fs::read_dir(&store).map_err(|e| {
-            let hint = if e.kind() == std::io::ErrorKind::NotFound { " (`subimago init` gets the kernel and the bases)" } else { "" };
-            format!("the store {}: {e}{hint}", store.display())
-        })?;
+        let dir = std::fs::read_dir(&store).map_err(|e| format!("the store {}: {e}", store.display()))?;
         for e in dir {
             let e = e.map_err(|e| e.to_string())?;
             let Some(digest) = e.file_name().to_str().and_then(parse_hex) else { continue };
@@ -108,7 +106,7 @@ impl Layers {
     }
 
     fn bases(&self) -> HashSet<Digest> {
-        BASES.iter().filter_map(|b| self.names.get(*b).copied()).collect()
+        self.names.iter().filter(|(name, _)| base_of(name).is_some()).map(|(_, d)| *d).collect()
     }
     pub fn is_base(&self, d: &Digest) -> bool {
         self.bases().contains(d)
@@ -145,8 +143,9 @@ impl Layers {
         }
         // Made from a directory, for any base.
         match self.names.get("alpine") {
-            Some(base) if !self.is_base(&l.digest) => Ok(vec![*base, l.digest]),
-            _ => Ok(vec![l.digest]),
+            _ if self.is_base(&l.digest) => Ok(vec![l.digest]),
+            Some(base) => Ok(vec![*base, l.digest]),
+            None => Err(format!("{} goes on the base alpine, which is not here: `subimago run alpine` gets it", self.call(&l.digest))),
         }
     }
 
@@ -264,9 +263,21 @@ impl Layers {
     }
 }
 
+/// The base that a name is of, and the version if it says one: `alpine`, `alpine:3.25.1`.
+pub fn base_of(name: &str) -> Option<(&str, Option<&str>)> {
+    let (base, version) = name.split_once(':').map_or((name, None), |(base, version)| (base, Some(version)));
+    (BASES.contains(&base) && version.is_none_or(|v| check_image_version(v).is_ok())).then_some((base, version))
+}
+
+/// The version of a kernel or a base, such as 6.12.122-1. It is part of addresses and the names of files.
+pub fn check_image_version(version: &str) -> Result<(), String> {
+    let ok = version.starts_with(|c: char| c.is_ascii_digit()) && version.len() <= 64 && version.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+    if ok { Ok(()) } else { Err(format!("{version:?} cannot be a version of a kernel or a base, such as 6.12.122-1")) }
+}
+
 /// Before a long build, so that a bad name does not show at its end.
 pub fn check_name(name: &str) -> Result<(), String> {
-    if BASES.contains(&name) {
+    if base_of(name).is_some() {
         return Err(format!("{name} is the name of a base"));
     }
     if !valid_name(name) || name.len() >= 4 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -343,6 +354,20 @@ mod tests {
         l.remove_name("two").unwrap();
         assert!(l.find("two").is_err() && l.remove_name("two").is_err() && l.remove_name("alpine").is_err());
         assert_eq!((l.own_bytes(&l.all[&one]), l.all[&one].bytes()), (8, 14));
+    }
+
+    #[test]
+    fn a_base_can_be_there_in_several_versions() {
+        assert_eq!((base_of("alpine"), base_of("alpine:3.25.1-2")), (Some(("alpine", None)), Some(("alpine", Some("3.25.1-2")))));
+        for not in ["python", "python:3", "alpine:", "alpine:../x", "alpine:latest", "alpine:1:2", "alpine:1/2", ""] {
+            assert_eq!(base_of(not), None, "{not:?}");
+        }
+        let (_t, l, [base, _, _, loose]) = sample("versions");
+        std::fs::rename(l.name_file("alpine"), l.name_file("alpine:3.25.1")).unwrap();
+        let mut l = Layers::open(l.store.0.clone()).unwrap();
+        assert_eq!(l.find("alpine:3.25.1").unwrap().digest, base);
+        assert!(l.remove(&base).unwrap_err().contains("protected") && l.set_name("alpine:3", &loose).is_err());
+        assert!(l.stack(&l.all[&loose]).unwrap_err().contains("run alpine"));
     }
 
     #[test]
