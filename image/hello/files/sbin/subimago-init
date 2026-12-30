@@ -1,0 +1,6 @@
+#!/bin/sh
+export PATH=/bin HOME=/root TERM=linux
+echo "hello from subimago"
+# Not exec: PID 1 must never exit.
+/bin/busybox setsid /bin/busybox cttyhack /bin/sh
+exec /bin/busybox poweroff -f

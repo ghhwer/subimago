@@ -24,7 +24,6 @@ In `subimago.toml`:
 [project]
 name = "acme/python"           # whose it is, and what it is called
 version = "0.1.0"
-kernel = "0.1.0"               # written by `subimago init`
 
 [layers]
 python = "recipes/python.recipe"

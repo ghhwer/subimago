@@ -1,5 +1,5 @@
 #!/bin/sh
-# Remove what install.sh put on this computer, `subimago` and `subimago-server`, and the kernels that `subimago init` keeps for the next project:
+# Remove what install.sh put on this computer, `subimago` and `subimago-server`, and the kernels and bases that are kept for the next project:
 #
 #   curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/uninstall.sh | sh
 #
@@ -17,7 +17,7 @@ main() {
   [ -n "${HOME:-}" ] || fail "HOME is not set"
   bin="${SUBIMAGO_BIN:-$HOME/.local/bin}"
   found=
-  for file in "$bin/subimago" "$bin/subimago-server" "${XDG_CACHE_HOME:-$HOME/.cache}"/subimago/subimago-kernel-and-bases-*.tar.gz; do
+  for file in "$bin/subimago" "$bin/subimago-server" "${XDG_CACHE_HOME:-$HOME/.cache}"/subimago/subimago-*.tar.gz; do
     [ -f "$file" ] || [ -L "$file" ] || continue
     rm -f "$file"
     echo "removed $file"

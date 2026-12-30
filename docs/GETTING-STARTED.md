@@ -26,12 +26,7 @@ cd my-app
 ```
 
 A project is a folder with a file `subimago.toml`, which says what the project is called and what it is made of. Everything else Subimago
-needs for it goes into the folder `.subimago` next to that file: the Linux kernel and the two bases, `alpine` and `hello`, which `init`
-downloads (9 MB) and checks, and later the layers you build. So two projects never get in each other's way.
-
-Put `subimago.toml` in git, and `subimago.lock` too: it says exactly which kernel and bases the project uses. `.subimago` has a `.gitignore` of
-its own that keeps it out. Whoever clones the project runs `subimago sync`, which gets the same kernel and bases, and then `subimago build` for the layers.
-So you can delete `.subimago` too: `sync` fills it again, from a copy in `~/.cache/subimago`.
+needs for it goes into the folder `.subimago` next to that file, which is still empty. So two projects never get in each other's way.
 
 ## 3. Run Linux
 
@@ -39,7 +34,7 @@ So you can delete `.subimago` too: `sync` fills it again, from a copy in `~/.cac
 subimago run alpine
 ```
 
-After a few seconds there is a shell. Look around, and leave with **Ctrl-A**, then **x**. Whatever you changed is gone: every run
+The first time, this downloads the Linux kernel and the base `alpine` (9 MB) and checks them. After a few seconds there is a shell. Look around, and leave with **Ctrl-A**, then **x**. Whatever you changed is gone: every run
 starts from the same files.
 
 It has no network unless you ask for one:
@@ -49,6 +44,10 @@ subimago run alpine --net
 ```
 
 Then `apk add` and `wget` work in it.
+
+There is a new file now, `subimago.lock`. It says exactly which kernel and which base the project uses, and gets a line for another base when you
+first use one. Put it in git, with `subimago.toml`. `.subimago` has a `.gitignore` of its own that keeps it out. Whoever clones the project
+gets the same kernel and bases, and makes the layers with `subimago build`. So you can delete `.subimago` too.
 
 ## 4. Build a layer
 

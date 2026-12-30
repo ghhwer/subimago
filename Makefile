@@ -68,11 +68,13 @@ test-install: ## Pack the programs for this machine, install them in a temporary
 	@if [ -f image/cache/linux/store/names/alpine.digest ]; then scripts/build-downloads.py test && tests/downloads.sh; else echo "note: skipped installing (needs \`make linux layer\`)"; fi
 
 linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initramfs (~200 MB download, ~10+ min)
-	scripts/build-rootfs.sh
-	scripts/build-linux.sh
+	image/alpine/rootfs.sh
+	image/kernel/build.sh
 
-layer: ## Package the guest userland as a content-addressed base layer + the 9p-root initramfs with the agent (needs `make linux` and the aarch64-unknown-linux-musl Rust target)
-	scripts/build-layer.sh
+layer: ## Make the bases, alpine and hello, and the initramfs with the agent that goes with the kernel (needs `make linux` and the aarch64-unknown-linux-musl Rust target)
+	image/kernel/initramfs.sh
+	image/alpine/build.sh
+	image/hello/build.sh
 
 # Deleting a layer from the store leaves its .digest behind, which would pass for built: build it again then.
 layer-gone = $(shell d=$$(cat $(1)) && [ -f image/cache/linux/store/$$d ] || echo yes)

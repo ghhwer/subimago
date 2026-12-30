@@ -12,7 +12,8 @@ set -eu
 
 version='@VERSION@'
 sums='@SUMS@'
-from="${SUBIMAGO_DOWNLOADS:-https://github.com/ghhwer/subimago/releases/download/v$version}" # a folder or an address, for trying other builds
+# A folder or an address, for trying other builds, with a folder for each version in it.
+from="${SUBIMAGO_DOWNLOADS:-https://github.com/ghhwer/subimago/releases/download}/v$version"
 bin="${SUBIMAGO_BIN:-$HOME/.local/bin}"
 
 fail() {
@@ -90,7 +91,7 @@ main() {
       ;;
   esac
   if [ $program = subimago ]; then
-    echo "next, start a project, with the Linux kernel and the base layers: $next init my-app"
+    echo "next, start a project: $next init my-app"
   else
     echo "next, make the server's folder and the token for pushing to it: $next init"
   fi

@@ -10,3 +10,4 @@ recipes/*.tgz
 # Your own recipes and their files stay private; only examples are shared.
 /recipes/*
 !/recipes/example_*
+__pycache__

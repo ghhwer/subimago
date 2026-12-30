@@ -2,7 +2,7 @@
 //! what changed as one new layer. The recipe is a small subset of a Dockerfile:
 //!
 //! ```text
-//! FROM alpine [LAYER]...          # a base ("alpine", "hello") or a layer, by name or digest, plus layers on top
+//! FROM alpine [LAYER]...          # a base ("alpine", "alpine:3.25.1") or a layer, by name or digest, plus layers on top
 //! BUILD memory=1024 cores=4       # the machine that builds: memory, disk (MiB), cores, timeout (seconds)
 //! COPY src /dest                  # from the recipe's directory; only before the first RUN
 //! RUN apk add --no-cache python3  # sh, stops at the first failing command; `\` continues a line
@@ -323,7 +323,7 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
                 }
                 while let Some((kind, data)) = records.next()? {
                     match kind {
-                        agent::HELLO if data != [agent::VERSION] => return Err("the kernel and its initramfs are of a version that does not go with this one: use the version of Subimago that `kernel` in subimago.toml says, or change that and run `subimago sync`. If you built them, run `make linux layer`".into()),
+                        agent::HELLO if data != [agent::VERSION] => return Err("the kernel and its initramfs do not go with this version of Subimago: `subimago sync --upgrade` gets those that do. If you built them, run `make linux layer`".into()),
                         agent::STDOUT | agent::STDERR => drop(std::io::stderr().write_all(&data)),
                         agent::EXIT if data.len() == 5 => {
                             self.send(proto::RESET, b"");
@@ -372,6 +372,16 @@ pub struct Built {
 pub fn read_recipe(path: &Path) -> Result<Recipe, String> {
     let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     parse(&String::from_utf8_lossy(&text)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// What a recipe says it starts from.
+pub fn base_names(r: &Recipe) -> impl Iterator<Item = String> + '_ {
+    [&r.base].into_iter().chain(&r.layers).cloned()
+}
+
+/// Whether it takes a machine, and so a kernel, to build it.
+pub fn boots(r: &Recipe) -> bool {
+    r.steps.iter().any(|s| matches!(s, Step::Run(_)))
 }
 
 /// The values that what a recipe starts from needs.

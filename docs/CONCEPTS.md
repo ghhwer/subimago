@@ -20,12 +20,12 @@ flowchart LR
 | **Machine** | an emulated ARM64 computer that runs Linux: in a terminal, or in a browser tab. What runs in it is also called the guest |
 | **Kernel** | the Linux kernel, and the small initramfs that starts it and mounts the stack. The two always go together |
 | **Layer** | a set of files, and of changes to files, that never changes. Its digest, a SHA-256, is what identifies it |
-| **Base** | the layer at the bottom. There are two: `alpine`, a small Linux distribution with a package manager, and `hello`, which only has a shell |
+| **Base** | the layer at the bottom. There are two: `alpine`, a small Linux distribution with a package manager, and `hello`, which only has a shell. `alpine:3.25.1` is the one of that version |
 | **Stack** | a base and the layers on it, in order. This is the machine's disk |
 | **Recipe** | a text file that says how to make a layer: what to start from, which files to copy, which commands to run |
 | **Name** | what you call a layer in a project, such as `python`. It can point to another layer tomorrow; a digest cannot |
 | **Project** | a folder with a `subimago.toml`. It has a kernel, a store and names of its own, in its `.subimago` |
-| **Lock file** | `subimago.lock`, which says exactly which kernel and bases a project uses, so that everybody who has it gets the same |
+| **Lock file** | `subimago.lock`, which says exactly which kernel and bases a project uses, so that everybody who has it gets the same. Each is added when it is first used |
 | **Store** | the folder that has a project's layers and their names |
 | **Release** | a kernel and a stack, under a name such as `acme/python` and a version. It is the only thing that leaves a project, and all that an app sees |
 | **Version** | of a release. It never changes; `dev` can be replaced, and is only given to who asks for it |
@@ -35,7 +35,8 @@ flowchart LR
 
 **Layers are yours.** They are made, named and run in a project, on your computer. Whoever uses a release need not know that there are any.
 
-**A layer fits exactly what it was made on.** If you make `python` on `alpine`, it goes on that `alpine` and no other version of it. The
+**A layer fits exactly what it was made on.** If you make `python` on `alpine`, it goes on that `alpine` and no other version of it. So the
+kernel and the bases have versions of their own: a new version of Subimago leaves them, and your layers, as they are. The
 command line knows this, and puts what is needed under a layer by itself.
 
 **So two layers made on `alpine` cannot be put on each other.** To have both, start the second from the first:

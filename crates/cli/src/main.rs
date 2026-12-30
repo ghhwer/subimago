@@ -10,6 +10,7 @@
 mod build;
 mod cache;
 mod config;
+mod images;
 mod init;
 mod layer;
 mod lock;
@@ -27,15 +28,15 @@ use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
 
-const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a project's folder. No server has to run. Only these
-reach out: init and sync, which download; push, which sends a release to a server; and a guest with a network: during a build
-(unless --no-net), or with run --net.
+const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a project's folder. No server has to run. Only this
+reaches out: getting a kernel or a base when a project first uses it; push, which sends a release to a server; and a guest with a network,
+during a build (unless --no-net) or with run --net.
 
 usage:
-  subimago init [DIR] [options]             start a project here or in DIR, with the kernel and the bases, alpine and hello:
-                                            the first thing to do, as the other commands work in a project
-  subimago sync [options]                   get the kernel and the bases in subimago.lock, as after a clone, or those of
-                                            another version when `kernel` in subimago.toml has changed
+  subimago init [DIR] [options]             start a project here or in DIR: the first thing to do, as the other commands work
+                                            in a project
+  subimago sync [options]                   get the kernel and the bases that the project uses, as after a clone. The other
+                                            commands get what they need too, and subimago.lock says which that was
   subimago run LAYER [options]              boot a layer by its name or digest (Ctrl-A x quits)
   subimago build RECIPE [options]           make a layer from a recipe, and print its digest
   subimago build [NAME...] [options]        make the project's layers, or some and what they start from
@@ -48,7 +49,8 @@ usage:
   subimago config set KEY VALUE [--user]    in the project's subimago.toml, or for all projects
   subimago --version
 
-A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
+A LAYER is a name, a digest, or the first four or more characters of one. alpine and hello are bases, which are downloaded; alpine:3.25.1
+is the one of that version.
 
 run, build, layer and push:
   --state DIR                               the folder with the kernel and the layers; default .subimago in the project,
@@ -57,8 +59,11 @@ run, build, layer and push:
 init:
   --name NAME                               the project's name, such as acme/python; default: the directory's
   --state DIR                               where the kernel and the layers go, if not in .subimago
-init and sync:
-  --from DIR|ADDRESS                        where the archive is, if not at GitHub; default: SUBIMAGO_DOWNLOADS
+sync:
+  --upgrade                                 go to the kernel and the bases that this version of Subimago was released with, unless
+                                            the project names a version
+  --from DIR|ADDRESS                        where downloads are, if not at GitHub. The environment variable SUBIMAGO_DOWNLOADS
+                                            says it for all commands
   --force                                   replace a kernel and bases that you built, or repair them
 
 run:
@@ -113,7 +118,8 @@ usage:
   subimago layer build DIR [--exclude PATH]... [--template PATH]...
                                             make a layer from a directory
 
-A LAYER is a name (alpine and hello are the bases), a digest, or the first four or more characters of one.
+A LAYER is a name, a digest, or the first four or more characters of one. alpine and hello are bases, which are downloaded; alpine:3.25.1
+is the one of that version.
 They are in the folder `store` of the project's state (`subimago config show`), or of --state DIR. Names are kept there too.";
 
 enum Event {
@@ -231,20 +237,19 @@ fn main() {
         if base.is_some() || !layers.is_empty() || bare.is_some() {
             die("give a LAYER, or choose the parts with --base, --layer and --bare");
         }
+        state.images(|images| images.base(what).map(|_| ()));
         let l = state.layers();
         stack = l.find(what).and_then(|layer| l.stack(layer)).unwrap_or_else(|e| die(&e));
         let file = |name| state.dir().join(name).display().to_string();
+        if kernel.is_none() {
+            state.images(|images| images.kernel().map(|_| ()));
+        }
         initrd = initrd.or_else(|| kernel.is_none().then(|| file("initramfs-9p.cpio.gz")));
         kernel = kernel.or_else(|| Some(file("Image")));
     } else if base.is_none() && (commit || !layers.is_empty() || state.0.is_some() || params.names().next().is_some()) {
         die("--state, --layer, --param and --commit need a LAYER or --base");
     }
-    let read = |p: &str| {
-        std::fs::read(p).unwrap_or_else(|e| {
-            let hint = if what.is_some() && e.kind() == std::io::ErrorKind::NotFound { " (`subimago init` gets the kernel and the bases)" } else { "" };
-            die(&format!("{p}: {e}{hint}"))
-        })
-    };
+    let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
 
     let mut m = Machine::new(MachineConfig { ram_mib: mem, firmware: bare.is_none(), fast_forward: fast_forward && !processes, cores: cores.unwrap_or(if processes { std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) } else { 1 }), quantum, processes, ..Default::default() });
     if let [base, layers @ ..] = &stack[..] {
@@ -404,16 +409,21 @@ impl State {
         if dir.to_string_lossy().contains("://") {
             die(&format!("{}: the kernel and the layers are in a folder on this computer, not an address", dir.display()));
         }
-        // A folder given with --state may have layers only: `make layer` starts one so.
-        if let Some(why) = config.and_then(|c| init::problem(&dir, &c).unwrap_or_else(|e| die(&e))) {
-            die(&why);
-        }
         dir
+    }
+    /// Pull what is needed, if it is not there. In a folder given with --state there is what somebody put there: nothing is added.
+    fn images(&self, get: impl FnOnce(&images::Images) -> Result<(), String>) {
+        if self.0.is_none() {
+            get(&images::Images::new(&self.dir(), &load_config(), None)).unwrap_or_else(|e| die(&e));
+        }
     }
     fn store(&self) -> PathBuf {
         self.dir().join("store")
     }
     fn layers(&self) -> Layers {
+        if self.0.is_none() {
+            images::prepare(&self.dir()).unwrap_or_else(|e| die(&e)); // a clone has none yet
+        }
         Layers::open(self.store()).unwrap_or_else(|e| die(&e))
     }
 }
@@ -569,8 +579,6 @@ fn init_command(mut args: impl Iterator<Item = String>) {
         match a.as_str() {
             "--state" => o.state = Some(val()),
             "--name" => o.name = Some(val()),
-            "--from" => o.from = Some(val()),
-            "--force" => o.force = true,
             _ if !a.starts_with('-') && dir.is_none() => dir = Some(a),
             _ => unknown(&a),
         }
@@ -579,15 +587,16 @@ fn init_command(mut args: impl Iterator<Item = String>) {
 }
 
 fn sync_command(mut args: impl Iterator<Item = String>) {
-    let (mut from, mut force) = (None, false);
+    let (mut from, mut force, mut upgrade) = (None, false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--from" => from = Some(args.next().unwrap_or_else(|| die("--from needs a value"))),
             "--force" => force = true,
+            "--upgrade" => upgrade = true,
             _ => unknown(&a),
         }
     }
-    println!("{}", init::sync(from.as_deref(), force).unwrap_or_else(|e| die(&e)));
+    println!("{}", init::sync(from.as_deref(), force, upgrade).unwrap_or_else(|e| die(&e)));
 }
 
 fn push_command(mut args: impl Iterator<Item = String>) {
@@ -606,6 +615,10 @@ fn push_command(mut args: impl Iterator<Item = String>) {
     if config.project().is_none() {
         die(config::NO_PROJECT);
     }
+    state.images(|images| {
+        config.releases().into_iter().filter_map(|r| r.layer).try_for_each(|l| images.base(&l).map(|_| ()))?;
+        images.kernel().map(|_| ())
+    });
     push::push(&config, &state.layers(), &state.dir(), &wanted, dev, remote.as_deref()).unwrap_or_else(|e| die(&e));
 }
 
@@ -629,6 +642,14 @@ fn config_command(args: impl Iterator<Item = String>) {
         },
         _ => die(USAGE),
     }
+}
+
+/// What it takes to build a recipe: the bases it names, and a kernel if it has commands to run.
+fn get_images(state: &State, recipe: &build::Recipe) {
+    state.images(|images| {
+        build::base_names(recipe).try_for_each(|b| images.base(&b).map(|_| ()))?;
+        if build::boots(recipe) { images.kernel().map(|_| ()) } else { Ok(()) }
+    });
 }
 
 fn recipe_build(mut args: impl Iterator<Item = String>) {
@@ -665,6 +686,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         if !o.recipe.exists() && !recipe.contains(['/', '.']) {
             die(&format!("{recipe} is neither a file nor in [layers] of the configuration"));
         }
+        get_images(&state, &build::read_recipe(&o.recipe).unwrap_or_else(|e| die(&e)));
         let built = build::build(&o).unwrap_or_else(|e| die(&e));
         match built.digest {
             Some(d) => {
@@ -699,6 +721,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         let (name, recipe) = &all[i];
         o.recipe = project[i].1.clone();
         o.force = force && (wanted.is_empty() || wanted.contains(name));
+        get_images(&state, recipe);
         // Each gets the values that what it starts from needs.
         let needs = build::needs(&state.layers(), recipe).unwrap_or_else(|e| die(&format!("{name}: FROM: {e}")));
         o.params = given.only(&needs);
