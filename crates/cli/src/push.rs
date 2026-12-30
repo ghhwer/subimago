@@ -9,6 +9,9 @@ use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 use subimago_machine::vfs::sha256::sha256;
 use subimago_machine::vfs::{hex, parse_hex, Digest};
 use subimago_store::release::{check_release_name, Release, DEV};
@@ -16,7 +19,9 @@ use subimago_store::{Layers, INITRAMFS};
 
 pub const TOKEN: &str = "SUBIMAGO_PUSH_TOKEN";
 /// Of one request, in bytes. A larger file goes alone.
-const BATCH: usize = 8 << 20;
+const BATCH: usize = 32 << 20;
+/// Requests under way at a time.
+const AT_ONCE: usize = 4;
 /// What the server says when files of the release are not there yet.
 const LACKING: u16 = 424;
 
@@ -54,7 +59,8 @@ impl Remote {
 
     /// The status and the body of the reply.
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<(u16, String), String> {
-        let (url, file) = (format!("{}/push/{path}", self.url), self.temp.join("body"));
+        // A file for each thread: several send at once.
+        let (url, file) = (format!("{}/push/{path}", self.url), self.temp.join(format!("body-{:?}", std::thread::current().id())));
         std::fs::write(&file, body).map_err(|e| format!("{}: {e}", file.display()))?;
         let mut curl = Command::new("curl")
             .args(["-sS", "--retry", "3", "--config", "-", "-X", method, "-w", "\n%{http_code}", "--data-binary"])
@@ -139,27 +145,81 @@ fn send(remote: &Remote, all: &HashMap<Digest, u64>, contents: &Contents) -> Res
     let lacking = remote.ask("POST", "have", list.as_bytes())?;
     let lacking = lacking.lines().map(|l| parse_hex(l).filter(|d| all.contains_key(d))).collect::<Option<Vec<_>>>().ok_or(format!("{} did not answer as a subimago-server does", remote.url))?;
     let total: u64 = lacking.iter().map(|d| all[d]).sum();
-    let (mut sent, mut body, show) = (0, Vec::new(), std::io::stderr().is_terminal());
     eprintln!("subimago: sending {} of {} files, {}", lacking.len(), all.len(), super::size(total));
-    for (i, d) in lacking.iter().enumerate() {
-        let data = contents.read(d)?;
-        body.extend(d);
-        body.extend(u32::try_from(data.len()).map_err(|_| "a file is too large to send")?.to_le_bytes());
-        body.extend(&data);
-        sent += data.len() as u64;
-        let next = lacking.get(i + 1).map_or(usize::MAX, |d| all[d] as usize);
-        if body.len().saturating_add(next) > BATCH {
-            remote.ask("POST", "blobs", &body)?;
-            body.clear();
-            if show {
-                eprint!("\rsubimago: {}%  ", sent * 100 / total.max(1));
+    let groups = batches(&lacking, all);
+    let (next, sent, failed) = (AtomicUsize::new(0), AtomicU64::new(0), AtomicBool::new(false));
+    let worker = || -> Result<(), String> {
+        while !failed.load(Ordering::Relaxed) {
+            let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+            let mut body = Vec::new();
+            for d in *group {
+                let data = contents.read(d)?;
+                body.extend(d);
+                body.extend(u32::try_from(data.len()).map_err(|_| "a file is too large to send")?.to_le_bytes());
+                body.extend(&data);
             }
+            remote.ask("POST", "blobs", &body)?;
+            sent.fetch_add(group.iter().map(|d| all[d]).sum(), Ordering::Relaxed);
         }
+        Ok(())
+    };
+    let progress = || {
+        let done = sent.load(Ordering::Relaxed);
+        format!("{} of {} sent, {}%", super::size(done), super::size(total), done * 100 / total.max(1))
+    };
+    showing(progress, || {
+        std::thread::scope(|scope| {
+            let worker = &worker;
+            let failed = &failed;
+            let workers: Vec<_> = (0..AT_ONCE.min(groups.len())).map(|_| scope.spawn(move || worker().inspect_err(|_| failed.store(true, Ordering::Relaxed)))).collect();
+            workers.into_iter().try_for_each(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+        })
+    })?;
+    Ok(total)
+}
+
+/// Split into what goes in one request each.
+fn batches<'a>(files: &'a [Digest], sizes: &HashMap<Digest, u64>) -> Vec<&'a [Digest]> {
+    let (mut out, mut from, mut sum) = (Vec::new(), 0, 0);
+    for (i, d) in files.iter().enumerate() {
+        let size = sizes[d] as usize + 36; // its digest and length go with it
+        if i > from && sum + size > BATCH {
+            out.push(&files[from..i]);
+            (from, sum) = (i, 0);
+        }
+        sum += size;
     }
-    if show && !lacking.is_empty() {
-        eprintln!();
+    if from < files.len() {
+        out.push(&files[from..]);
     }
-    Ok(sent)
+    out
+}
+
+/// Do `work`, and on a terminal keep a line that says how it goes and for how long, so that a wait does not look like a hang.
+fn showing<T>(status: impl Fn() -> String + Sync, work: impl FnOnce() -> T) -> T {
+    if !std::io::stderr().is_terminal() {
+        return work();
+    }
+    let (done, began) = (mpsc::channel::<()>(), Instant::now());
+    std::thread::scope(|scope| {
+        let (stop, stopped, status) = (done.0, done.1, &status);
+        scope.spawn(move || {
+            let draw = || eprint!("\r\x1b[Ksubimago: {} ({} s)", status(), began.elapsed().as_secs());
+            // Nothing for what is over at once.
+            let mut drawn = false;
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(500)) {
+                draw();
+                drawn = true;
+            }
+            if drawn {
+                draw();
+                eprintln!();
+            }
+        });
+        let out = work();
+        drop(stop);
+        out
+    })
 }
 
 /// Push the releases called `wanted`, or all of them. Says on standard output what was done.
@@ -209,7 +269,8 @@ fn push_one(remote: &Remote, layers: &Layers, release: Release, files: HashMap<D
     let mut sent = 0;
     // The release goes first too: if the remote does not want it, nothing need be sent. Then again for what it found damaged.
     for _ in 0..3 {
-        match remote.send("PUT", &path, text.as_bytes())? {
+        let answer = showing(|| "server is checking".into(), || remote.send("PUT", &path, text.as_bytes()))?;
+        match answer {
             (200, reply) if reply.starts_with("it was there") && sent == 0 => return Ok(format!("{called} is at {address} already, just as it is here")),
             (200, _) => return Ok(format!("pushed {called} to {address}, {} sent{}", super::size(sent), if dev { ". An app gets it only if it asks for @dev" } else { "" })),
             (LACKING, _) => sent += send(remote, &all, &contents)?,
@@ -222,6 +283,16 @@ fn push_one(remote: &Remote, layers: &Layers, release: Release, files: HashMap<D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batches_hold_all_files_in_order() {
+        let files: Vec<Digest> = (0..5u8).map(|i| [i; 32]).collect();
+        let sizes = files.iter().copied().zip([BATCH as u64 - 36, 1, BATCH as u64 + 1, 2, 3]).collect();
+        let lengths: Vec<_> = batches(&files, &sizes).iter().map(|b| b.len()).collect();
+        assert_eq!(lengths, [1, 1, 1, 2]);
+        assert_eq!(batches(&files, &sizes).concat(), files);
+        assert!(batches(&[], &sizes).is_empty());
+    }
 
     #[test]
     fn only_this_computer_needs_no_https() {

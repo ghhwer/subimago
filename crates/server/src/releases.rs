@@ -184,16 +184,40 @@ impl Releases {
         at(to, done)
     }
 
-    /// Whether a file is here, is what its name says, and is on the disk, not only on its way there. A damaged one is removed, so that
-    /// the next push sends it again.
+    /// Whether a file is here and is what its name says. A damaged one is removed, so that the next push sends it again. That it is
+    /// on the disk, not only on its way there, `flush` sees to for all of them at once.
     fn sound(&self, d: &Digest) -> Result<bool, String> {
         let path = self.blob(d);
         match fs::read(&path) {
-            Ok(data) if sha256(&data) == *d => at(&path, File::open(&path).and_then(|f| f.sync_all())).map(|_| true),
+            Ok(data) if sha256(&data) == *d => {
+                // Without a way to flush a whole filesystem and know that it worked, one file at a time.
+                #[cfg(not(target_os = "linux"))]
+                at(&path, File::open(&path).and_then(|f| f.sync_all()))?;
+                Ok(true)
+            }
             Ok(_) => at(&path, fs::remove_file(&path)).map(|_| false),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => at(&path, Err(e)),
         }
+    }
+
+    /// Have the files of releases, and their names, on the disk. One flush for all: one for each file takes minutes for a release.
+    #[cfg(target_os = "linux")]
+    fn flush(&self) -> Result<(), String> {
+        extern "C" {
+            fn syncfs(fd: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let dir = self.dir.join("blobs");
+        let file = at(&dir, File::open(&dir))?;
+        // SAFETY: the descriptor is open for as long as `file` is.
+        let done = unsafe { syncfs(std::os::fd::AsRawFd::as_raw_fd(&file)) };
+        at(&dir, if done == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn flush(&self) -> Result<(), String> {
+        let dir = self.dir.join("blobs");
+        at(&dir, File::open(&dir).and_then(|f| f.sync_all()))
     }
 
     pub fn names(&self) -> Result<Names, String> {
@@ -402,13 +426,14 @@ impl Releases {
         if let Some((d, _)) = all.iter().find(|(d, len)| self.blob(d).metadata().map_or(true, |m| m.len() != **len)) {
             return Err(bad(format!("{} has another length than the release or its layers say", &hex(d)[..12])));
         }
+        // Also for a release that is here: this push may have repaired some of its files.
+        self.flush().map_err(internal)?;
         if before.as_deref() == Some(text) {
             return Ok("it was there already\n");
         }
         let dir = self.dir.join("releases").join(name);
         let synced = |d: &Path| at(d, File::open(d).and_then(|f| f.sync_all()));
         let put = || {
-            synced(&self.dir.join("blobs"))?;
             self.spare(before.as_deref().unwrap_or_default())?;
             at(&dir, fs::create_dir_all(&dir))?;
             self.write(&dir.join(version), text.as_bytes())?;
