@@ -274,7 +274,7 @@ def programs(target, built="target/downloads", faster={}):
     for program, folder in PROGRAMS.items():
         package = f"subimago-{folder}"
         subprocess.run(["cargo", "build", "--locked", "--release", "-p", package, "--target", target, "--target-dir", built], check=True, cwd=ROOT, env=env)
-        if "apple" in target:  # a Mac with an ARM processor does not start a program that is not signed
+        if target == "aarch64-apple-darwin":  # such a Mac does not start a program that is not signed
             run("codesign", "--verify", os.path.join(built, target, "release", program))
         pack(f"{program}-{VERSION}-{system}.tar.gz", {
             program: os.path.join(built, target, "release", program), **own_licenses(), **rust_licenses(package, target), **musl,
