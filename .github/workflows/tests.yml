@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck scripts/install.sh scripts/uninstall.sh tests/downloads.sh image/*/*.sh
+      - run: shellcheck -x scripts/install.sh scripts/uninstall.sh tests/downloads.sh image/*/*.sh
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST" --profile minimal --target aarch64-unknown-linux-musl
