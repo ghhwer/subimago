@@ -11,15 +11,18 @@
 [kernel]
 about = "Linux, and the initramfs that starts it, with busybox and musl of Alpine and Subimago's agent"
 version = "6.12.122-1"
+archive = "4f353a475190c5cc79951c577627311157cb8eaa1cc39bf9b1066d5a14eed736"
 source = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.122.tar.xz"
 source_sha256 = "9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
 
 [alpine]
 about = "Alpine Linux, small and with a package manager"
 version = "3.25.1"
+archive = "77a459ce9b7ff1bb4b4680f95df1af2df9e68ad5cbb429c728c9f14690835b01"
 source = "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz"
 source_sha256 = "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964"
 
 [hello]
 about = "Only a shell, for trying things: busybox and musl, out of the alpine above"
 version = "1"
+archive = "fc4173a12144f2d06827d39972d2fdb4a48731b8023634eccc1379d62a4e24f4"
