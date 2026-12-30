@@ -6,7 +6,7 @@
 set -euo pipefail
 umask 022 # permissions are part of a layer: they must not depend on who builds it
 HERE="$(cd "$(dirname "$0")" && pwd)"
-L="$HERE/../cache/linux"
+L="$HERE/../../image/cache/linux"
 URL="$("$HERE/../manifest.py" alpine source)"
 SHA256="$("$HERE/../manifest.py" alpine source_sha256)"
 TARBALL="$L/$(basename "$URL")"

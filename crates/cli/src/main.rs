@@ -10,11 +10,11 @@
 mod build;
 mod cache;
 mod config;
-mod images;
 mod init;
 mod layer;
 mod lock;
 mod net;
+mod pull;
 mod push;
 
 use std::io::{Read, Write};
@@ -237,12 +237,12 @@ fn main() {
         if base.is_some() || !layers.is_empty() || bare.is_some() {
             die("give a LAYER, or choose the parts with --base, --layer and --bare");
         }
-        state.images(|images| images.base(what).map(|_| ()));
+        state.pull(|pull| pull.base(what).map(|_| ()));
         let l = state.layers();
         stack = l.find(what).and_then(|layer| l.stack(layer)).unwrap_or_else(|e| die(&e));
         let file = |name| state.dir().join(name).display().to_string();
         if kernel.is_none() {
-            state.images(|images| images.kernel().map(|_| ()));
+            state.pull(|pull| pull.kernel().map(|_| ()));
         }
         initrd = initrd.or_else(|| kernel.is_none().then(|| file("initramfs-9p.cpio.gz")));
         kernel = kernel.or_else(|| Some(file("Image")));
@@ -412,9 +412,9 @@ impl State {
         dir
     }
     /// Pull what is needed, if it is not there. In a folder given with --state there is what somebody put there: nothing is added.
-    fn images(&self, get: impl FnOnce(&images::Images) -> Result<(), String>) {
+    fn pull(&self, get: impl FnOnce(&pull::Pull) -> Result<(), String>) {
         if self.0.is_none() {
-            get(&images::Images::new(&self.dir(), &load_config(), None)).unwrap_or_else(|e| die(&e));
+            get(&pull::Pull::new(&self.dir(), &load_config(), None)).unwrap_or_else(|e| die(&e));
         }
     }
     fn store(&self) -> PathBuf {
@@ -422,7 +422,7 @@ impl State {
     }
     fn layers(&self) -> Layers {
         if self.0.is_none() {
-            images::prepare(&self.dir()).unwrap_or_else(|e| die(&e)); // a clone has none yet
+            pull::prepare(&self.dir()).unwrap_or_else(|e| die(&e)); // a clone has none yet
         }
         Layers::open(self.store()).unwrap_or_else(|e| die(&e))
     }
@@ -615,9 +615,9 @@ fn push_command(mut args: impl Iterator<Item = String>) {
     if config.project().is_none() {
         die(config::NO_PROJECT);
     }
-    state.images(|images| {
-        config.releases().into_iter().filter_map(|r| r.layer).try_for_each(|l| images.base(&l).map(|_| ()))?;
-        images.kernel().map(|_| ())
+    state.pull(|pull| {
+        config.releases().into_iter().filter_map(|r| r.layer).try_for_each(|l| pull.base(&l).map(|_| ()))?;
+        pull.kernel().map(|_| ())
     });
     push::push(&config, &state.layers(), &state.dir(), &wanted, dev, remote.as_deref()).unwrap_or_else(|e| die(&e));
 }
@@ -645,10 +645,10 @@ fn config_command(args: impl Iterator<Item = String>) {
 }
 
 /// What it takes to build a recipe: the bases it names, and a kernel if it has commands to run.
-fn get_images(state: &State, recipe: &build::Recipe) {
-    state.images(|images| {
-        build::base_names(recipe).try_for_each(|b| images.base(&b).map(|_| ()))?;
-        if build::boots(recipe) { images.kernel().map(|_| ()) } else { Ok(()) }
+fn pull_for(state: &State, recipe: &build::Recipe) {
+    state.pull(|pull| {
+        build::base_names(recipe).try_for_each(|b| pull.base(&b).map(|_| ()))?;
+        if build::boots(recipe) { pull.kernel().map(|_| ()) } else { Ok(()) }
     });
 }
 
@@ -686,7 +686,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         if !o.recipe.exists() && !recipe.contains(['/', '.']) {
             die(&format!("{recipe} is neither a file nor in [layers] of the configuration"));
         }
-        get_images(&state, &build::read_recipe(&o.recipe).unwrap_or_else(|e| die(&e)));
+        pull_for(&state, &build::read_recipe(&o.recipe).unwrap_or_else(|e| die(&e)));
         let built = build::build(&o).unwrap_or_else(|e| die(&e));
         match built.digest {
             Some(d) => {
@@ -721,7 +721,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         let (name, recipe) = &all[i];
         o.recipe = project[i].1.clone();
         o.force = force && (wanted.is_empty() || wanted.contains(name));
-        get_images(&state, recipe);
+        pull_for(&state, recipe);
         // Each gets the values that what it starts from needs.
         let needs = build::needs(&state.layers(), recipe).unwrap_or_else(|e| die(&format!("{name}: FROM: {e}")));
         o.params = given.only(&needs);

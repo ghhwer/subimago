@@ -19,9 +19,10 @@ filesystem and the relay.
   before trying a change in the browser.
 - `.github/workflows/tests.yml` tests and `downloads.yml` builds the programs that are offered for download, for a version tag or by hand. Keep them apart: no
   tests in the second, no release builds in the first. The tests are one suite, `make test`, on every system; an ARM Mac only for a version tag.
-- What builds the kernel and the bases is in `image/`, a folder for each, with their versions in `image/manifest.toml`. They are released on their own, by a
-  tag such as `alpine-3.25.1` (`images.yml`; [image/README.md](image/README.md) has the steps). A published version never changes: after a change to what
-  is in one, raise its `version` and take out its `archive`. That includes the agent for the kernel, if old and new cannot talk.
+- What builds the kernel and the bases is in `kernel-and-bases/`, a folder for each, with their versions in its `manifest.toml`. All versions are files of
+  one release on GitHub, `kernel-and-bases`, which `kernel-and-bases.yml` adds to when run by hand ([the steps](kernel-and-bases/README.md)). A published
+  version never changes: after a change to what is in one, raise its `version` and take out its `archive`. That includes the agent for the kernel, if old
+  and new cannot talk. Build output stays in `image/cache`. "Image" is not a word for any of this: say kernel, base or layer.
 - `make test-install` packs the programs for this machine and uses them as a new user would (`tests/downloads.sh`), from installing to
   uninstalling. A version is a tag `v` and the version in `crates/cli/Cargo.toml`, which `crates/server/Cargo.toml` shares.
 - `crates/agent` runs in the guest: after a change to it, run `make layer`. Its own tests run on this machine.

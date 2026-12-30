@@ -5,7 +5,7 @@ set -euo pipefail
 umask 022
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../.."
-L="$HERE/../cache/linux"
+L="$HERE/../../image/cache/linux"
 [ -d "$L/rootfs/bin" ] || "$HERE/../alpine/rootfs.sh"
 
 # The agent runs commands and terminals for the host. Rust brings all it takes to link it.

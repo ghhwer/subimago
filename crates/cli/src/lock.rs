@@ -1,5 +1,5 @@
-//! `subimago.lock`, next to `subimago.toml`: exactly which images the project uses, the kernel and the bases, so that everybody who has it gets
-//! the same ones. An image is added when it is first used, and it belongs in git.
+//! `subimago.lock`, next to `subimago.toml`: exactly which kernel and bases the project uses, so that everybody who has it gets
+//! the same ones. Each is added when it is first used, and the file belongs in git.
 //!
 //! The layers built here are not in it: the same recipe makes a layer with another digest each time.
 
@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use subimago_machine::vfs::parse_hex;
 use subimago_store::toml::{pairs, Value};
-use subimago_store::{base_of, check_image_version};
+use subimago_store::{base_of, check_pulled_version};
 
 pub const LOCK_FILE: &str = "subimago.lock";
 /// What the kernel is called here. Bases have the name that the project uses: `alpine`, or `alpine:3.25.1`.
@@ -41,30 +41,30 @@ impl Lock {
         for (line, key, value) in pairs(text, file)? {
             let bad = |e: String| format!("{}:{line}: {e}", file.display());
             let (section, setting) = key.rsplit_once('.').unwrap_or(("", &key));
-            let image = section.strip_prefix("bases.").filter(|b| base_of(b).is_some()).or((section == KERNEL).then_some(KERNEL));
-            let i = ["version", "archive", "digest"].iter().position(|s| *s == setting).filter(|i| *i < 2 || image != Some(KERNEL));
-            let (Some(image), Some(i)) = (image, i) else { return Err(bad(format!("unknown {key:?}, perhaps of another version of Subimago"))) };
+            let name = section.strip_prefix("bases.").filter(|b| base_of(b).is_some()).or((section == KERNEL).then_some(KERNEL));
+            let i = ["version", "archive", "digest"].iter().position(|s| *s == setting).filter(|i| *i < 2 || name != Some(KERNEL));
+            let (Some(name), Some(i)) = (name, i) else { return Err(bad(format!("unknown {key:?}, perhaps of another version of Subimago"))) };
             let Value::One(value) = value else { return Err(bad(format!("{key} is one value, not a list"))) };
             if i == 0 {
-                check_image_version(&value).map_err(bad)?;
+                check_pulled_version(&value).map_err(bad)?;
             } else if parse_hex(&value).is_none() {
                 return Err(bad(format!("{key} is not a SHA-256")));
             }
-            if found.entry(image.into()).or_default()[i].replace(value).is_some() {
+            if found.entry(name.into()).or_default()[i].replace(value).is_some() {
                 return Err(bad(format!("{key} is there twice")));
             }
         }
         let mut out = BTreeMap::new();
-        for (image, [version, archive, digest]) in found {
-            let lacks = |what: &str| format!("{}: {image} has no {what}", file.display());
-            if image != KERNEL && digest.is_none() {
+        for (name, [version, archive, digest]) in found {
+            let lacks = |what: &str| format!("{}: {name} has no {what}", file.display());
+            if name != KERNEL && digest.is_none() {
                 return Err(lacks("digest"));
             }
-            if let Some((_, Some(tag))) = base_of(&image).filter(|(_, tag)| tag.is_some() && *tag != version.as_deref()) {
-                return Err(format!("{}: {image} is not of version {tag}", file.display()));
+            if let Some((_, Some(tag))) = base_of(&name).filter(|(_, tag)| tag.is_some() && *tag != version.as_deref()) {
+                return Err(format!("{}: {name} is not of version {tag}", file.display()));
             }
             let locked = Locked { version: version.ok_or_else(|| lacks("version"))?, archive: archive.ok_or_else(|| lacks("archive"))?, digest };
-            out.insert(image, locked);
+            out.insert(name, locked);
         }
         Ok(Self(out))
     }
@@ -72,8 +72,8 @@ impl Lock {
     fn text(&self) -> String {
         let mut out = "# The kernel and the bases that this project uses. Subimago adds one when it is first used. It belongs in git.\n".to_string();
         let kernel_first = self.0.iter().filter(|i| i.0 == KERNEL).chain(self.0.iter().filter(|i| i.0 != KERNEL));
-        for (image, l) in kernel_first {
-            let section = if image == KERNEL { image.clone() } else if image.contains(':') { format!("bases.\"{image}\"") } else { format!("bases.{image}") };
+        for (name, l) in kernel_first {
+            let section = if name == KERNEL { name.clone() } else if name.contains(':') { format!("bases.\"{name}\"") } else { format!("bases.{name}") };
             out += &format!("\n[{section}]\nversion = \"{}\"\narchive = \"{}\"\n", l.version, l.archive);
             if let Some(d) = &l.digest {
                 out += &format!("digest = \"{d}\"\n");
