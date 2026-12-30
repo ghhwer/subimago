@@ -17,13 +17,13 @@ filesystem and the relay.
 
 - `cargo build` and `make test-web` do **not** update `sdk/*.wasm`. Run `make web`
   before trying a change in the browser.
-- `.github/workflows/tests.yml` tests and `downloads.yml` builds the programs that are offered for download, for a version tag or by hand. Keep them apart: no
+- `.github/workflows/tests.yml` tests and `downloads.yml` builds the programs and the SDK that are offered for download, for a version tag or by hand. Keep them apart: no
   tests in the second, no release builds in the first. The tests are one suite, `make test`, on every system; an ARM Mac only for a version tag.
 - What builds the kernel and the bases is in `kernel-and-bases/`, a folder for each, with their versions in its `manifest.toml`. All versions are files of
   one release on GitHub, `kernel-and-bases`, which `kernel-and-bases.yml` adds to when run by hand ([the steps](kernel-and-bases/README.md)). A published
   version never changes: after a change to what is in one, raise its `version` and take out its `archive`. That includes the agent for the kernel, if old
   and new cannot talk. Build output stays in `image/cache`. "Image" is not a word for any of this: say kernel, base or layer.
-- `make test-install` packs the programs for this machine and uses them as a new user would (`tests/downloads.sh`), from installing to
+- `make test-install` packs the programs for this machine and the SDK, and uses them as a new user would (`tests/downloads.sh`), from installing to
   uninstalling. A version is a tag `v` and the version in `crates/cli/Cargo.toml`, which `crates/server/Cargo.toml` shares.
 - `crates/agent` runs in the guest: after a change to it, run `make layer`. Its own tests run on this machine.
 - Keep builds free of compiler warnings, on native and on both wasm targets.
@@ -41,7 +41,7 @@ be built there too.
 | `make programs` | the instruction-set programs (interpreter and JIT) and the bare-metal machine tests; `make baremetal` builds only the latter |
 | `make linux` | Linux boot, JIT lock-step, process and threaded wasm tests |
 | `make linux layer web` | guest networking test (`tests/net.test.mjs`) |
-| `make linux layer`, the musl Rust target of this machine and Docker | installing (`make test-install`; the target and Docker on Linux only) |
+| `make linux layer`, `rust-src`, the musl Rust target of this machine and Docker | installing (`make test-install`; the target and Docker on Linux only) |
 | `make linux layer` | layered filesystem tests, and commands, terminals and files in a real guest (`tests/guest.test.mjs`; `CORES=4` for several cores) |
 | `rustup target add aarch64-unknown-linux-musl` | building the guest's agent (`make layer`) |
 | `npm i --no-save jsdom fake-indexeddb` | page tests (`tests/page.test.mjs`) |

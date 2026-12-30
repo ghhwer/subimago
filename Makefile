@@ -46,7 +46,7 @@ web: ## Build the wasm modules for the web UI: sdk/subimago.wasm (32-bit memory)
 THREADS_FLAGS = -C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=4294967296 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base -C link-arg=--export=__stack_pointer
 
 web-threads: ## Build target/wasm-mt/.../subimago_web.wasm, the wasm module for cores on Workers (needs rust-src)
-	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(THREADS_FLAGS)" $(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release -Zbuild-std=std,panic_abort --target-dir target/wasm-mt
+	RUSTC_BOOTSTRAP=1 RUSTFLAGS="$(RUSTFLAGS) $(THREADS_FLAGS)" $(CARGO) build -p subimago-web --target wasm32-unknown-unknown --release -Zbuild-std=std,panic_abort --target-dir target/wasm-mt
 
 alias: ## Build the command line and print an alias for it. For this shell only: eval "$(make alias)"
 	@$(CARGO) build --release -p subimago-cli >&2
@@ -64,7 +64,7 @@ test-web: ## JS wrapper, wasm ABI, JIT differential test (both wasm builds), SDK
 test-threads: ## Linux with a Worker per core on the shared-memory wasm build (needs rust-src and `make linux`)
 	@if $(MAKE) web-threads; then $(NODE) --test tests/threads-wasm.test.mjs; else echo "note: skipped the threaded wasm test (needs the rust-src component)"; fi
 
-test-install: ## Pack the programs for this machine, install them in a temporary home, use them there and uninstall them (needs `make linux layer`, and on Linux the musl Rust target)
+test-install: ## Pack the programs for this machine and the SDK, install them in a temporary home, use them there and uninstall them (needs `make linux layer`, rust-src, and on Linux the musl Rust target)
 	@if [ -f image/cache/linux/store/names/alpine.digest ]; then scripts/build-downloads.py test && tests/downloads.sh; else echo "note: skipped installing (needs \`make linux layer\`)"; fi
 
 linux: ## Build a bootable guest into image/cache/linux: kernel + busybox initramfs (~200 MB download, ~10+ min)

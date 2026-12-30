@@ -236,7 +236,8 @@ rest, also what to do before others can reach it.
 
 ### The SDK
 
-`sdk/index.js` is what the demo is built on, and all that an app needs besides a server:
+`sdk/index.js` is what the demo is built on, and all that an app needs besides a server. The [downloads](https://github.com/ghhwer/subimago/releases/latest)
+have it as `subimago-sdk-VERSION.tar.gz`, with the wasm modules: unpack it where your web server finds it, here as `/sdk`.
 
 ```js
 import { Machine, Remote } from '/sdk/index.js';
