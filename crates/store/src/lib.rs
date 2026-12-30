@@ -266,11 +266,11 @@ impl Layers {
 /// The base that a name is of, and the version if it says one: `alpine`, `alpine:3.25.1`.
 pub fn base_of(name: &str) -> Option<(&str, Option<&str>)> {
     let (base, version) = name.split_once(':').map_or((name, None), |(base, version)| (base, Some(version)));
-    (BASES.contains(&base) && version.is_none_or(|v| check_image_version(v).is_ok())).then_some((base, version))
+    (BASES.contains(&base) && version.is_none_or(|v| check_pulled_version(v).is_ok())).then_some((base, version))
 }
 
 /// The version of a kernel or a base, such as 6.12.122-1. It is part of addresses and the names of files.
-pub fn check_image_version(version: &str) -> Result<(), String> {
+pub fn check_pulled_version(version: &str) -> Result<(), String> {
     let ok = version.starts_with(|c: char| c.is_ascii_digit()) && version.len() <= 64 && version.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
     if ok { Ok(()) } else { Err(format!("{version:?} cannot be a version of a kernel or a base, such as 6.12.122-1")) }
 }

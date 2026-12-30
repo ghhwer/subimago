@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """Pack the programs for download, into image/cache/downloads/vVERSION. .github/workflows/downloads.yml runs this. What runs in the machine
-is packed by image/pack.py, and has versions of its own.
+is packed by kernel-and-bases/pack.py, and has versions of its own.
 
-  build-downloads.py programs TARGET   the command line and subimago-server for a Rust target (needs `image/pack.py fetch`)
+  build-downloads.py programs TARGET   the command line and subimago-server for a Rust target (needs `kernel-and-bases/pack.py fetch`)
   build-downloads.py finish            the installer, the uninstaller and SHA256SUMS, when everything else is here
-  build-downloads.py test              the same for this machine only and to be tried, not given to anyone, with the images that
-                                       `make linux layer` built, without their source and licenses. In image/cache/test-downloads
+  build-downloads.py test              the same for this machine only and to be tried, not given to anyone, with the kernel and bases
+                                       that `make linux layer` built, without their source and licenses. In image/cache/test-downloads
 
 The same input gives the same archives, whoever builds them and when.
 """
 import os, platform, re, shutil, subprocess, sys, tarfile
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "image"))
-import pack as images
-from manifest import IMAGES, tag
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernel-and-bases"))
+import pack as parts
+from manifest import MANIFEST
 from packing import ROOT, file_hash, own_licenses, pack, read, run, rust_licenses, write_sums
 
-OUT = images.OUT
+OUT = parts.OUT
 # What the installer offers: what `uname` says, and the Rust target.
 TARGETS = {
     "linux-x86_64": "x86_64-unknown-linux-musl",
@@ -37,9 +37,9 @@ TAG = f"v{VERSION}"
 
 def programs(target, built="target/downloads", faster={}):
     system = {t: s for s, t in TARGETS.items()}.get(target) or sys.exit(f"no download is made for {target}")
-    archive = os.path.join(OUT, tag("alpine"), images.archive_name("alpine"))
+    archive = os.path.join(OUT, parts.RELEASE, parts.archive_name("alpine"))
     if not os.path.exists(archive):
-        sys.exit(f"{archive} is not here: run `image/pack.py fetch` first")
+        sys.exit(f"{archive} is not here: run `kernel-and-bases/pack.py fetch` first")
     env = {**os.environ, **faster}
     flags = ["-C strip=symbols", f"--remap-path-prefix={ROOT}=/subimago", f"--remap-path-prefix={os.path.expanduser('~')}=/home"]
     if "linux-musl" in target:  # Rust brings all it takes, and the program runs on any Linux
@@ -81,10 +81,11 @@ def test():
     OUT = os.path.join(ROOT, "image/cache/test-downloads")
     shutil.rmtree(OUT, ignore_errors=True)
     manifest = ""
-    for name, about in IMAGES.items():
-        out, archive = os.path.join(OUT, tag(name)), images.archive_name(name)
-        pack(out, archive, {**images.contents(name), **{f"licenses/{n}": f for n, f in own_licenses().items()}})
-        write_sums(out, [archive])
+    out = os.path.join(OUT, parts.RELEASE)
+    for name, about in MANIFEST.items():
+        archive = parts.archive_name(name)
+        pack(out, archive, {**parts.contents(name), **{f"licenses/{n}": f for n, f in own_licenses().items()}})
+        write_sums(out, [archive], parts.sums_name(name))
         manifest += f'[{name}]\nversion = "{about["version"]}"\narchive = "{file_hash(os.path.join(out, archive))}"\n'
     # The command line is built with the checksums of these, as a released one is with those of the published ones.
     path = os.path.join(OUT, "manifest.toml")

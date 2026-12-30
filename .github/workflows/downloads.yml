@@ -1,5 +1,5 @@
-# Builds the programs that are offered for download. The kernel and the bases have versions of their own (images.yml), and must be published before:
-# the command line knows their checksums (image/manifest.toml). A tag such as v0.1.0 also puts it on GitHub as a draft, which only the owner sees: publishing it is up to them.
+# Builds the programs that are offered for download. The kernel and the bases have versions of their own (kernel-and-bases.yml), and must be published before:
+# the command line knows their checksums (kernel-and-bases/manifest.toml). A tag such as v0.1.0 also puts it on GitHub as a draft, which only the owner sees: publishing it is up to them.
 # Nothing is tested here: tests.yml does that, for each pull request and for main, and for a tag on an ARM Mac. Look at that one before publishing.
 name: Downloads
 
@@ -22,8 +22,8 @@ defaults:
     shell: bash
 
 jobs:
-  images:
-    name: The images are published
+  kernel-and-bases:
+    name: The kernel and the bases are published
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -33,17 +33,17 @@ jobs:
       - name: The tag is the version
         if: github.ref_type == 'tag'
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" crates/cli/Cargo.toml
-      - run: image/pack.py fetch
+      - run: kernel-and-bases/pack.py fetch
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: images
+          name: kernel-and-bases
           path: image/cache/downloads
           compression-level: 0
           if-no-files-found: error
 
   programs:
     name: Programs, ${{ matrix.name }}
-    needs: images
+    needs: kernel-and-bases
     strategy:
       matrix:
         include:
@@ -64,7 +64,7 @@ jobs:
           rustup default "$RUST"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: images
+          name: kernel-and-bases
           path: image/cache/downloads
       - run: for target in ${{ matrix.targets }}; do scripts/build-downloads.py programs "$target"; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -125,6 +125,6 @@ jobs:
 
           The server for web apps is a program of its own: \`| sh -s -- --server\` in the first line installs \`subimago-server\` instead.
 
-          The kernel and the bases are downloads of their own, which \`subimago\` gets when a project uses them.
+          The kernel and the bases are in a [release of their own](https://github.com/$GITHUB_REPOSITORY/releases/tag/kernel-and-bases), which \`subimago\` gets when a project uses them.
           NOTES
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Subimago ${TAG#v}" --notes-file notes.md downloads/*/*

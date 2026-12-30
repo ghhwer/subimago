@@ -49,7 +49,7 @@ Implemented (`crates/vfs`, `crates/machine/src/virtio.rs`):
 - **Unused data** (`subimago layer prune`): blobs no manifest refers to, left by a build that did not
   finish. Kept: anything written in the last ten minutes, since its manifest may still be on its way, and everything
   while a manifest is damaged or a base is missing.
-- **Base layers**: Alpine, and a busybox-only "hello" base ([`image/`](../image)).
+- **Base layers**: Alpine, and a busybox-only "hello" base ([`kernel-and-bases/`](../kernel-and-bases)).
 - **Releases kept in the browser** (`sdk/local.js`): `release.keep()` keeps a copy of all a release refers to in IndexedDB. The SDK and its worker look
   there before they ask the server, and check the digest either way, so a damaged copy only costs a download. An interrupted
   copy resumes where it was, and what two releases share is there once. Nothing is kept unless asked for, and it is no offline mode: which release a name stands
@@ -67,7 +67,7 @@ Not yet (deliberately):
 - When the guest needs data that is not there yet, the whole machine pauses for the fetch (deterministic, but
   it cannot run other work meanwhile). Fetched chunks stay in memory.
 
-The mount is `cache=loose,ignoreqv,sync` (`image/kernel/init`; `make layer` applies a change to it). Our 9p
+The mount is `cache=loose,ignoreqv,sync` (`kernel-and-bases/kernel/init`; `make layer` applies a change to it). Our 9p
 server gives every file version 0, which Linux takes for "do not cache", so without `ignoreqv` the guest keeps
 no file data and reads and writes a page at a time: 100 MB written took 26,028 requests, now 624. `sync` sends
 writes to the host at once, still in large pieces. Without it a commit can miss what was just written, and a full

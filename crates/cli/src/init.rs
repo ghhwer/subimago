@@ -1,9 +1,9 @@
 //! `subimago init` starts a project: its file, and a state folder with nothing in it yet. `subimago sync` gets what the project uses, as after a
-//! clone; the commands that need an image pull it by themselves (`images.rs`).
+//! clone; the commands that need a kernel or a base pull it by themselves (`pull.rs`).
 
 use crate::build::{base_names, read_recipe};
 use crate::config::{self, Config, PROJECT_FILE, STATE_DIR};
-use crate::images::{prepare, Images};
+use crate::pull::{prepare, Pull};
 use std::path::Path;
 use subimago_store::release::check_project_name;
 
@@ -59,17 +59,17 @@ pub fn sync(from: Option<&str>, force: bool, upgrade: bool) -> Result<String, St
     let config = Config::load()?;
     config.project().ok_or(config::NO_PROJECT)?;
     let state = config.state().expect("a project has one");
-    let mut images = Images::new(&state, &config, from);
-    (images.force, images.upgrade) = (force, upgrade);
-    images.kernel()?;
-    let mut have = images.locked()?;
+    let mut pull = Pull::new(&state, &config, from);
+    (pull.force, pull.upgrade) = (force, upgrade);
+    pull.kernel()?;
+    let mut have = pull.locked()?;
     let mut wanted: Vec<String> = config.releases().into_iter().filter_map(|r| r.layer).collect();
     for (_, recipe) in config.layers() {
         wanted.extend(base_names(&read_recipe(&recipe)?));
     }
     for base in wanted.into_iter().filter(|w| subimago_store::base_of(w).is_some()) {
         if !have.contains(&base) {
-            images.base(&base)?;
+            pull.base(&base)?;
             have.push(base);
         }
     }

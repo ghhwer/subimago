@@ -1,4 +1,4 @@
-"""What image/pack.py and build-downloads.py share: writing archives that come out the same for whoever builds them, and license texts."""
+"""What kernel-and-bases/pack.py and build-downloads.py share: writing archives that come out the same for whoever builds them, and license texts."""
 import gzip, hashlib, io, json, os, re, stat, subprocess, sys, tarfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -72,9 +72,9 @@ def own_licenses():
     return {n: os.path.join(ROOT, n) for n in ("LICENSE-APACHE", "LICENSE-MIT")}
 
 
-def write_sums(folder, names):
-    """SHA256SUMS, in a folder with downloads. Returns its lines."""
+def write_sums(folder, names, to="SHA256SUMS"):
+    """The checksums of these files, in one next to them. Returns its lines."""
     lines = [f"{file_hash(os.path.join(folder, n))}  {n}" for n in names]
-    with open(os.path.join(folder, "SHA256SUMS"), "w") as f:
+    with open(os.path.join(folder, to), "w") as f:
         f.write("\n".join(lines) + "\n")
     return lines

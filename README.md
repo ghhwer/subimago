@@ -117,7 +117,7 @@ make linux       # cross compiler, kernel and Alpine userland (~200 MB download,
 make layer       # make the bases of it, and the initramfs that mounts layers
 ```
 
-What builds them is in [`image/`](image), with a folder for each. Downloads and build output go under `image/cache/`.
+What builds them is in [`kernel-and-bases/`](kernel-and-bases), with a folder for each. Downloads and build output go under `image/cache/`.
 
 To boot in your terminal instead, run `make boot` (Ctrl-A x quits).
 
@@ -155,10 +155,10 @@ Without `state` they are in `.subimago`, next to the file. That folder has a `.g
 The kernel and the bases are downloaded when they are first used: by `run`, by `build` for the recipe's `FROM`, or by `push`. `subimago.lock` then has
 their versions and checksums, and only of those that the project uses. Put both files in git. After a clone the same ones are used, and `subimago sync`
 gets them all at once. They never change by themselves. `subimago sync --upgrade` goes to those that your version of Subimago was released with.
-To choose, write `alpine:3.25.1` instead of `alpine`, and `kernel = "6.12.122-1"` in `[project]`. The [releases on GitHub](https://github.com/ghhwer/subimago/releases) have all versions.
+To choose, write `alpine:3.25.1` instead of `alpine`, and `kernel = "6.12.122-1"` in `[project]`. All versions are in one [release on GitHub](https://github.com/ghhwer/subimago/releases/tag/kernel-and-bases).
 
-To try a build that is not public, put its downloads in a folder or on a web server, as they are at GitHub: a folder for each version, such as `v0.1.0`
-and `alpine-3.25.1`. Say where that is, and the installer and the command line use it instead of GitHub, and still check every checksum:
+To try a build that is not public, put its downloads in a folder or on a web server, as they are at GitHub: a folder for the programs, such as `v0.1.0`,
+and `kernel-and-bases`. Say where that is, and the installer and the command line use it instead of GitHub, and still check every checksum:
 
 ```sh
 export SUBIMAGO_DOWNLOADS="$HOME/downloads"          # or http://192.168.1.10:8000
@@ -336,7 +336,7 @@ count. For full coverage run `make programs linux layer` first, and
 | `crates/server` | `subimago-server`: keeps releases, and gives web apps those and a network |
 | `sdk/` | the JavaScript SDK: machines in a Worker, the client of a server, the emulator's wrapper and wasm modules |
 | `examples/demo` | the demo app, which is built on the SDK |
-| [`image/`](image) | what builds the kernel and the bases, and the manifest of their versions |
+| [`kernel-and-bases/`](kernel-and-bases) | what builds the kernel and the bases, and the manifest of their versions |
 | `scripts/` | builds of the downloads, and the installer |
 | `tests/` | bare-metal programs and Node tests |
 

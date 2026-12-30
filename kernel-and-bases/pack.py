@@ -1,33 +1,37 @@
 #!/usr/bin/env python3
-"""Pack an image for download: what `make linux layer` built of it, with its licenses, and an archive with the source of all that is in it.
+"""Pack the kernel or a base for download: what `make linux layer` built of it, with its licenses, and an archive with the source of all that is in it.
 
-  pack.py IMAGE     into image/cache/downloads/TAG, with a SHA256SUMS. .github/workflows/images.yml runs this
-  pack.py fetch     get the published archives that manifest.toml names into image/cache/downloads, and check that they are those
+  pack.py NAME      into image/cache/downloads/kernel-and-bases, with a file with the checksums. .github/workflows/kernel-and-bases.yml runs this
+  pack.py fetch     get the published archives that manifest.toml names into that folder, and check that they are those
 
 The same input gives the same archives, whoever builds them and when.
 """
 import io, os, re, shutil, sys, tarfile, tempfile, urllib.request
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
-from manifest import IMAGES, tag
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+from manifest import MANIFEST
 from packing import LICENSE_FILE, ROOT, file_hash, own_licenses, pack, read, run, rust_licenses, write_sums
 
-LINUX = os.path.join(HERE, "cache/linux")
-OUT = os.path.join(HERE, "cache/downloads")
-SOURCES = os.path.join(HERE, "cache/sources")
-PUBLISHED = "https://github.com/ghhwer/subimago/releases/download"
+LINUX = os.path.join(ROOT, "image/cache/linux")
+OUT = os.path.join(ROOT, "image/cache/downloads")
+SOURCES = os.path.join(ROOT, "image/cache/sources")
+RELEASE = "kernel-and-bases"  # the one release on GitHub that has all of them, and a folder in OUT
+PUBLISHED = f"https://github.com/ghhwer/subimago/releases/download/{RELEASE}"
 APORTS = "https://github.com/alpinelinux/aports"
 DISTFILES = "https://distfiles.alpinelinux.org/distfiles"
-# Of the packages in Alpine's archive, those that an image has. None: all.
+# Of the packages in Alpine's archive, those that each has. None: all.
 BUSYBOX = {"busybox", "busybox-binsh", "musl"}
 PACKAGES = {"kernel": BUSYBOX, "alpine": None, "hello": BUSYBOX}
 # These have license files in their sources. Others only name their license.
 WITH_TEXTS = {"busybox", "musl", "apk-tools", "openssl", "zlib", "pax-utils"}
 
 
-def archive_name(image):
-    return f"subimago-{tag(image)}.tar.gz"
+def archive_name(name):
+    return f"subimago-{name}-{MANIFEST[name]['version']}.tar.gz"
+
+
+def sums_name(name):
+    return archive_name(name).replace(".tar.gz", ".sha256")
 
 
 def tree(top, prefix):
@@ -40,14 +44,14 @@ def tree(top, prefix):
     return out
 
 
-def alpine_packages(image):
-    """The packages in the image: [{P: name, V: version, L: license, o: source package, c: commit of its recipe}]."""
+def alpine_packages(name):
+    """The packages of Alpine in the kernel's initramfs or a base: [{P: name, V: version, L: license, o: source package, c: commit of its recipe}]."""
     out = []
     for block in read(LINUX, "rootfs/lib/apk/db/installed").split("\n\n"):
         fields = dict(l.split(":", 1) for l in block.splitlines() if l[1:2] == ":" and l[0] in "PVLoc")
         if fields:
             out.append(fields)
-    return [p for p in out if PACKAGES[image] is None or p["P"] in PACKAGES[image]]
+    return [p for p in out if PACKAGES[name] is None or p["P"] in PACKAGES[name]]
 
 
 def alpine_sources(packages):
@@ -58,7 +62,7 @@ def alpine_sources(packages):
     top = os.path.join(SOURCES, "alpine")
     shutil.rmtree(top, ignore_errors=True)
     os.makedirs(top)
-    release = "v" + re.search(r"/v([0-9.]+)/", IMAGES["alpine"]["source"])[1]
+    release = "v" + re.search(r"/v([0-9.]+)/", MANIFEST["alpine"]["source"])[1]
     with tempfile.TemporaryDirectory() as git:
         run("git", "init", "-q", git)
         for name, commit in sorted({(p["o"], p["c"]) for p in packages}):
@@ -114,23 +118,23 @@ def base_files(base):
     return out
 
 
-def contents(image):
-    if image == "kernel":
+def contents(name):
+    if name == "kernel":
         return {n: os.path.join(LINUX, n) for n in ("Image", "initramfs-9p.cpio.gz")}
-    return base_files(image)
+    return base_files(name)
 
 
 def linux_source():
-    path = os.path.join(LINUX, os.path.basename(IMAGES["kernel"]["source"]))
-    if file_hash(path) != IMAGES["kernel"]["source_sha256"]:
+    path = os.path.join(LINUX, os.path.basename(MANIFEST["kernel"]["source"]))
+    if file_hash(path) != MANIFEST["kernel"]["source_sha256"]:
         sys.exit(f"{path} is not the one the kernel is built from")
     return path
 
 
-def image(name):
+def pack_one(name):
     if run("git", "status", "--porcelain", cwd=ROOT).strip():
         print("note: there are changes that are not committed, and the sources are those of the last commit", file=sys.stderr)
-    out, archive = os.path.join(OUT, tag(name)), archive_name(name)
+    out, archive = os.path.join(OUT, RELEASE), archive_name(name)
     source = archive.replace(".tar.gz", "-source.tar")
     packages = alpine_packages(name)
     alpine = alpine_sources(packages)
@@ -157,8 +161,8 @@ def image(name):
     table = "".join(f"{p['P']} {p['V']}: {p['L']}\n" for p in packages)
     kernel = "Image is Linux, GPL-2.0-only. The initramfs has Subimago's agent too, MIT or Apache-2.0.\n" if linux else ""
     pack(out, archive, {
-        "README.txt": f"""Subimago's image {name} {IMAGES[name]['version']}
-{IMAGES[name]['about']}
+        "README.txt": f"""{name} {MANIFEST[name]['version']}, for Subimago
+{MANIFEST[name]['about']}
 
 {kernel}Of Alpine Linux, these packages are in it:
 
@@ -173,7 +177,7 @@ the scripts that build it, is in {source}, where this archive was downloaded fro
         "README.txt": f"""The source of {archive}
 
 {"linux/       Linux as released, and config, the configuration it was built with" + chr(10) if linux else ""}alpine/      for each package of Alpine Linux in it: its recipe (APKBUILD), its patches and its source
-subimago/    Subimago at {commit}, with the scripts that build all of it, in image/
+subimago/    Subimago at {commit}, with the scripts that build all of it, in kernel-and-bases/
 
 To build with what is here instead of downloading it, put the files of linux/ in image/cache/linux of Subimago's folder first.
 A package of Alpine is built with `abuild` in its folder, on Alpine Linux.
@@ -181,34 +185,35 @@ A package of Alpine is built with `abuild` in its folder, on Alpine Linux.
         "subimago/subimago.tar": run("git", "archive", "--prefix=subimago/", "HEAD", cwd=ROOT),
         **linux, **tree(os.path.join(alpine, "main"), "alpine"),
     })
-    write_sums(out, [archive, source])
+    write_sums(out, [archive, source], sums_name(name))
 
 
 def fetch():
-    """No Subimago is released with an image that nobody can download."""
-    for name, about in IMAGES.items():
-        want, path = about.get("archive"), os.path.join(OUT, tag(name), archive_name(name))
+    """No Subimago is released with a kernel or a base that nobody can download."""
+    for name, about in MANIFEST.items():
+        archive = archive_name(name)
+        want, path = about.get("archive"), os.path.join(OUT, RELEASE, archive)
         if not want:
-            sys.exit(f"{tag(name)} has no `archive` in image/manifest.toml: publish it first, see image/README.md")
+            sys.exit(f"{name} has no `archive` in kernel-and-bases/manifest.toml: publish it first, see kernel-and-bases/README.md")
         if not os.path.exists(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            url = f"{PUBLISHED}/{tag(name)}/{archive_name(name)}"
+            url = f"{PUBLISHED}/{archive}"
             try:
                 with urllib.request.urlopen(url, timeout=60) as r, open(path + ".tmp", "wb") as f:
                     shutil.copyfileobj(r, f)
             except OSError as e:
-                sys.exit(f"{url}: {e}. Is the release published?")
+                sys.exit(f"{url}: {e}. Is it published?")
             os.replace(path + ".tmp", path)
         if file_hash(path) != want:
-            sys.exit(f"{path} is {file_hash(path)}, and image/manifest.toml says {want}")
-        print(f"{want}  {tag(name)}")
+            sys.exit(f"{path} is {file_hash(path)}, and kernel-and-bases/manifest.toml says {want}")
+        print(f"{want}  {archive}")
 
 
 if __name__ == "__main__":
     match sys.argv[1:]:
         case ["fetch"]:
             fetch()
-        case [name] if name in IMAGES:
-            image(name)
+        case [name] if name in MANIFEST:
+            pack_one(name)
         case _:
             sys.exit(__doc__)

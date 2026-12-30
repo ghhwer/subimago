@@ -1,11 +1,11 @@
-//! Images are what a project uses and did not make: the kernel, with its initramfs, and the bases. Each has a version and a download of its own
-//! (`image/manifest.toml`). `run`, `build`, `push` and `sync` pull one the first time it is used, and write in `subimago.lock` which it was. From
-//! then on that is the one, until somebody asks for another.
+//! Pulling what a project uses and did not make: the kernel, with its initramfs, and the bases. Each has a version of its own
+//! (`kernel-and-bases/manifest.toml`), and all of them are files of one release on GitHub. `run`, `build`, `push` and `sync` pull one the first
+//! time it is used, and write in `subimago.lock` which it was. From then on that is the one, until somebody asks for another.
 //!
-//! Where an image comes from need not be trusted if its checksum is known: from the lock file, or, for the versions this command line was
-//! released with, from when it was built. Any other goes by the SHA256SUMS next to it, once.
+//! Where one comes from need not be trusted if its checksum is known: from the lock file, or, for the versions this command line was
+//! released with, from when it was built. Any other goes by the `.sha256` next to it, once.
 //!
-//! What somebody built is theirs: an image that was not downloaded is used as it is, and is not in the lock file.
+//! What somebody built is theirs: a kernel or a base that was not downloaded is used as it is, and is not in the lock file.
 //!
 //! `curl` and `tar` do the work, which every system we build for has.
 
@@ -22,8 +22,10 @@ const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/manifest.toml"));
 const DOWNLOADS: &str = "https://github.com/ghhwer/subimago/releases/download";
 /// The environment variable with another place, a folder or an address, for trying builds that are not public. `scripts/install.sh` reads it too.
 const DOWNLOADS_FROM: &str = "SUBIMAGO_DOWNLOADS";
-/// In the state: a file for each image that was downloaded, with its version and the checksum of its archive.
-const MARKS: &str = "images";
+/// The release that has every version of the kernel and the bases.
+const RELEASE: &str = "kernel-and-bases";
+/// In the state: a file for each of them that was downloaded, with its version and the checksum of its archive.
+const MARKS: &str = "pulled";
 /// What the mark says while the files are being replaced.
 const UNFINISHED: &str = "unfinished";
 
@@ -61,7 +63,7 @@ fn fetch(from: &str, name: &str, to: &Path) -> Result<PathBuf, String> {
     Ok(file)
 }
 
-/// The line of `name` in a SHA256SUMS.
+/// The line of `name` in a file with checksums.
 fn listed(sums: &str, name: &str) -> Option<String> {
     let mut lines = sums.lines().filter_map(|l| l.split_once("  "));
     lines.find(|(_, n)| *n == name).map(|(d, _)| d.to_string()).filter(|d| parse_hex(d).is_some())
@@ -88,11 +90,11 @@ fn read_digest(file: &Path) -> Result<String, String> {
     if parse_hex(&text).is_some() { Ok(text) } else { Err(format!("{}: not a digest", file.display())) }
 }
 
-/// What `image/manifest.toml` says of an image: its version and, if that was published, the checksum of its archive.
+/// What `kernel-and-bases/manifest.toml` says of the kernel or a base: its version and, if that was published, the checksum of its archive.
 fn manifest(text: &str, name: &str) -> (String, Option<String>) {
-    let all = pairs(text, Path::new("image/manifest.toml")).expect("it is ours");
+    let all = pairs(text, Path::new("kernel-and-bases/manifest.toml")).expect("it is ours");
     let get = |setting: &str| all.iter().find(|(_, key, _)| *key == format!("{name}.{setting}")).map(|(.., v)| v.to_string());
-    (get("version").expect("every image has one"), get("archive"))
+    (get("version").expect("each has one"), get("archive"))
 }
 
 /// The state folder, with a `.gitignore` that ignores all of it, and the store in it.
@@ -108,8 +110,8 @@ pub fn prepare(state: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// An image as the project calls it: `kernel`, `alpine` or `alpine:3.25.1`.
-struct Image<'a> {
+/// The kernel or a base, as the project calls it: `kernel`, `alpine` or `alpine:3.25.1`.
+struct Part<'a> {
     called: &'a str,
     /// Without the version.
     name: &'a str,
@@ -117,7 +119,7 @@ struct Image<'a> {
     version: Option<String>,
 }
 
-pub struct Images<'a> {
+pub struct Pull<'a> {
     state: &'a Path,
     /// Where the lock file is. There is none outside a project.
     project: Option<&'a Path>,
@@ -132,7 +134,7 @@ pub struct Images<'a> {
     pub upgrade: bool,
 }
 
-impl<'a> Images<'a> {
+impl<'a> Pull<'a> {
     pub fn new(state: &'a Path, config: &'a Config, from: Option<&str>) -> Self {
         let from = from.map(String::from).or_else(|| std::env::var(DOWNLOADS_FROM).ok().filter(|v| !v.is_empty())).unwrap_or(DOWNLOADS.into());
         Self { state, project: config.project(), kernel: config.kernel(), from: from.trim_end_matches('/').into(), cache: config::cache_dir(), manifest: MANIFEST, force: false, upgrade: false }
@@ -140,13 +142,13 @@ impl<'a> Images<'a> {
 
     /// Have the kernel in the state. Returns whether that took a pull.
     pub fn kernel(&self) -> Result<bool, String> {
-        self.pull(&Image { called: KERNEL, name: KERNEL, version: self.kernel.clone() })
+        self.pull(&Part { called: KERNEL, name: KERNEL, version: self.kernel.clone() })
     }
 
-    /// Have a base in the store, by the name that `what` is. Anything else is not an image, and nothing is done.
+    /// Have a base in the store, by the name that `what` is. Anything else is not pulled, and nothing is done.
     pub fn base(&self, what: &str) -> Result<bool, String> {
         match base_of(what) {
-            Some((name, version)) => self.pull(&Image { called: what, name, version: version.map(String::from) }),
+            Some((name, version)) => self.pull(&Part { called: what, name, version: version.map(String::from) }),
             None => Ok(false),
         }
     }
@@ -162,7 +164,7 @@ impl<'a> Images<'a> {
         self.project.map_or(Ok(Lock::default()), Lock::load)
     }
 
-    fn mark(&self, i: &Image) -> PathBuf {
+    fn mark(&self, i: &Part) -> PathBuf {
         self.state.join(MARKS).join(i.called)
     }
 
@@ -171,15 +173,15 @@ impl<'a> Images<'a> {
     }
 
     /// The layer that a base's name is of, if both are there.
-    fn digest(&self, i: &Image) -> Option<String> {
+    fn digest(&self, i: &Part) -> Option<String> {
         read_digest(&self.name_file(i.called)).ok().filter(|d| self.state.join("store").join(d).is_file())
     }
 
-    fn is_there(&self, i: &Image) -> bool {
+    fn is_there(&self, i: &Part) -> bool {
         if i.name == KERNEL { ["Image", INITRAMFS].iter().all(|f| self.state.join(f).is_file()) } else { self.digest(i).is_some() }
     }
 
-    fn pull(&self, i: &Image) -> Result<bool, String> {
+    fn pull(&self, i: &Part) -> Result<bool, String> {
         let mut lock = self.lock()?;
         let (mark, there) = (std::fs::read_to_string(self.mark(i)).ok(), self.is_there(i));
         if mark.is_none() && there && !self.force {
@@ -215,13 +217,13 @@ impl<'a> Images<'a> {
         Ok(!right || self.force)
     }
 
-    /// Download an image and put it in place. Returns the checksum of its archive.
-    fn get(&self, i: &Image, version: &str, sum: Option<String>, layer: Option<&str>) -> Result<String, String> {
+    /// Download the kernel or a base and put it in place. Returns the checksum of its archive.
+    fn get(&self, i: &Part, version: &str, sum: Option<String>, layer: Option<&str>) -> Result<String, String> {
         prepare(self.state)?;
         let temp = Temp(self.state.join(format!(".pull-{}", std::process::id())));
         at(&temp.0, std::fs::create_dir(&temp.0))?;
         let folder = format!("subimago-{}-{version}", i.name);
-        let (archive, sum) = self.archive(&format!("{}/{}-{version}", self.from, i.name), &format!("{folder}.tar.gz"), sum, &temp.0)?;
+        let (archive, sum) = self.archive(&folder, sum, &temp.0)?;
         run("tar", &["-xzf".as_ref(), archive.as_ref(), "-C".as_ref(), temp.0.as_ref()])?;
         let new = temp.0.join(folder);
         let digest = if i.name == KERNEL { None } else { Some(read_digest(&new.join("store/names").join(format!("{}.digest", i.name)))?) };
@@ -236,13 +238,14 @@ impl<'a> Images<'a> {
         Ok(sum)
     }
 
-    /// The archive and its checksum: from the cache if it is there, or from `from`, and then the cache has it too.
-    fn archive(&self, from: &str, name: &str, sum: Option<String>, temp: &Path) -> Result<(PathBuf, String), String> {
+    /// The archive and its checksum: from the cache if it is there, or else downloaded, and then the cache has it too.
+    fn archive(&self, folder: &str, sum: Option<String>, temp: &Path) -> Result<(PathBuf, String), String> {
+        let (from, name) = (&format!("{}/{RELEASE}", self.from), &format!("{folder}.tar.gz"));
         let expected = match sum {
             Some(d) => d,
             None => {
-                let sums = fetch(from, "SHA256SUMS", temp)?;
-                listed(&at(&sums, std::fs::read_to_string(&sums))?, name).ok_or_else(|| format!("SHA256SUMS does not list {name}"))?
+                let sums = fetch(from, &format!("{folder}.sha256"), temp)?;
+                listed(&at(&sums, std::fs::read_to_string(&sums))?, name).ok_or_else(|| format!("{folder}.sha256 does not list {name}"))?
             }
         };
         let kept = self.cache.as_ref().map(|c| c.join(name));
@@ -263,7 +266,7 @@ impl<'a> Images<'a> {
     }
 
     /// Put what is in `new`, an unpacked archive, into the state. A base's name goes last: it says that all of it is there.
-    fn install(&self, i: &Image, new: &Path, digest: Option<&str>) -> Result<(), String> {
+    fn install(&self, i: &Part, new: &Path, digest: Option<&str>) -> Result<(), String> {
         let licenses = new.join("licenses");
         let mut dirs = vec![licenses.clone()];
         while let Some(dir) = dirs.pop() {
@@ -297,9 +300,9 @@ pub mod tests {
 
     const OURS: &str = "[kernel]\nversion = \"6.1-1\"\n[alpine]\nversion = \"3.1\"\n[hello]\nversion = \"1\"\n";
 
-    /// An archive as `image/pack.py` makes it. Returns the digest of its layer, or of the kernel.
+    /// An archive as `kernel-and-bases/pack.py` makes it. Returns the digest of its layer, or of the kernel.
     fn archive(from: &Path, name: &str, version: &str, content: &[u8]) -> String {
-        let (dir, folder) = (from.join(format!("{name}-{version}")), format!("subimago-{name}-{version}"));
+        let (dir, folder) = (from.join(RELEASE), format!("subimago-{name}-{version}"));
         let top = dir.join(&folder);
         std::fs::create_dir_all(top.join("licenses/x")).unwrap();
         let d = hex(&sha256(content));
@@ -318,12 +321,12 @@ pub mod tests {
         let file = dir.join(format!("{folder}.tar.gz"));
         run("tar", &["-czf".as_ref(), file.as_ref(), "-C".as_ref(), dir.as_ref(), folder.as_ref()]).unwrap();
         std::fs::remove_dir_all(top).unwrap();
-        std::fs::write(dir.join("SHA256SUMS"), format!("{}  {folder}.tar.gz\n", sum(from, name, version))).unwrap();
+        std::fs::write(dir.join(format!("{folder}.sha256")), format!("{}  {folder}.tar.gz\n", sum(from, name, version))).unwrap();
         d
     }
 
     fn sum(from: &Path, name: &str, version: &str) -> String {
-        hex(&sha256(&std::fs::read(from.join(format!("{name}-{version}/subimago-{name}-{version}.tar.gz"))).unwrap()))
+        hex(&sha256(&std::fs::read(from.join(format!("{RELEASE}/subimago-{name}-{version}.tar.gz"))).unwrap()))
     }
 
     struct Project {
@@ -334,7 +337,7 @@ pub mod tests {
 
     impl Project {
         fn new(what: &str) -> Self {
-            let t = Temp(std::env::temp_dir().join(format!("subimago-images-{what}-{}", std::process::id())));
+            let t = Temp(std::env::temp_dir().join(format!("subimago-pull-{what}-{}", std::process::id())));
             let _ = std::fs::remove_dir_all(&t.0);
             std::fs::create_dir_all(&t.0).unwrap();
             let (state, from) = (t.0.join(STATE_DIR), t.0.join("from"));
@@ -342,8 +345,8 @@ pub mod tests {
             archive(&from, "alpine", "3.1", b"alpine");
             Self { t, state, from }
         }
-        fn images(&self) -> Images<'_> {
-            Images { state: &self.state, project: Some(&self.t.0), kernel: None, from: self.from.display().to_string(), cache: None, manifest: OURS, force: false, upgrade: false }
+        fn pull(&self) -> Pull<'_> {
+            Pull { state: &self.state, project: Some(&self.t.0), kernel: None, from: self.from.display().to_string(), cache: None, manifest: OURS, force: false, upgrade: false }
         }
         fn lock(&self) -> Vec<(String, String)> {
             Lock::load(&self.t.0).unwrap().0.into_iter().map(|(n, l)| (n, l.version)).collect()
@@ -358,10 +361,10 @@ pub mod tests {
     }
 
     #[test]
-    fn the_manifest_names_a_version_of_every_image() {
+    fn the_manifest_names_a_version_of_each() {
         for name in [KERNEL].iter().chain(&subimago_store::BASES) {
             let (version, archive) = manifest(MANIFEST, name);
-            subimago_store::check_image_version(&version).unwrap();
+            subimago_store::check_pulled_version(&version).unwrap();
             assert!(archive.is_none_or(|a| parse_hex(&a).is_some()), "{name}");
         }
     }
@@ -369,22 +372,22 @@ pub mod tests {
     #[test]
     fn only_what_is_used_is_pulled_and_locked() {
         let p = Project::new("use");
-        assert!(p.images().base("alpine").unwrap());
+        assert!(p.pull().base("alpine").unwrap());
         assert_eq!(p.lock(), [pair("alpine", "3.1")]);
         assert!(!p.state.join("Image").exists());
-        assert!(p.images().kernel().unwrap());
+        assert!(p.pull().kernel().unwrap());
         assert_eq!(p.lock(), [pair("alpine", "3.1"), pair(KERNEL, "6.1-1")]);
         assert_eq!((p.read(".subimago/Image"), p.read(".subimago/licenses/kernel/x/COPYING")), ("kernel".into(), "GPL".into()));
         assert!(p.read(".subimago/.gitignore").ends_with("\n*\n"));
-        // Once. And a layer of the project is no image.
+        // Once. And a layer of the project is not pulled.
         std::fs::remove_dir_all(&p.from).unwrap();
-        assert!(!p.images().base("alpine").unwrap() && !p.images().kernel().unwrap() && !p.images().base("python").unwrap());
-        assert!(p.images().base("hello").unwrap_err().contains("No such file"));
+        assert!(!p.pull().base("alpine").unwrap() && !p.pull().kernel().unwrap() && !p.pull().base("python").unwrap());
+        assert!(p.pull().base("hello").unwrap_err().contains("No such file"));
         assert_eq!(p.lock().len(), 2);
         // The lock file can be made again from what is there.
         let before = p.read(LOCK_FILE);
         std::fs::remove_file(p.t.0.join(LOCK_FILE)).unwrap();
-        p.images().base("alpine").and_then(|_| p.images().kernel()).unwrap();
+        p.pull().base("alpine").and_then(|_| p.pull().kernel()).unwrap();
         assert_eq!(p.read(LOCK_FILE), before);
         assert_eq!(std::fs::read_dir(&p.state).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".pull")).count(), 0);
     }
@@ -392,15 +395,15 @@ pub mod tests {
     #[test]
     fn a_version_stays_until_another_is_asked_for() {
         let p = Project::new("upgrade");
-        p.images().base("alpine").unwrap();
-        p.images().kernel().unwrap();
+        p.pull().base("alpine").unwrap();
+        p.pull().kernel().unwrap();
         let (new, newer) = (archive(&p.from, "alpine", "3.2", b"new"), OURS.replace("3.1", "3.2").replace("6.1-1", "6.2-1"));
         archive(&p.from, KERNEL, "6.2-1", b"new kernel");
         // A newer command line changes nothing by itself.
-        let after = |upgrade| Images { manifest: &newer, upgrade, ..p.images() };
+        let after = |upgrade| Pull { manifest: &newer, upgrade, ..p.pull() };
         assert!(!after(false).base("alpine").unwrap());
         // By its version it is another, next to the first.
-        p.images().base("alpine:3.2").unwrap();
+        p.pull().base("alpine:3.2").unwrap();
         assert_eq!(p.lock(), [pair("alpine", "3.1"), pair("alpine:3.2", "3.2"), pair(KERNEL, "6.1-1")]);
         assert_eq!(p.read(".subimago/store/names/alpine:3.2.digest"), new);
         assert!(after(true).base("alpine").unwrap() && after(true).kernel().unwrap());
@@ -409,42 +412,42 @@ pub mod tests {
         // What layers were made on stays.
         assert!(p.state.join("store").join(hex(&sha256(b"alpine"))).exists());
 
-        let old = Images { kernel: Some("6.1-1".into()), ..p.images() };
+        let old = Pull { kernel: Some("6.1-1".into()), ..p.pull() };
         assert!(old.kernel().unwrap_err().contains("--upgrade"));
-        assert!(Images { upgrade: true, ..old }.kernel().unwrap());
+        assert!(Pull { upgrade: true, ..old }.kernel().unwrap());
         assert_eq!(p.read(".subimago/Image"), "kernel");
-        assert!(p.images().base("alpine:9").is_err());
+        assert!(p.pull().base("alpine:9").is_err());
     }
 
     #[test]
     fn a_clone_gets_what_is_locked_and_nothing_else() {
         let p = Project::new("clone");
-        p.images().base("alpine").unwrap();
-        p.images().kernel().unwrap();
+        p.pull().base("alpine").unwrap();
+        p.pull().kernel().unwrap();
         let (lock, kept) = (p.read(LOCK_FILE), p.t.0.join("kept"));
         run("cp", &["-R".as_ref(), p.from.as_ref(), kept.as_ref()]).unwrap();
         std::fs::remove_dir_all(&p.state).unwrap();
         // As a build that went first would leave it, and as after an interruption.
         prepare(&p.state).unwrap();
-        assert_eq!(p.images().locked().unwrap(), ["alpine"]);
-        std::fs::write(p.state.join("images/alpine"), UNFINISHED).unwrap();
-        assert!(p.images().base("alpine").unwrap());
+        assert_eq!(p.pull().locked().unwrap(), ["alpine"]);
+        std::fs::write(p.state.join("pulled/alpine"), UNFINISHED).unwrap();
+        assert!(p.pull().base("alpine").unwrap());
         assert_eq!(p.read(LOCK_FILE), lock);
         // A layer that is gone is pulled again.
         std::fs::remove_file(p.state.join("store").join(hex(&sha256(b"alpine")))).unwrap();
-        assert!(p.images().base("alpine").unwrap());
+        assert!(p.pull().base("alpine").unwrap());
 
         // Another archive of the same version is not what the project uses, wherever it is.
         archive(&p.from, "alpine", "3.1", b"other");
         std::fs::remove_dir_all(&p.state).unwrap();
-        assert!(p.images().base("alpine").unwrap_err().contains("not the right file"));
+        assert!(p.pull().base("alpine").unwrap_err().contains("not the right file"));
         assert!(!p.state.join("store/names").exists());
         let known = format!("{OURS}[alpine]\narchive = \"{}\"\n", sum(&p.from, "alpine", "3.1"));
-        assert!(Images { manifest: &known, ..p.images() }.base("alpine").unwrap_err().contains("which is"));
+        assert!(Pull { manifest: &known, ..p.pull() }.base("alpine").unwrap_err().contains("which is"));
         // Another layer than the archive has.
         std::fs::write(p.t.0.join(LOCK_FILE), lock.replace(&hex(&sha256(b"alpine")), &hex(&sha256(b"x")))).unwrap();
-        assert!(Images { from: kept.display().to_string(), ..p.images() }.base("alpine").unwrap_err().contains("another layer"));
-        assert!(!p.state.join("images/alpine").exists());
+        assert!(Pull { from: kept.display().to_string(), ..p.pull() }.base("alpine").unwrap_err().contains("another layer"));
+        assert!(!p.state.join("pulled/alpine").exists());
     }
 
     #[test]
@@ -454,9 +457,9 @@ pub mod tests {
         for f in ["Image", INITRAMFS] {
             std::fs::write(p.state.join(f), "mine").unwrap();
         }
-        assert!(!p.images().kernel().unwrap());
+        assert!(!p.pull().kernel().unwrap());
         assert!(p.lock().is_empty());
-        assert!(Images { force: true, ..p.images() }.kernel().unwrap());
+        assert!(Pull { force: true, ..p.pull() }.kernel().unwrap());
         assert_eq!((p.read(".subimago/Image"), p.lock()), ("kernel".into(), vec![pair(KERNEL, "6.1-1")]));
     }
 
@@ -465,7 +468,7 @@ pub mod tests {
         let p = Project::new("cache");
         let (cache, file) = (p.t.0.join("cache"), "subimago-alpine-3.1.tar.gz");
         let known = OURS.replace("\"3.1\"", &format!("\"3.1\"\narchive = \"{}\"", sum(&p.from, "alpine", "3.1")));
-        let go = |state: &str| Images { state: &p.t.0.join(state), project: None, cache: Some(cache.clone()), manifest: &known, ..p.images() }.base("alpine");
+        let go = |state: &str| Pull { state: &p.t.0.join(state), project: None, cache: Some(cache.clone()), manifest: &known, ..p.pull() }.base("alpine");
         assert!(go("a").unwrap());
         std::fs::rename(&p.from, p.t.0.join("away")).unwrap();
         assert!(go("b").unwrap());

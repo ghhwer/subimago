@@ -33,7 +33,7 @@
 use super::build::Settings;
 use subimago_store::release::{check_data, check_project_name, check_release_name, check_version};
 use subimago_store::toml::{pairs, parse_line, Line, Value};
-use subimago_store::{base_of, check_image_version, check_name};
+use subimago_store::{base_of, check_name, check_pulled_version};
 use std::path::{Path, PathBuf};
 
 pub const PROJECT_FILE: &str = "subimago.toml";
@@ -129,7 +129,7 @@ fn check(key: &str, value: &Value) -> Result<(), String> {
     match release_key(key).map_or(key, |(_, setting)| if setting == "layer" { "release.layer" } else { "project.version" }) {
         "project.name" => return check_project_name(value),
         "project.version" => return check_version(key, value),
-        "project.kernel" => return check_image_version(value),
+        "project.kernel" => return check_pulled_version(value),
         "release.layer" => return if base_of(value).is_some() { Ok(()) } else { check_name(value) },
         REMOTE => return check_address(value),
         STATE => {}

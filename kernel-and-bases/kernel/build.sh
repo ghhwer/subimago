@@ -7,8 +7,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 . "$ROOT/scripts/toolchain-env.sh"
 L="$ROOT/image/cache/linux"
-URL="$("$ROOT/image/manifest.py" kernel source)"
-SHA256="$("$ROOT/image/manifest.py" kernel source_sha256)"
+URL="$("$ROOT/kernel-and-bases/manifest.py" kernel source)"
+SHA256="$("$ROOT/kernel-and-bases/manifest.py" kernel source_sha256)"
 TARBALL="$L/$(basename "$URL")"
 mkdir -p "$L"
 [ -s "$TARBALL" ] || curl -fL --retry 3 -o "$TARBALL" "$URL"
@@ -22,7 +22,7 @@ mkdir -p "$L/build"
 export KBUILD_BUILD_USER=subimago KBUILD_BUILD_HOST=subimago KBUILD_BUILD_VERSION=1
 KBUILD_BUILD_TIMESTAMP="$(LC_ALL=C date -u -r "$L/src/Makefile")"
 export KBUILD_BUILD_TIMESTAMP
-$M KCONFIG_ALLCONFIG="$ROOT/image/kernel/config" allnoconfig
+$M KCONFIG_ALLCONFIG="$ROOT/kernel-and-bases/kernel/config" allnoconfig
 LOG="$L/build.log"
 $M -j"$(nproc)" Image >"$LOG" 2>&1 || { grep -nE "error:|undefined reference|not found" "$LOG" | head -30 >&2; tail -5 "$LOG" >&2; exit 1; }
 cp "$L/build/arch/arm64/boot/Image" "$L/Image"

@@ -6,7 +6,7 @@ set -euo pipefail
 D="$(cd "${1:-$(dirname "$0")/../image/cache/test-downloads}" && pwd)"
 T="$(mktemp -d)"
 SERVER=
-V="$(basename "$D"/v*)" # the programs; each image has a folder of its own next to it
+V="$(basename "$D"/v*)" # the programs; next to it is kernel-and-bases, with all of those
 trap '[ -z "$SERVER" ] || kill "$SERVER" 2>/dev/null; rm -rf "$T"' EXIT
 export HOME="$T/home" PATH="$T/home/.local/bin:$PATH"
 unset SUBIMAGO_STATE SUBIMAGO_DOWNLOADS SUBIMAGO_PUSH_TOKEN SUBIMAGO_SERVER_DATA SUBIMAGO_NETWORK_TOKEN XDG_DATA_HOME SUBIMAGO_BIN XDG_CONFIG_HOME XDG_CACHE_HOME
@@ -38,7 +38,7 @@ grep "no layer" "$T/err"
 
 echo "== what is used is pulled, and locked"
 if subimago run alpine 2>"$T/err"; then exit 1; fi
-grep "/nowhere/alpine-" "$T/err"
+grep "/nowhere/kernel-and-bases/subimago-alpine-" "$T/err"
 [ ! -e subimago.lock ]
 export SUBIMAGO_DOWNLOADS="$D"
 subimago run alpine --until "userspace is up" --fast-forward </dev/null
@@ -61,11 +61,11 @@ if subimago sync --from "$D" 2>"$T/err"; then echo "another checksum was accepte
 grep "from git" "$T/err"
 mv subimago.lock.bak subimago.lock
 [ ! -e "$HOME/.subimago" ]
-hello="$(basename "$D"/hello-*)"
-printf 'FROM hello:%s\nCOPY subimago.toml /\n' "${hello#hello-}" > other.recipe
+hello="$(basename "$D"/kernel-and-bases/subimago-hello-*.tar.gz .tar.gz)"
+printf 'FROM hello:%s\nCOPY subimago.toml /\n' "${hello#subimago-hello-}" > other.recipe
 SUBIMAGO_DOWNLOADS="$D" subimago build other.recipe
-grep "^\[bases.\"hello:${hello#hello-}\"\]" subimago.lock
-subimago layer show "hello:${hello#hello-}" --verify
+grep "^\[bases.\"hello:${hello#subimago-hello-}\"\]" subimago.lock
+subimago layer show "hello:${hello#subimago-hello-}" --verify
 subimago layer show alpine --verify
 
 echo "== build a layer and run it"
