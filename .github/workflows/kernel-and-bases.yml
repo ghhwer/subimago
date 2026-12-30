@@ -43,7 +43,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           file="subimago-$NAME-$(kernel-and-bases/manifest.py "$NAME" version).tar.gz"
-          published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$RELEASE\") | .assets[].name")"
+          if ! published="$(gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"; then
+            echo "::error::Cannot read the release $RELEASE. If there is none, make it first: kernel-and-bases/README.md has the command"
+            exit 1
+          fi
           if grep -qxF "$file" <<<"$published"; then
             echo "::error::$file is published, and never changes. Give it a new version in kernel-and-bases/manifest.toml"
             exit 1
@@ -88,16 +91,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          cat > notes.md <<NOTES
-          The kernel and the bases of [Subimago](https://github.com/$GITHUB_REPOSITORY), in all their versions. There is nothing to download by hand:
-          \`subimago\` gets what a project uses.
-
-          They contain software under the GPL and other licenses. The complete source of each is in the file that ends in \`-source.tar\`.
-          NOTES
-          # Made once. Not the latest: that is always a version of the programs, where install.sh is.
-          gh release view "$RELEASE" >/dev/null 2>&1 ||
-            gh release create "$RELEASE" --target "$GITHUB_SHA" --latest=false --title "Kernel and bases" --notes-file notes.md ||
-            gh release view "$RELEASE" >/dev/null # another run was faster
+          # The release is made by hand, once: runs at the same time would each make one.
           gh release upload "$RELEASE" downloads/* # fails if one is there
           {
             echo "Published. Now put this in kernel-and-bases/manifest.toml, under [$NAME]:"

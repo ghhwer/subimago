@@ -40,5 +40,12 @@ Projects that exist stay on what their `subimago.lock` says, until `subimago syn
 
 Never replace or delete a file of that release: projects have its checksum in their lock file.
 
+The workflow only adds to the release, and stops if there is none. It exists here; a fork makes its own, once:
+
+```sh
+gh release create kernel-and-bases --repo OWNER/subimago --target main --latest=false --title "Kernel and bases" \
+  --notes "The kernel and the bases of Subimago, in all their versions. The source of each is in the file that ends in -source.tar."
+```
+
 **What belongs together:** `hello` and the kernel's initramfs take busybox and musl from `alpine`, so they change with it. The initramfs also has the
 agent: if an old and a new one cannot talk (`VERSION` in `crates/agent/src/proto.rs`), the kernel needs a new version before Subimago is released.
