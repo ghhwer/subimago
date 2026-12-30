@@ -79,6 +79,11 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 - `sm_stats` in `crates/web/src/lib.rs` and `STAT_NAMES` in `sdk/emulator.js` must list
   the same values in the same order.
 
+**Output**
+
+- Both programs write through `crates/term`. Colours, symbols and progress are for a terminal only: piped or redirected, the text is plain,
+  and scripts and tests read it. What a command does is in its `help.rs`.
+
 **Safety**
 
 - What the guest sends over vsock is untrusted, in the device and in `sdk/guest.js`. Only the host opens streams.

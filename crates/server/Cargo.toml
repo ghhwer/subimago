@@ -6,6 +6,7 @@ license.workspace = true
 description = "Keeps releases of Subimago and gives them to web apps, with a network for their machines."
 
 [dependencies]
+subimago-term = { path = "../term" }
 subimago-net = { path = "../net" }
 subimago-store = { path = "../store" }
 subimago-vfs = { path = "../vfs" }

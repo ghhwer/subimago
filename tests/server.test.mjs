@@ -134,17 +134,17 @@ test('prune deletes what no release has used for a day, and nothing if one is da
     await pushTo(own, 'POST', 'blobs', pack(['never finished']));
     writeFileSync(`${own.data}/blobs/README`, 'not ours');
     older(23);
-    assert.match(prune(), /^removed 0 unused files, 0 kB; 1 kept/);
+    assert.match(prune(), /^removed 0 unused files, 0 B; 1 kept/);
     older(25);
-    assert.match(prune('--dry-run'), /^1 unused files, 1 kB$/);
+    assert.match(prune('--dry-run'), /^1 unused files, 14 B$/);
     assert.ok(has('never finished'));
-    assert.match(prune(), /^removed 1 unused files, 1 kB$/);
+    assert.match(prune(), /^removed 1 unused files, 14 B$/);
     assert.ok(!has('never finished') && has('the first dev') && existsSync(`${own.data}/blobs/README`));
 
     // What was in use until just now stays, however old: an app may be loading it.
     await push(own, make('dev', 'the second dev'));
     assert.equal(runServer('remove', 'acme/python@0.1.0', '--yes', '--data', own.data).status, 0);
-    assert.match(prune(), /^removed 0 unused files, 0 kB; 4 kept/, 'two layers and what only they had');
+    assert.match(prune(), /^removed 0 unused files, 0 B; 4 kept/, 'two layers and what only they had');
     older(25);
 
     // It cannot know what a damaged release uses.
@@ -160,7 +160,7 @@ test('prune deletes what no release has used for a day, and nothing if one is da
     assert.match(prune(), /^removed 4 unused files/);
     assert.deepEqual([has('only in one'), has('the first dev'), has('only in two'), has('the second dev'), has('shared')], [false, false, true, true, true]);
     for (const [d, b] of two.files) assert.ok(readFileSync(at(d)).equals(b));
-    assert.equal(prune(), 'removed 0 unused files, 0 kB');
+    assert.equal(prune(), 'removed 0 unused files, 0 B');
     // What it deleted can be pushed again.
     assert.equal((await putRelease(own, { ...one, version: '0.4.0', text: one.text.replace('0.1.0', '0.4.0') })).status, 424);
     await push(own, make('0.4.0', 'only in one'));

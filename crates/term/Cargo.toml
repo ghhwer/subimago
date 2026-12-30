@@ -1,0 +1,8 @@
+[package]
+name = "subimago-term"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "How Subimago's programs write to a terminal: colours, messages, help, tables and progress."
+
+[dependencies]

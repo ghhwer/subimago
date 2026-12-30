@@ -109,7 +109,7 @@ type Names = BTreeMap<String, (Vec<String>, bool)>;
 
 fn internal(e: String) -> Refused {
     // It may name a folder of this computer, which is nobody else's business.
-    eprintln!("subimago-server: {e}");
+    subimago_term::report::Report("subimago-server").error(&e);
     (StatusCode::INTERNAL_SERVER_ERROR, "the server cannot read or write its files".into())
 }
 

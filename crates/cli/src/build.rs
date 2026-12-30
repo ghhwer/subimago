@@ -14,6 +14,9 @@
 //!
 //! What has not changed since the last build is not done again: see `cache.rs`.
 
+use crate::SAY;
+use subimago_term::progress::{self, Status};
+use subimago_term::style::{fancy, Stream};
 use super::cache::{self, Cache};
 use super::net;
 use subimago_store::Layers;
@@ -438,7 +441,7 @@ pub fn build(o: &Options) -> Result<Built, String> {
     if saved.is_none() {
         for step in &recipe.steps {
             if let Step::Copy(src, dest) = step {
-                eprintln!("subimago: COPY {src} {dest}");
+                SAY.step(&format!("COPY {src} {dest}"));
                 copy(&mut fs, context, src, dest)?;
             }
         }
@@ -455,7 +458,7 @@ pub fn build(o: &Options) -> Result<Built, String> {
     let first = saved.map_or(0, |(i, _)| i + 1);
     let done = (0..first).filter(is_run).count();
     if done > 0 {
-        eprintln!("subimago: {done} command{} not changed: going on from there", if done == 1 { " has" } else { "s have" });
+        SAY.info(&format!("{done} command{} not changed: going on from there", if done == 1 { " has" } else { "s have" }));
     }
     let commands: Vec<usize> = (first..recipe.steps.len()).filter(is_run).collect();
     let (mut idle, mut guest) = (Some(fs), None);
@@ -489,20 +492,28 @@ pub fn build(o: &Options) -> Result<Built, String> {
             let _ = tx.send(frames);
         });
         let g = guest.insert(Guest { m, sockets, net: rx, console: Vec::new(), streams: 0, met: false });
-        eprintln!("subimago: booting ({memory} MiB of memory, {disk} MiB of disk, {cores} core{})", if cores == 1 { "" } else { "s" });
-        g.command("true", Instant::now() + Duration::from_secs(300))?;
+        let booting = format!("booting ({memory} MiB of memory, {disk} MiB of disk, {cores} core{})", if cores == 1 { "" } else { "s" });
+        // On a terminal the line that waits says it, and then that it is done.
+        if !fancy(Stream::Err) {
+            SAY.info(&booting);
+        }
+        let began = Instant::now();
+        progress::wait(|| Status::of(&booting), || g.command("true", began + Duration::from_secs(300)))?;
+        if fancy(Stream::Err) {
+            SAY.ok(&format!("booted in {:.1}s: {memory} MiB of memory, {disk} MiB of disk, {cores} core{}", began.elapsed().as_secs_f64(), if cores == 1 { "" } else { "s" }));
+        }
 
         let mut unsaved = Duration::ZERO;
         for i in commands {
             let Step::Run(cmd) = &recipe.steps[i] else { continue };
-            eprintln!("subimago: RUN {cmd}");
+            SAY.step(&format!("RUN {cmd}"));
             let began = Instant::now();
             let status = g.command(&format!("set -e; exec 2>&1\n{cmd}\n"), began + step_timeout)?;
             if status != 0 {
                 let hint = if done > 0 { ". It went on from saved steps, without what those left in /tmp or running: --force does them again" } else { "" };
                 return Err(format!("RUN {cmd}: exit status {status}; nothing committed{hint}"));
             }
-            eprintln!("subimago: done in {:.1}s", began.elapsed().as_secs_f64());
+            SAY.ok(&format!("done in {:.1}s", began.elapsed().as_secs_f64()));
             unsaved += began.elapsed();
             if cached && unsaved >= WORTH_SAVING {
                 g.sync(step_timeout)?;
@@ -520,14 +531,14 @@ pub fn build(o: &Options) -> Result<Built, String> {
     };
     for step in &recipe.steps {
         if let Step::Template(src, dest) = step {
-            eprintln!("subimago: TEMPLATE {src} {dest}");
+            SAY.step(&format!("TEMPLATE {src} {dest}"));
         }
     }
     let digest = fs.commit_with(&templates)?;
     cache.publish(cached.then_some(&last), digest)?;
     cache.tidy(&keys);
     if !needs.is_empty() {
-        eprintln!("subimago: the layer needs {}: run it with --param {}", needs.join(", "), needs.join(" --param "));
+        SAY.info(&format!("the layer needs {}: run it with --param {}", needs.join(", "), needs.join(" --param ")));
     }
     Ok(Built { digest, unchanged: false })
 }
