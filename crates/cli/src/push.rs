@@ -14,7 +14,9 @@ use subimago_machine::vfs::sha256::sha256;
 use subimago_machine::vfs::{hex, parse_hex, Digest};
 use subimago_store::release::{check_release_name, Release, DEV};
 use subimago_store::{Layers, INITRAMFS};
-use subimago_term::format::size;
+use std::time::Instant;
+use subimago_term::format::{count, rate, size};
+use subimago_term::style::{fancy, Stream};
 use subimago_term::progress::{self, Status};
 use subimago_term::report::result;
 use crate::SAY;
@@ -141,8 +143,8 @@ fn release(declared: Declared, layers: &Layers, state: &Path, dev: bool) -> Resu
     Ok((r, files))
 }
 
-/// Send what the remote lacks. Returns how many bytes that were.
-fn send(remote: &Remote, all: &HashMap<Digest, u64>, contents: &Contents) -> Result<u64, String> {
+/// Send what the remote lacks. Returns how many files that were, and how many bytes.
+fn send(remote: &Remote, all: &HashMap<Digest, u64>, contents: &Contents) -> Result<(usize, u64), String> {
     let list: String = all.keys().map(|d| hex(d) + "\n").collect();
     let lacking = remote.ask("POST", "have", list.as_bytes())?;
     let lacking = lacking.lines().map(|l| parse_hex(l).filter(|d| all.contains_key(d))).collect::<Option<Vec<_>>>().ok_or(format!("{} did not answer as a subimago-server does", remote.url))?;
@@ -174,7 +176,7 @@ fn send(remote: &Remote, all: &HashMap<Digest, u64>, contents: &Contents) -> Res
             workers.into_iter().try_for_each(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
         })
     })?;
-    Ok(total)
+    Ok((lacking.len(), total))
 }
 
 /// Split into what goes in one request each.
@@ -238,14 +240,24 @@ fn push_one(remote: &Remote, layers: &Layers, release: Release, files: HashMap<D
     let text = release.encode()?;
     SAY.step(&format!("{called} to {address}"));
     let (path, contents) = (format!("releases/{}/{}", release.name, release.version), Contents { store: layers.store.0.clone(), files });
-    let mut sent = 0;
+    let (mut sent, mut files_sent, began) = (0, 0, Instant::now());
     // The release goes first too: if the remote does not want it, nothing need be sent. Then again for what it found damaged.
     for _ in 0..3 {
         let answer = progress::wait(|| Status::of("server is checking"), || remote.send("PUT", &path, text.as_bytes()))?;
         match answer {
             (200, reply) if reply.starts_with("it was there") && sent == 0 => return Ok(format!("{called} is at {address} already, just as it is here")),
-            (200, _) => return Ok(format!("pushed {called} to {address}, {} sent{}", size(sent), if dev { ". An app gets it only if it asks for @dev" } else { "" })),
-            (LACKING, _) => sent += send(remote, &all, &contents)?,
+            (200, _) => {
+                if fancy(Stream::Err) {
+                    let (took, whole) = (began.elapsed(), all.values().sum::<u64>());
+                    let speed = if sent > 0 { format!(", {}", rate(sent, took)) } else { String::new() };
+                    SAY.info(&format!("{} in the release, {}: {} of them sent, in {:.1}s{speed}", count(all.len(), "file"), size(whole), files_sent, took.as_secs_f64()));
+                }
+                return Ok(format!("pushed {called} to {address}, {} sent{}", size(sent), if dev { ". An app gets it only if it asks for @dev" } else { "" }));
+            }
+            (LACKING, _) => {
+                let (files, bytes) = send(remote, &all, &contents)?;
+                (files_sent, sent) = (files_sent + files, sent + bytes);
+            }
             (status, reply) => return Err(remote.refused(status, &reply)),
         }
     }

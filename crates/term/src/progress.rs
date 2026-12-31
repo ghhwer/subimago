@@ -1,7 +1,7 @@
 //! A line that says how a wait goes and for how long, so that it does not look like a hang. On a terminal only, and gone when the wait is
 //! over. Whoever waits writes nothing else to standard error meanwhile.
 
-use crate::format::size;
+use crate::format::{rate, size};
 use crate::style::{fancy, paint, Stream, Style};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -38,7 +38,7 @@ pub fn wait<T>(status: impl Fn() -> Status + Sync, work: impl FnOnce() -> T) -> 
                 frame += 1;
                 if frame > 2 {
                     let spinner = paint(Stream::Err, Style::Cyan, FRAMES[frame % FRAMES.len()]);
-                    eprint!("\r\x1b[K{spinner} {}", line(&status(), began.elapsed().as_secs()));
+                    eprint!("\r\x1b[K{spinner} {}", line(&status(), began.elapsed()));
                     drawn = true;
                 }
             }
@@ -52,8 +52,13 @@ pub fn wait<T>(status: impl Fn() -> Status + Sync, work: impl FnOnce() -> T) -> 
     })
 }
 
-fn line(status: &Status, seconds: u64) -> String {
-    let time = paint(Stream::Err, Style::Dim, &format!("{seconds}s"));
+fn line(status: &Status, took: Duration) -> String {
+    // How fast it goes, once something has got through.
+    let speed = match status.bytes {
+        Some((done, _)) if done > 0 => format!("{}  ", rate(done, took)),
+        _ => String::new(),
+    };
+    let time = paint(Stream::Err, Style::Dim, &format!("{speed}{}s", took.as_secs()));
     match status.bytes {
         None => format!("{}  {time}", status.what),
         Some((done, None)) => format!("{}  {}  {time}", status.what, size(done)),

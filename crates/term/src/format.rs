@@ -1,7 +1,7 @@
 //! Sizes, ages and tables.
 
 use crate::style::{paint, Stream, Style};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub fn size(bytes: u64) -> String {
     match bytes {
@@ -10,6 +10,15 @@ pub fn size(bytes: u64) -> String {
         1_000_000..=999_999_999 => format!("{:.0} MB", bytes as f64 / 1e6),
         _ => format!("{:.1} GB", bytes as f64 / 1e9),
     }
+}
+
+pub fn rate(bytes: u64, took: Duration) -> String {
+    format!("{}/s", size((bytes as f64 / took.as_secs_f64().max(0.001)) as u64))
+}
+
+/// `1 layer`, `2 layers`.
+pub fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 pub fn ago(t: SystemTime) -> String {
@@ -48,5 +57,7 @@ mod tests {
         // Tests write to a pipe, so there are no colours.
         assert_eq!(table(Stream::Out, &rows, [Style::Plain; 3]), ["A     B   C", "long      x", "y     zz"]);
         assert_eq!([size(999), size(1_000), size(2_000_000)], ["999 B", "1 kB", "2 MB"]);
+        assert_eq!(rate(3_000_000, Duration::from_secs(2)), "2 MB/s");
+        assert_eq!([count(1, "file"), count(0, "file")], ["1 file", "0 files"]);
     }
 }

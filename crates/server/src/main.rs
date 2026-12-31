@@ -4,7 +4,7 @@ use std::io::{stdin, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 use subimago_server::{releases, router, Apps, Config, Policy, Relay, Releases};
-use subimago_term::format::{size, table};
+use subimago_term::format::{count, size, table};
 use subimago_term::report::{result, Report};
 use subimago_term::style::{commands, fancy, paint, Stream, Style};
 
@@ -93,7 +93,8 @@ fn list(r: &Releases) -> Result<(), String> {
         println!("{line}");
     }
     let note = if names.is_empty() { "no releases yet: `subimago push` in a project sends one" } else { "what releases share is there once" };
-    eprintln!("{}", paint(Stream::Err, Style::Dim, &format!("{} on this computer ({note})", size(r.used()?))));
+    let many = if fancy(Stream::Err) && rows.len() > 1 { format!("{} of {}, ", count(rows.len() - 1, "release"), count(names.len(), "name")) } else { String::new() };
+    eprintln!("{}", paint(Stream::Err, Style::Dim, &format!("{many}{} on this computer ({note})", size(r.used()?))));
     Ok(())
 }
 

@@ -18,7 +18,7 @@ use subimago_machine::vfs::sha256::sha256;
 use subimago_machine::vfs::{hex, parse_hex};
 use subimago_store::toml::pairs;
 use subimago_store::{base_of, INITRAMFS};
-use subimago_term::format::size;
+use subimago_term::format::{rate, size};
 use subimago_term::progress::{self, Status};
 use subimago_term::style::{fancy, Stream};
 use crate::SAY;
@@ -78,7 +78,8 @@ fn download(url: &str, name: &str, file: &Path) -> Result<(), String> {
     let here = || std::fs::metadata(file).map_or(0, |m| m.len());
     let began = Instant::now();
     progress::wait(|| Status { what: format!("downloading {name}"), bytes: Some((here(), total)) }, || get("-fsSL"))?;
-    SAY.ok(&format!("downloaded {name}, {} in {:.1}s", size(here()), began.elapsed().as_secs_f64()));
+    let took = began.elapsed();
+    SAY.ok(&format!("downloaded {name}, {} in {:.1}s, {}", size(here()), took.as_secs_f64(), rate(here(), took)));
     Ok(())
 }
 

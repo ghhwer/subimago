@@ -25,9 +25,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use subimago_store::{self as store, Layers};
-use subimago_term::format::{ago, size, table};
+use subimago_term::format::{ago, count, size, table};
 use subimago_term::report::{result, Report};
-use subimago_term::style::{paint, Stream, Style};
+use subimago_term::style::{fancy, paint, Stream, Style};
 use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
@@ -399,6 +399,12 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
             let heading = format!("On this computer, in {}:", dir.canonicalize().unwrap_or(dir).display());
             eprintln!("{}", paint(Stream::Err, Style::Dim, &heading)); // not part of the table
             list(&l);
+            if fancy(Stream::Err) {
+                // What layers share is there once, so this is less than their sizes together.
+                let used = std::fs::read_dir(state.store()).map_or(0, |d| d.flatten().filter_map(|f| f.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum());
+                let summary = format!("{}, {} on disk", count(l.all.len(), "layer"), size(used));
+                eprintln!("{}", paint(Stream::Err, Style::Dim, &summary));
+            }
         }
         ("show", [what]) => show(&state.layers(), what, !flags.is_empty()),
         ("name", [what, name]) => {
@@ -557,6 +563,17 @@ fn config_command(args: impl Iterator<Item = String>) {
     }
 }
 
+/// For who looks: how large the layer is, and how long it took.
+fn built_stats(state: &State, d: &vfs::Digest, began: Instant, unchanged: bool) {
+    if unchanged || !fancy(Stream::Err) {
+        return;
+    }
+    let layers = state.layers();
+    let Some(x) = layers.all.get(d) else { return };
+    let entries = x.manifest.as_ref().map_or(0, |m| m.entries.len());
+    SAY.info(&format!("layer of {}, {} of it its own, {entries} {}, built in {:.1}s", size(x.bytes()), size(layers.own_bytes(x)), if entries == 1 { "entry" } else { "entries" }, began.elapsed().as_secs_f64()));
+}
+
 /// What it takes to build a recipe: the bases it names, and a kernel if it has commands to run.
 fn pull_for(state: &State, recipe: &build::Recipe) {
     state.pull(|pull| {
@@ -600,12 +617,14 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
             die(&format!("{recipe} is neither a file nor in [layers] of the configuration"));
         }
         pull_for(&state, &build::read_recipe(&o.recipe).unwrap_or_else(|e| die(&e)));
+        let began = Instant::now();
         let built = build::build(&o).unwrap_or_else(|e| die(&e));
         match built.digest {
             Some(d) => {
                 if built.unchanged {
                     SAY.info("nothing has changed since it was built (--force builds it again)");
                 }
+                built_stats(&state, &d, began, built.unchanged);
                 println!("{}", vfs::hex(&d));
                 if let Some(name) = name {
                     state.layers().set_name(&name, &d).unwrap_or_else(|e| die(&e));
@@ -630,6 +649,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
     let order = build::order(&all, &wanted).unwrap_or_else(|e| die(&e));
     let given = std::mem::take(&mut o.params);
     let mut used = std::collections::HashSet::new();
+    let (all_began, total, mut same) = (Instant::now(), order.len(), 0);
     for i in order {
         let (name, recipe) = &all[i];
         o.recipe = project[i].1.clone();
@@ -640,12 +660,18 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         o.params = given.only(&needs);
         used.extend(needs);
         SAY.step(name);
+        let began = Instant::now();
         let built = build::build(&o).unwrap_or_else(|e| die(&format!("{name}: {e}")));
         let Some(d) = built.digest else { die(&format!("{name}: the recipe changes nothing, so there is no layer to name")) };
         state.layers().set_name(name, &d).unwrap_or_else(|e| die(&e));
+        same += usize::from(built.unchanged);
+        built_stats(&state, &d, began, built.unchanged);
         println!("{}  {name}{}", vfs::hex(&d), if built.unchanged { "  (unchanged)" } else { "" });
     }
     for p in given.names().filter(|p| !used.contains(*p)) {
         SAY.warn(&format!("--param {p} was not needed"));
+    }
+    if total > 1 && fancy(Stream::Err) {
+        SAY.ok(&format!("{}, {same} unchanged, in {:.1}s", count(total, "layer"), all_began.elapsed().as_secs_f64()));
     }
 }
