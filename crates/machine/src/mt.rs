@@ -16,7 +16,7 @@
 //!
 //! Not deterministic. A machine with one core runs on its caller's thread instead (machine.rs).
 
-// A wasm build without shared memory has one core, and carries this code unused.
+// A plain wasm build, without shared memory, carries this code unused. The SDK cannot load one.
 #![cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), allow(dead_code))]
 
 use crate::clock::{Clock, LOOK};
