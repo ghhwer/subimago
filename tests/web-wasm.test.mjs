@@ -1,5 +1,5 @@
 // Drives subimago.wasm through sdk/emulator.js, the same wrapper the page's worker uses.
-// Build first: cargo build -p subimago-web --target wasm32-unknown-unknown --release
+// Build first: make wasm-modules
 // Bare-metal programs come from `make baremetal`; tests that need them skip otherwise.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,11 +26,11 @@ function runToEnd(sm, maxSlices = 1000) {
   throw new Error('did not stop');
 }
 
-test('module imports nothing but a clock, and has the expected exports', async () => {
+test('module imports nothing but its memory and a clock, and has the expected exports', async () => {
   const mod = await WebAssembly.compile(wasm);
-  assert.deepEqual(WebAssembly.Module.imports(mod), [{ module: 'env', name: 'clock_ms', kind: 'function' }]);
+  assert.deepEqual(WebAssembly.Module.imports(mod), [{ module: 'env', name: 'memory', kind: 'memory' }, { module: 'env', name: 'clock_ms', kind: 'function' }]);
   const names = WebAssembly.Module.exports(mod).map((e) => e.name);
-  for (const n of ['memory', 'sm_create', 'sm_run', 'sm_boot_linux', 'sm_push_input', 'sm_alloc']) assert.ok(names.includes(n), n);
+  for (const n of ['sm_create', 'sm_run', 'sm_boot_linux', 'sm_push_input', 'sm_alloc']) assert.ok(names.includes(n), n);
 });
 
 test('bare-metal hello prints over the UART and powers off', async (t) => {

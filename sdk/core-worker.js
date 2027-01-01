@@ -14,7 +14,7 @@ onmessage = async ({ data: { module, memory, h, stack, tls, jit } }) => {
     base = Number(table.grow(ix(x.sm_jit_slots())));
     x.sm_mt_jit_enable(BigInt(base), TAIL_CALLS ? 1n : 0n);
   }
-  const env = { env: { memory, ld: x.sm_jit_ld, st: x.sm_jit_st, fp: x.sm_jit_fp, step: x.sm_jit_step, lookup: x.sm_jit_lookup, table } };
+  const env = { env: { memory, ld: x.sm_mt_jit_ld, st: x.sm_mt_jit_st, fp: x.sm_mt_jit_fp, step: x.sm_mt_jit_step, lookup: x.sm_mt_jit_lookup, table } };
   const total = { installed: 0, bytes: 0, installMs: 0 };
   let told = 0;
   postMessage(total); // up

@@ -14,16 +14,12 @@ use std::rc::Rc;
 use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{Digest, Limits, MemStore, Params, Quota, Store, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
-#[cfg(not(target_feature = "atomics"))]
 use subimago_machine::{Cpu, Soc};
 #[cfg(target_feature = "atomics")]
 use subimago_machine::{CoreBus, CoreRunner};
 
-/// The CPU type compiled code calls back into: in the build with threads, a core's own.
-#[cfg(not(target_feature = "atomics"))]
+/// The CPU type code compiled for the only core calls back into. A core on a Worker has `sm_mt_jit_*`.
 type JitCpu = Cpu<Soc>;
-#[cfg(target_feature = "atomics")]
-type JitCpu = subimago_machine::Cpu<CoreBus>;
 
 #[derive(Default)]
 struct State {
@@ -782,6 +778,41 @@ mod threads {
     #[no_mangle]
     pub extern "C" fn sm_mt_core_instret() -> u64 {
         CORE.with(|c| c.borrow().as_ref().map_or(0, |r| r.instret()))
+    }
+
+    /// # Safety
+    /// As for `sm_jit_ld`, on a core's Worker.
+    #[no_mangle]
+    pub unsafe extern "C" fn sm_mt_jit_ld(cpu: u64, addr: u64, size: u32) -> u64 {
+        (*(cpu as usize as *mut subimago_machine::Cpu<CoreBus>)).jit_load(addr, size)
+    }
+
+    /// # Safety
+    /// As for `sm_jit_ld`, on a core's Worker.
+    #[no_mangle]
+    pub unsafe extern "C" fn sm_mt_jit_st(cpu: u64, addr: u64, val: u64, size: u32) {
+        (*(cpu as usize as *mut subimago_machine::Cpu<CoreBus>)).jit_store(addr, val, size)
+    }
+
+    /// # Safety
+    /// As for `sm_jit_ld`, on a core's Worker.
+    #[no_mangle]
+    pub unsafe extern "C" fn sm_mt_jit_fp(cpu: u64, inst: u32, raw: u32) {
+        (*(cpu as usize as *mut subimago_machine::Cpu<CoreBus>)).jit_fp(inst, raw)
+    }
+
+    /// # Safety
+    /// As for `sm_jit_ld`, on a core's Worker.
+    #[no_mangle]
+    pub unsafe extern "C" fn sm_mt_jit_step(cpu: u64) -> u32 {
+        (*(cpu as usize as *mut subimago_machine::Cpu<CoreBus>)).jit_step()
+    }
+
+    /// # Safety
+    /// As for `sm_jit_ld`, on a core's Worker.
+    #[no_mangle]
+    pub unsafe extern "C" fn sm_mt_jit_lookup(cpu: u64, pc: u64) -> i64 {
+        (*(cpu as usize as *mut subimago_machine::Cpu<CoreBus>)).jit_lookup(pc)
     }
 
     #[no_mangle]

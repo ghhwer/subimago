@@ -23,7 +23,7 @@ test('the demo uses the public API only, and the SDK knows nothing of the demo',
 });
 
 test('layers, stacks and kernels are no concern of an app', async () => {
-  assert.deepEqual(Object.keys(sdk).sort(), ['Machine', 'Remote', 'coresProblem', 'deleteSecret', 'dropReleases', 'hasMemory64', 'keptReleases', 'saveSecret', 'savedSecrets', 'secretFromFile']);
+  assert.deepEqual(Object.keys(sdk).sort(), ['Machine', 'Remote', 'deleteSecret', 'dropReleases', 'hasMemory64', 'keptReleases', 'pageProblem', 'saveSecret', 'savedSecrets', 'secretFromFile']);
   const m = await boot();
   for (const name of ['commit', 'stack', 'layers']) assert.ok(!(name in m), name);
 });
@@ -33,6 +33,7 @@ beforeEach(() => {
   workers = [];
   asked = [];
   files = new Map();
+  globalThis.crossOriginIsolated = true; // without it no machine boots
   globalThis.location = { href: 'https://app.example/tool/index.html?x=1' };
   globalThis.Worker = class {
     constructor(url) { this.url = String(url); this.sent = []; workers.push(this); }
@@ -119,16 +120,15 @@ test('a machine is told where things are in absolute URLs, and gets only the sec
   assert.deepEqual(m.release, { name: 'acme/python', version: '0.1.0', bytes: 23 });
 });
 
-test('a machine that cannot have the cores asked for is not booted', async () => {
-  await assert.rejects(boot({ cores: 4 }), /cannot have several cores.*cross-origin isolated/);
+test('a page that cannot share memory boots no machine', async () => {
+  delete globalThis.crossOriginIsolated;
+  await assert.rejects(boot(), /A machine cannot run on this page.*cross-origin isolated/);
   assert.equal(workers.length, 0);
 });
 
-test('several cores get the build for their memory', async (t) => {
-  globalThis.crossOriginIsolated = true;
-  t.after(() => delete globalThis.crossOriginIsolated);
-  assert.deepEqual((await boot({ cores: 4 })).build, { file: 'subimago-mt.wasm', why: 'cores', threads: true, wide: false });
-  assert.deepEqual((await boot({ cores: 4, memoryMib: 2048 })).build, { file: 'subimago-mt64.wasm', why: 'memory', threads: true, wide: true });
+test('a machine gets the build for its memory, whatever its cores', async () => {
+  assert.deepEqual((await boot({ cores: 4 })).build, { file: 'subimago.wasm', why: 'default', threads: true, wide: false });
+  assert.deepEqual((await boot({ cores: 4, memoryMib: 2048 })).build, { file: 'subimago64.wasm', why: 'memory', threads: true, wide: true });
 });
 
 test('a machine has a network only if the app asks for one, and it may be that of another server', async () => {

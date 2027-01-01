@@ -69,8 +69,8 @@ def programs(target, built="target/downloads", faster={}):
 
 def sdk(env={}):
     folder = os.path.join(ROOT, "sdk")
-    modules = [os.path.join(folder, f"subimago{kind}.wasm") for kind in ("", "64", "-mt", "-mt64")]
-    for m in modules:  # `make web` goes on without those it cannot build, and an old one must not pass for new
+    modules = [os.path.join(folder, f"subimago{kind}.wasm") for kind in ("", "64")]
+    for m in modules:  # an old one must not pass for new
         if os.path.exists(m):
             os.remove(m)
     subprocess.run(["make", "web", "CARGO=cargo --locked"], check=True, cwd=ROOT, env={**os.environ, **env})

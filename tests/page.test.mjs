@@ -61,6 +61,7 @@ before(async () => {
   globalThis.FitAddon = { FitAddon: class { fit() {} } };
   globalThis.addEventListener = () => {};
   globalThis.confirm = () => true;
+  globalThis.crossOriginIsolated = true; // as the demo's headers make it; jsdom has no such thing
   globalThis.setInterval = () => 0; // the page re-checks the server forever, which would keep node running
   $ = (id) => w.document.getElementById(id);
   await import('../examples/demo/main.js');
@@ -104,15 +105,9 @@ test('the performance sidebar shows what goes through the relay', async (t) => {
   machine.reset();
 });
 
-test('asking for cores that the page cannot give is warned of', async (t) => {
+test('a page that can share memory is not warned about', async (t) => {
   if (!ready) return t.skip('needs jsdom and a built sdk/subimago.wasm');
-  const choose = (id, v) => { $(id).value = v; $(id).onchange(); };
-  // jsdom is not cross-origin isolated.
-  choose('cores', '4');
-  assert.ok(!$('coreswarning').hidden);
-  assert.match($('coreswarning').textContent, /cannot have several cores.*cross-origin isolated.*Cross-Origin-Opener-Policy/);
-  choose('cores', '1');
-  assert.ok($('coreswarning').hidden);
+  assert.ok($('pagewarning').hidden);
 });
 
 test('a server without releases says what to do, and what is pushed shows', async (t) => {

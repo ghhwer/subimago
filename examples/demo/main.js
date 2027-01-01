@@ -1,4 +1,4 @@
-import { Machine, Remote, hasMemory64, keptReleases, dropReleases, savedSecrets, saveSecret, deleteSecret, secretFromFile, coresProblem } from '../../sdk/index.js';
+import { Machine, Remote, hasMemory64, keptReleases, dropReleases, savedSecrets, saveSecret, deleteSecret, secretFromFile, pageProblem } from '../../sdk/index.js';
 import { all as everyVersion } from './releases-panel.js';
 import './secrets-panel.js';
 import './changes-panel.js';
@@ -78,7 +78,6 @@ const WHY = {
   default: 'faster; ?wasm64 for the 64-bit build',
   asked: 'asked for by ?wasm64',
   memory: 'for 2 GiB of memory or more',
-  cores: 'shared memory, for several cores at once',
   'no-memory64': 'this browser has no memory64',
   'not-built': 'subimago64.wasm not built (make web)',
 };
@@ -344,19 +343,15 @@ app.addEventListener('refresh-changes', askChanges);
 // ---- the machine ----
 
 /** Say before Boot is pressed that it will fail, where it cannot be missed. */
-function warnCores() {
-  const text = +$('cores').value > 1 ? coresProblem() : null;
-  $('coreswarning').textContent = text ?? '';
-  $('coreswarning').hidden = !text;
-}
+$('pagewarning').textContent = pageProblem() ?? '';
+$('pagewarning').hidden = !pageProblem();
 
 // Remembered from one visit to the next. A value that is not (or no longer) offered gives the first choice.
 for (const id of ['cores', 'ram', 'disk', 'load']) {
   const key = `subimago.${id}`, saved = localStorage.getItem(key);
   if ([...$(id).options].some((o) => o.value === saved)) $(id).value = saved;
-  $(id).onchange = () => { localStorage.setItem(key, $(id).value); warnCores(); };
+  $(id).onchange = () => { localStorage.setItem(key, $(id).value); };
 }
-warnCores();
 
 /** Show what a machine that was just started says. */
 function watchMachine() {

@@ -48,8 +48,8 @@
   nav#tabs button { background: none; color: var(--dim); border-radius: 0; border-bottom: 2px solid transparent; }
   nav#tabs button[aria-selected=true] { color: var(--fg); border-bottom-color: var(--accent); }
   #bootbar { border-top: 1px solid var(--line); background: var(--panel); padding: .6rem 1rem; display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; }
-  #coreswarning { margin: 0; padding: .5rem 1rem; border-bottom: 1px solid var(--line); background: var(--panel); color: #d29922; }
-  #coreswarning[hidden] { display: none; }
+  #pagewarning { margin: 0; padding: .5rem 1rem; border-bottom: 1px solid var(--line); background: var(--panel); color: #d29922; }
+  #pagewarning[hidden] { display: none; }
   #params { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; }
   #params[hidden] { display: none; }
   #params input[type=password] { width: 16rem; }
@@ -102,7 +102,7 @@
   </details>
   <span id="status">idle</span>
 </header>
-<p id="coreswarning" role="alert" hidden></p>
+<p id="pagewarning" role="alert" hidden></p>
 <main>
   <div id="views">
     <div id="view-machine" class="view active">

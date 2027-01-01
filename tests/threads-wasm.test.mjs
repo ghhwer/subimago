@@ -1,4 +1,4 @@
-// Linux with cores on Workers: the wasm module built with shared memory (`make web-threads`), 32-bit or,
+// Linux with cores on Workers: the wasm module built with shared memory (`make wasm-modules`), 32-bit or,
 // with WASM_TARGET=wasm64-unknown-unknown, 64-bit
 // boots with 4 cores that all come up and each retire instructions. Skips without the build or the kernel.
 import { test } from 'node:test';
@@ -10,8 +10,8 @@ import { join } from 'node:path';
 
 const root = new URL('..', import.meta.url).pathname;
 const target = process.env.WASM_TARGET ?? 'wasm32-unknown-unknown';
-const wasm = `${root}target/wasm-mt/${target}/release/subimago_web.wasm`;
-const skip = !existsSync(wasm) ? 'make web-threads' : !existsSync(`${root}image/cache/linux/Image`) ? 'make linux' : false;
+const wasm = `${root}target/${target}/release/subimago_web.wasm`;
+const skip = !existsSync(wasm) ? 'make wasm-modules' : !existsSync(`${root}image/cache/linux/Image`) ? 'make linux' : false;
 
 test('four cores on Workers boot Linux and run in parallel', { skip, timeout: 240_000 }, () => {
   const script = join(mkdtempSync(join(tmpdir(), 'thr-')), 's.sh');
@@ -23,7 +23,7 @@ test('four cores on Workers boot Linux and run in parallel', { skip, timeout: 24
 });
 
 const smp = `${root}image/cache/baremetal/smp.bin`;
-test('atomics stay exact between cores that run compiled code', { skip: !existsSync(wasm) ? 'make web-threads' : !existsSync(smp) ? 'make baremetal' : false, timeout: 240_000 }, () => {
+test('atomics stay exact between cores that run compiled code', { skip: !existsSync(wasm) ? 'make wasm-modules' : !existsSync(smp) ? 'make baremetal' : false, timeout: 240_000 }, () => {
   const r = spawnSync('node', [`${root}scripts/threads-wasm.mjs`, '--cores', '4', '--jit', '--threshold', '20', '--flat', smp], { encoding: 'utf8', timeout: 200_000 });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout.trim(), 'exit 0 P', r.stderr);
