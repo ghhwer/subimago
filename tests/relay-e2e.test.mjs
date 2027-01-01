@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import { once } from 'node:events';
-import { RelayClient, readAll } from '../sdk/relay-client.js';
+import { RelayClient, readAll, encodeFrame, decodeFrames, PING, ERROR } from '../sdk/relay-client.js';
 import { startServer } from './start-server.mjs';
 
 const servers = [];
@@ -52,6 +52,47 @@ test('50 concurrent streams do not mix up', async () => {
     assert.equal(Buffer.from(await got).toString(), msg.toString());
   }));
   await c.close();
+});
+
+// A session as a client that is not ours might use it: { exchange(body, wait), close() }.
+async function rawSession(url) {
+  const { id } = await (await fetch(`${url}/v1/session`, { method: 'POST' })).json();
+  return {
+    exchange: (body, wait = 0) => fetch(`${url}/v1/session/${id}/exchange?wait=${wait}`, { method: 'POST', body }),
+    close: () => fetch(`${url}/v1/session/${id}`, { method: 'DELETE' }),
+  };
+}
+
+test('a session has a limit of exchanges at a time', async () => {
+  const s = await rawSession(await startRelay([]));
+  const held = Array.from({ length: 4 }, () => s.exchange(undefined, 2000));
+  await new Promise((r) => setTimeout(r, 300));
+  const more = await s.exchange();
+  assert.equal(more.status, 429);
+  assert.match(await more.text(), /too many requests/);
+  for (const r of await Promise.all(held)) assert.equal(r.status, 200);
+  assert.equal((await s.exchange()).status, 200, 'and room again afterwards');
+  await s.close();
+});
+
+test('frames that are not data wait for room too, and none is lost', async () => {
+  const s = await rawSession(await startRelay(['--allow-udp', 'false']));
+  const n = 100_000; // each is answered with an ERROR
+  const flood = Buffer.concat(Array.from({ length: n }, (_, i) => encodeFrame(PING, i + 1, new Uint8Array(0))));
+  let done = false, errors = 0;
+  const count = async (r) => { for (const f of decodeFrames(new Uint8Array(await r.arrayBuffer()))) if (f.kind === ERROR) errors++; };
+  const first = s.exchange(flood).then((r) => { done = true; return count(r); });
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.ok(!done, 'the request waits for the replies to be read');
+  while (errors < n) await count(await s.exchange(undefined, 1000));
+  await first;
+  assert.equal(errors, n);
+
+  // Ending the session lets a waiting request go.
+  const second = s.exchange(flood);
+  await new Promise((r) => setTimeout(r, 500));
+  await s.close();
+  assert.equal((await second).status, 200);
 });
 
 test('policy: loopback is blocked by default', async () => {
