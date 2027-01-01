@@ -47,6 +47,18 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
     }
 }
 
+/// An unpacked archive must be files and folders: a link would have us read or copy what is elsewhere on this machine.
+fn plain(path: &Path) -> Result<(), String> {
+    let kind = at(path, std::fs::symlink_metadata(path))?.file_type();
+    if kind.is_dir() {
+        at(path, std::fs::read_dir(path))?.try_for_each(|e| plain(&at(path, e)?.path()))
+    } else if kind.is_file() {
+        Ok(())
+    } else {
+        Err(format!("the archive is damaged: {} is not a file or a folder", path.file_name().unwrap_or_default().to_string_lossy()))
+    }
+}
+
 /// Removed when it goes out of scope.
 struct Temp(PathBuf);
 impl Drop for Temp {
@@ -210,7 +222,7 @@ impl<'a> Pull<'a> {
     }
 
     fn pull(&self, i: &Part) -> Result<bool, String> {
-        let mut lock = self.lock()?;
+        let lock = self.lock()?;
         let (mark, there) = (std::fs::read_to_string(self.mark(i)).ok(), self.is_there(i));
         if mark.is_none() && there && !self.force {
             return Ok(false); // somebody built it
@@ -238,9 +250,10 @@ impl<'a> Pull<'a> {
         let sum = if right && !self.force { has_sum.to_string() } else { self.get(i, &version, sum, known.and_then(|l| l.digest.as_deref()))? };
         let new = Locked { version, archive: sum, digest: if i.name == KERNEL { None } else { self.digest(i) } };
         if let Some(dir) = self.project.filter(|_| lock.0.get(i.called) != Some(&new)) {
-            SAY.info(&format!("locked {} {} in {LOCK_FILE}", i.name, new.version));
-            lock.0.insert(i.called.into(), new);
-            lock.save(dir)?;
+            let said = format!("locked {} {} in {LOCK_FILE}", i.name, new.version);
+            if Lock::add(dir, i.called, new, self.upgrade)? {
+                SAY.info(&said);
+            }
         }
         Ok(!right || self.force)
     }
@@ -254,6 +267,7 @@ impl<'a> Pull<'a> {
         let (archive, sum) = self.archive(&folder, sum, &temp.0)?;
         run("tar", &["-xzf".as_ref(), archive.as_ref(), "-C".as_ref(), temp.0.as_ref()])?;
         let new = temp.0.join(folder);
+        plain(&new)?;
         let digest = if i.name == KERNEL { None } else { Some(read_digest(&new.join("store/names").join(format!("{}.digest", i.name)))?) };
         if layer.is_some() && layer != digest.as_deref() {
             return Err(format!("{LOCK_FILE} has another layer for {} than the archive it names. Get the file back from git, or delete it and run `subimago sync`", i.called));
@@ -509,5 +523,67 @@ pub mod tests {
         std::fs::remove_dir_all(&cache).unwrap();
         archive(&p.from, "alpine", "3.1", b"other");
         assert!(go("d").unwrap_err().contains("Nothing was changed"));
+    }
+
+    /// Make `path` of an archive a link to `to`, and list the archive as it then is.
+    fn link(from: &Path, name: &str, version: &str, path: &str, to: &Path) {
+        let (dir, folder) = (from.join(RELEASE), format!("subimago-{name}-{version}"));
+        let (file, path) = (dir.join(format!("{folder}.tar.gz")), dir.join(&folder).join(path));
+        run("tar", &["-xzf".as_ref(), file.as_ref(), "-C".as_ref(), dir.as_ref()]).unwrap();
+        std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path)).unwrap();
+        std::os::unix::fs::symlink(to, &path).unwrap();
+        run("tar", &["-czf".as_ref(), file.as_ref(), "-C".as_ref(), dir.as_ref(), folder.as_ref()]).unwrap();
+        std::fs::remove_dir_all(dir.join(&folder)).unwrap();
+        std::fs::write(dir.join(format!("{folder}.sha256")), format!("{}  {folder}.tar.gz\n", sum(from, name, version))).unwrap();
+    }
+
+    #[test]
+    fn an_archive_with_a_link_gives_nothing_of_this_machine() {
+        let p = Project::new("links");
+        let away = p.t.0.join("away");
+        std::fs::create_dir_all(away.join("d")).unwrap();
+        std::fs::write(away.join("d/secret"), "secret").unwrap();
+        std::fs::write(away.join("digest"), hex(&sha256(b"alpine"))).unwrap();
+        let (file, folder) = (away.join("d/secret"), away.join("d"));
+        for (name, path, to) in [(KERNEL, "Image", &file), (KERNEL, INITRAMFS, &file), (KERNEL, "licenses/x/COPYING", &file), (KERNEL, "licenses/x", &folder), (KERNEL, "licenses", &folder),
+                ("alpine", "store/names/alpine.digest", &away.join("digest")), ("alpine", "store", &folder)] {
+            std::fs::remove_dir_all(&p.from).unwrap();
+            let version = manifest(OURS, name).0;
+            archive(&p.from, name, &version, name.as_bytes());
+            link(&p.from, name, &version, path, to);
+            let e = if name == KERNEL { p.pull().kernel() } else { p.pull().base(name) }.expect_err(path);
+            assert!(e.contains("not a file or a folder"), "{path}: {e}");
+            assert!(!p.state.join("licenses").exists() && !p.state.join("Image").exists() && p.lock().is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_another_command_locks_meanwhile_stays() {
+        let p = Project::new("meanwhile");
+        // A checksum that does not come until something is written to it, so that one pull waits there with the lock file read.
+        let (from, fifo) = (p.t.0.join("slow"), p.t.0.join("slow").join(RELEASE).join("subimago-alpine-3.1.sha256"));
+        std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+        std::fs::copy(p.from.join(RELEASE).join("subimago-alpine-3.1.tar.gz"), fifo.with_file_name("subimago-alpine-3.1.tar.gz")).unwrap();
+        run("mkfifo", &[fifo.as_ref()]).unwrap();
+        std::thread::scope(|s| {
+            let slow = s.spawn(|| Pull { state: &p.t.0.join("other"), from: format!("file://{}", from.display()), ..p.pull() }.base("alpine"));
+            let mut sums = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            p.pull().kernel().unwrap();
+            std::io::Write::write_all(&mut sums, std::fs::read(p.from.join(RELEASE).join("subimago-alpine-3.1.sha256")).unwrap().as_slice()).unwrap();
+            drop(sums);
+            slow.join().unwrap().unwrap();
+        });
+        assert_eq!(p.lock(), [pair("alpine", "3.1"), pair(KERNEL, "6.1-1")]);
+    }
+
+    #[test]
+    fn the_lock_file_is_replaced_and_not_written_over() {
+        let p = Project::new("atomic");
+        p.pull().base("alpine").unwrap();
+        let before = p.read(LOCK_FILE);
+        std::fs::hard_link(p.t.0.join(LOCK_FILE), p.t.0.join("old")).unwrap();
+        p.pull().kernel().unwrap();
+        assert_eq!(p.read("old"), before);
+        assert_ne!(p.read(LOCK_FILE), before);
     }
 }

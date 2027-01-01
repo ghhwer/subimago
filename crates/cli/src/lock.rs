@@ -4,6 +4,7 @@
 //! The layers built here are not in it: the same recipe makes a layer with another digest each time.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::Path;
 use subimago_machine::vfs::parse_hex;
 use subimago_store::toml::{pairs, Value};
@@ -82,9 +83,22 @@ impl Lock {
         out
     }
 
-    pub fn save(&self, dir: &Path) -> Result<(), String> {
-        let file = dir.join(LOCK_FILE);
-        std::fs::write(&file, self.text()).map_err(|e| format!("{}: {e}", file.display()))
+    /// Put one in the file of the project in `dir`, next to what others have put there meanwhile. One that is there stays as it is,
+    /// unless `upgrade`. Returns whether the file changed.
+    pub fn add(dir: &Path, name: &str, new: Locked, upgrade: bool) -> Result<bool, String> {
+        // One at a time: on the folder, as the file is replaced. Held until this returns.
+        let _held = File::open(dir).and_then(|f| f.lock().map(|_| f)).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut lock = Self::load(dir)?;
+        match lock.0.get(name) {
+            Some(l) if *l == new => return Ok(false),
+            Some(_) if !upgrade => return Err(format!("another command changed {name} in {LOCK_FILE} meanwhile: run this one again")),
+            _ => {}
+        }
+        lock.0.insert(name.into(), new);
+        // Whoever reads it sees the old one or the new one, also if this is interrupted.
+        let (file, next) = (dir.join(LOCK_FILE), dir.join(format!(".{LOCK_FILE}.new")));
+        std::fs::write(&next, lock.text()).and_then(|_| std::fs::rename(&next, &file)).map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(true)
     }
 }
 
