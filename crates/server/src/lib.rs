@@ -93,7 +93,7 @@ pub fn router(releases: Releases, network: Option<(Arc<Relay>, Apps)>) -> Router
     all.layer(map_response(|mut r: Response| async {
         let h = r.headers_mut();
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        // For pages that are isolated from other sites, which they have to be to run several cores at once.
+        // For pages that are isolated from other sites, which they have to be to run a machine.
         h.insert(HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("cross-origin"));
         h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         r

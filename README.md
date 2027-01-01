@@ -161,7 +161,9 @@ back. What you built yourself is used as it is where the lock file has no entry 
 To choose, write `alpine:3.25.1` instead of `alpine`, and `kernel = "6.12.122-1"` in `[project]`. All versions are in one [release on GitHub](https://github.com/ghhwer/subimago/releases/tag/kernel-and-bases).
 
 To try a build that is not public, put its downloads in a folder or on a web server, as they are at GitHub: a folder for the programs, such as `v0.1.0`,
-and `kernel-and-bases`. Say where that is, and the installer and the command line use it instead of GitHub, and still check every checksum:
+and `kernel-and-bases`. Say where that is, and the installer and the command line use it instead of GitHub, and still check every checksum.
+Only use a place you trust: for the programs, and for a kernel or base whose checksum is neither in `subimago.lock` nor known to your version of Subimago,
+the checksum comes from that place too.
 
 ```sh
 export SUBIMAGO_DOWNLOADS="$HOME/downloads"          # or http://192.168.1.10:8000
@@ -242,7 +244,8 @@ have it as `subimago-sdk-VERSION.tar.gz`, with the wasm modules: unpack it where
 
 **Your page must be cross-origin isolated**, whatever the number of cores: send it with
 `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, over https or from localhost.
-Without that no machine boots, and `pageProblem()` says so beforehand.
+Without that `boot()` fails with an error that says what is missing, and `pageProblem()` says it beforehand. The headers are for the whole page:
+it can then load things from other sites only if those allow it, and loses touch with pop-ups of other sites, such as for signing in.
 
 ```js
 import { Machine, Remote } from '/sdk/index.js';

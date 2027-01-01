@@ -90,6 +90,9 @@ incoming/                         files on their way
 
 There is no database: a copy of the folder is a backup. Back up `releases` before `blobs`, so that the copy has all that its releases need.
 
+On Linux, a push ends with writing everything to the disk that waits for it on the same filesystem, also what other programs wrote. If they write a lot,
+pushes wait for that: give the folder a filesystem of its own.
+
 If a file on the disk is damaged, apps notice and refuse it; pushing the
 same version again repairs it.
 
