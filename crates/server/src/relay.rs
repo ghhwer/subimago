@@ -8,7 +8,7 @@
 
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderName, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -18,7 +18,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -28,12 +28,18 @@ use subimago_net::proto::{self, Frame};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
-    sync::{mpsc, Notify, Semaphore},
+    sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore},
     task::{AbortHandle, JoinSet},
 };
 
 /// Queued server->client DATA above this many bytes stalls the remote reader.
 const MAX_INBOX_BYTES: usize = 1 << 20;
+/// The other server->client frames may go this far, so that data does not hold up the answers to new requests.
+const MAX_INBOX_CONTROL_BYTES: usize = 2 << 20;
+/// DATA queued for the targets of a session, above which its exchanges wait. One stream's queue holds at most a quarter of it.
+const MAX_OUTBOUND_BYTES: usize = 16 << 20;
+/// Exchanges of one session at a time. A client needs two: one that sends and one that waits.
+const MAX_EXCHANGES_PER_SESSION: usize = 4;
 /// One exchange response carries at most about this much.
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_WAIT_MS: u64 = 30_000;
@@ -66,9 +72,12 @@ impl Default for Config {
     }
 }
 
+/// DATA on its way to a target, with its share of `MAX_OUTBOUND_BYTES`.
+type Outbound = (Vec<u8>, OwnedSemaphorePermit);
+
 struct StreamEntry {
     /// `None` once the client half-closed.
-    tx: Option<mpsc::Sender<Vec<u8>>>,
+    tx: Option<mpsc::Sender<Outbound>>,
     abort: AbortHandle,
     /// DATA bytes the client will still take; `WINDOW` frames add to it.
     window: Arc<Semaphore>,
@@ -85,6 +94,14 @@ struct Inbox {
     seq: u64,
 }
 
+impl Inbox {
+    /// Headers count too: frames without a payload take room like any other.
+    fn add(&mut self, f: Frame) {
+        self.bytes += proto::HEADER_LEN + f.payload.len();
+        self.q.push_back(f);
+    }
+}
+
 struct Session {
     inbox: Mutex<Inbox>,
     notify: Notify,
@@ -94,6 +111,11 @@ struct Session {
     lookups: AtomicUsize,
     /// Pings in progress.
     pings: AtomicUsize,
+    /// Room left for DATA on its way to targets.
+    outbound: Arc<Semaphore>,
+    exchanges: Semaphore,
+    /// The session is gone: nothing more is queued or opened.
+    closed: AtomicBool,
 }
 
 impl Session {
@@ -105,6 +127,9 @@ impl Session {
             last_seen: Mutex::new(Instant::now()),
             lookups: AtomicUsize::new(0),
             pings: AtomicUsize::new(0),
+            outbound: Arc::new(Semaphore::new(MAX_OUTBOUND_BYTES)),
+            exchanges: Semaphore::new(MAX_EXCHANGES_PER_SESSION),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -117,21 +142,34 @@ impl Session {
     }
 
     fn shutdown(&self) {
-        for (_, e) in self.streams.lock().unwrap().drain() {
+        let mut streams = self.streams.lock().unwrap();
+        self.closed.store(true, Ordering::SeqCst);
+        for (_, e) in streams.drain() {
             e.abort.abort();
         }
     }
 
-    /// Queue a frame for the client. DATA waits while the inbox is full so a
-    /// slow page applies backpressure to the remote socket; control frames
-    /// never wait.
+    /// Queue a frame for the client. It waits while the inbox is full, so a slow page applies backpressure to the remote socket,
+    /// and to its own requests if they are what fills it.
     async fn push(&self, f: Frame) {
-        loop {
+        self.push_then(f, || ()).await
+    }
+
+    /// Queue the last frame of a stream, which counts towards the session's streams until then.
+    async fn end(&self, f: Frame) {
+        let id = f.stream;
+        self.push_then(f, || drop(self.streams.lock().unwrap().remove(&id))).await
+    }
+
+    /// `done` runs as the frame is queued. What it frees stays taken until then, so a client that does not read cannot pile up more.
+    async fn push_then(&self, f: Frame, done: impl FnOnce()) {
+        let limit = if f.kind == proto::DATA { MAX_INBOX_BYTES } else { MAX_INBOX_CONTROL_BYTES };
+        while !self.closed.load(Ordering::SeqCst) {
             {
                 let mut ib = self.inbox.lock().unwrap();
-                if ib.bytes < MAX_INBOX_BYTES || f.kind != proto::DATA {
-                    ib.bytes += f.payload.len();
-                    ib.q.push_back(f);
+                if ib.bytes < limit {
+                    done();
+                    ib.add(f);
                     drop(ib);
                     self.notify.notify_one();
                     return;
@@ -145,8 +183,7 @@ impl Session {
     fn push_datagram(&self, f: Frame) {
         let mut ib = self.inbox.lock().unwrap();
         if ib.bytes < MAX_INBOX_BYTES {
-            ib.bytes += f.payload.len();
-            ib.q.push_back(f);
+            ib.add(f);
             drop(ib);
             self.notify.notify_one();
         }
@@ -158,7 +195,7 @@ impl Session {
         let mut out = Vec::new();
         while out.len() < MAX_RESPONSE_BYTES {
             let Some(f) = ib.q.pop_front() else { break };
-            ib.bytes -= f.payload.len();
+            ib.bytes -= proto::HEADER_LEN + f.payload.len();
             f.encode(&mut out);
         }
         let seq = ib.seq;
@@ -232,7 +269,9 @@ impl Relay {
             proto::OPEN => {
                 let result: Result<(), &'static str> = {
                     let mut streams = sess.streams.lock().unwrap();
-                    if streams.contains_key(&f.stream) {
+                    if sess.closed.load(Ordering::SeqCst) {
+                        Err("no such session")
+                    } else if streams.contains_key(&f.stream) {
                         Err("stream id in use")
                     } else if streams.len() >= self.cfg.max_streams_per_session {
                         Err("too many streams")
@@ -263,15 +302,26 @@ impl Relay {
             proto::DATA => {
                 let tx = sess.streams.lock().unwrap().get(&f.stream).and_then(|e| e.tx.clone().map(|t| (t, e.datagrams)));
                 match tx {
-                    Some((tx, true)) => drop(tx.try_send(f.payload)),
-                    Some((tx, false)) => drop(tx.send(f.payload).await),
+                    Some((tx, true)) => {
+                        if let Ok(room) = sess.outbound.clone().try_acquire_many_owned(f.payload.len() as u32) {
+                            drop(tx.try_send((f.payload, room)));
+                        }
+                    }
+                    Some((tx, false)) => {
+                        // Waits, and the exchange with it, while targets have too much left to read.
+                        if let Ok(room) = sess.outbound.clone().acquire_many_owned(f.payload.len() as u32).await {
+                            drop(tx.send((f.payload, room)).await);
+                        }
+                    }
                     None => {}
                 }
             }
             proto::UDP => {
                 let result = {
                     let mut streams = sess.streams.lock().unwrap();
-                    if !self.cfg.allow_udp {
+                    if sess.closed.load(Ordering::SeqCst) {
+                        Err("no such session")
+                    } else if !self.cfg.allow_udp {
                         Err("UDP and ping are not allowed by this relay")
                     } else if streams.contains_key(&f.stream) {
                         Err("stream id in use")
@@ -317,8 +367,7 @@ impl Relay {
                         Ok(a) => Frame::new(proto::RESOLVE, f.stream, a),
                         Err(e) => Frame::new(proto::ERROR, f.stream, e),
                     };
-                    sess.lookups.fetch_sub(1, Ordering::SeqCst);
-                    sess.push(reply).await;
+                    sess.push_then(reply, || { sess.lookups.fetch_sub(1, Ordering::SeqCst); }).await;
                 });
             }
             proto::PING => {
@@ -335,8 +384,7 @@ impl Relay {
                         Ok(()) => Frame::new(proto::PING, f.stream, Vec::new()),
                         Err(e) => Frame::new(proto::ERROR, f.stream, e),
                     };
-                    sess.pings.fetch_sub(1, Ordering::SeqCst);
-                    sess.push(reply).await;
+                    sess.push_then(reply, || { sess.pings.fetch_sub(1, Ordering::SeqCst); }).await;
                 });
             }
             _ => {}
@@ -407,12 +455,12 @@ async fn connect(target: &str, policy: &Policy) -> Result<TcpStream, String> {
     Err(last)
 }
 
-async fn stream_task(sess: Arc<Session>, id: u32, target: String, policy: Policy, mut rx: mpsc::Receiver<Vec<u8>>, window: Arc<Semaphore>) {
+async fn stream_task(sess: Arc<Session>, id: u32, target: String, policy: Policy, mut rx: mpsc::Receiver<Outbound>, window: Arc<Semaphore>) {
     let sock = match connect(&target, &policy).await {
         Ok(s) => s,
         Err(e) => {
-            sess.streams.lock().unwrap().remove(&id);
-            sess.push(Frame::new(proto::ERROR, id, e)).await;
+            drop(rx);
+            sess.end(Frame::new(proto::ERROR, id, e)).await;
             return;
         }
     };
@@ -441,14 +489,15 @@ async fn stream_task(sess: Arc<Session>, id: u32, target: String, policy: Policy
     loop {
         tokio::select! {
             msg = rx.recv(), if writing => match msg {
-                Some(d) => if wr.write_all(&d).await.is_err() { break },
+                Some((d, _room)) => if wr.write_all(&d).await.is_err() { break },
                 None => { let _ = wr.shutdown().await; writing = false; }
             },
             _ = set.join_next() => break,
         }
     }
-    sess.streams.lock().unwrap().remove(&id);
-    sess.push(Frame::new(proto::CLOSE, id, Vec::new())).await;
+    set.abort_all();
+    drop(rx);
+    sess.end(Frame::new(proto::CLOSE, id, Vec::new())).await;
 }
 
 async fn udp_socket(target: &str, policy: &Policy) -> Result<UdpSocket, String> {
@@ -463,12 +512,12 @@ async fn udp_socket(target: &str, policy: &Policy) -> Result<UdpSocket, String> 
     Ok(sock)
 }
 
-async fn udp_task(sess: Arc<Session>, id: u32, target: String, policy: Policy, mut rx: mpsc::Receiver<Vec<u8>>) {
+async fn udp_task(sess: Arc<Session>, id: u32, target: String, policy: Policy, mut rx: mpsc::Receiver<Outbound>) {
     let sock = match udp_socket(&target, &policy).await {
         Ok(s) => s,
         Err(e) => {
-            sess.streams.lock().unwrap().remove(&id);
-            sess.push(Frame::new(proto::ERROR, id, e)).await;
+            drop(rx);
+            sess.end(Frame::new(proto::ERROR, id, e)).await;
             return;
         }
     };
@@ -478,7 +527,7 @@ async fn udp_task(sess: Arc<Session>, id: u32, target: String, policy: Policy, m
         tokio::select! {
             d = rx.recv() => match d {
                 // Send errors (an ICMP unreachable, say) lose the datagram, not the flow.
-                Some(d) => drop(sock.send(&d).await),
+                Some((d, _room)) => drop(sock.send(&d).await),
                 None => break,
             },
             r = sock.recv(&mut buf) => match r {
@@ -488,8 +537,8 @@ async fn udp_task(sess: Arc<Session>, id: u32, target: String, policy: Policy, m
             _ = tokio::time::sleep(UDP_IDLE) => break,
         }
     }
-    sess.streams.lock().unwrap().remove(&id);
-    sess.push(Frame::new(proto::CLOSE, id, Vec::new())).await;
+    drop(rx);
+    sess.end(Frame::new(proto::CLOSE, id, Vec::new())).await;
 }
 
 type Shared = Arc<Relay>;
@@ -531,7 +580,7 @@ async fn exchange(
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     if !r.authorized(&headers) {
         return unauthorized();
@@ -540,6 +589,14 @@ async fn exchange(
         return (StatusCode::NOT_FOUND, "no such session").into_response();
     };
     sess.touch();
+    // Taken before the body is read, so that it bounds what the requests hold in memory too.
+    let Ok(_slot) = sess.exchanges.try_acquire() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many requests at once for this session").into_response();
+    };
+    let body = match Bytes::from_request(request, &()).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
+    };
     let frames = match proto::decode_all(&body) {
         Ok(f) => f,
         Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
@@ -569,4 +626,56 @@ pub fn router(relay: Arc<Relay>) -> Router {
         .route("/v1/session/{id}/exchange", post(exchange))
         .layer(DefaultBodyLimit::max(4 << 20))
         .with_state(relay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn data_for_targets_that_do_not_read_is_bounded() {
+        let relay = Relay::new(Config::default());
+        let sess = Arc::new(Session::new());
+        // Streams whose targets take nothing.
+        let mut queues = Vec::new();
+        for id in 0..8 {
+            let (tx, rx) = mpsc::channel(64);
+            let abort = tokio::spawn(async {}).abort_handle();
+            sess.streams.lock().unwrap().insert(id, StreamEntry { tx: Some(tx), abort, window: Arc::new(Semaphore::new(0)), datagrams: false });
+            queues.push(rx);
+        }
+        let send = |id| tokio::time::timeout(Duration::from_millis(100), relay.handle(&sess, Frame::new(proto::DATA, id, vec![0; proto::MAX_PAYLOAD])));
+        let mut sent = 0;
+        'all: for id in 0..8 {
+            for _ in 0..64 {
+                if send(id).await.is_err() {
+                    break 'all;
+                }
+                sent += proto::MAX_PAYLOAD;
+            }
+        }
+        assert_eq!(sent, 16 << 20);
+        // What a target takes makes room again.
+        drop(queues[0].recv().await);
+        assert!(send(4).await.is_ok());
+    }
+
+    #[test]
+    fn empty_datagrams_take_room_too() {
+        let sess = Session::new();
+        for _ in 0..200_000 {
+            sess.push_datagram(Frame::new(proto::DATA, 1, Vec::new()));
+        }
+        assert!(sess.inbox.lock().unwrap().q.len() < 150_000);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_is_gone_opens_nothing() {
+        let relay = Relay::new(Config::default());
+        let sess = Arc::new(Session::new());
+        sess.shutdown();
+        relay.handle(&sess, Frame::new(proto::OPEN, 1, "example.com:80")).await;
+        relay.handle(&sess, Frame::new(proto::UDP, 2, "192.0.2.1:53")).await;
+        assert!(sess.streams.lock().unwrap().is_empty());
+    }
 }
