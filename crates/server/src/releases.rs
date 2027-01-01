@@ -15,7 +15,9 @@
 //! - `GET /releases/acme/python`, `GET /releases/acme/python/0.1.0`: a release; without a version the newest, never `dev`
 //! - `GET /blob/DIGEST`: a file
 //! - `POST /blobs/get`: a JSON list of digests; those files, each as its digest (32 bytes), its length (u32, little endian) and its
-//!   bytes, without what is not here or would make the reply larger than 16 MiB
+//!   bytes, without what is not here or would make the reply larger than 16 MiB: a file that large comes from `/blob` only
+//!
+//! Files are read as they are sent, so that however many and large, each request takes little memory.
 //!
 //! `subimago push` needs the token. Text goes both ways:
 //! - `POST /push/have`: digests, one to a line; those that are not here
@@ -24,7 +26,7 @@
 //!   everything it refers to is here and right
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path as Segments, Request, State},
     http::{header, StatusCode},
     middleware::{from_fn_with_state, Next},
@@ -32,11 +34,12 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
+use futures_util::stream::unfold;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Take, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -50,7 +53,9 @@ use subimago_store::{
 };
 use subimago_vfs::{hex, parse_hex, sha256::sha256, Digest, DirStore};
 
-const MAX_REPLY: usize = 16 << 20;
+const MAX_REPLY: u64 = 16 << 20;
+/// How much of a reply is read at a time.
+const PIECE: u64 = 64 << 10;
 /// A list of digests: about 250000 of them.
 const MAX_LIST: usize = 16 << 20;
 /// Files in one request. A kernel comes whole.
@@ -461,22 +466,65 @@ impl Releases {
         Ok(())
     }
 
-    fn many(&self, want: Vec<Digest>) -> Vec<u8> {
-        let (mut out, mut sent) = (Vec::new(), HashSet::new());
-        for d in want.into_iter().filter(|d| sent.insert(*d)) {
-            let path = self.blob(&d);
-            // Looked at first: a large file is not read only to be left out.
-            let Ok(md) = path.metadata() else { continue };
-            if !out.is_empty() && out.len() as u64 + 36 + md.len() > MAX_REPLY as u64 {
+    /// A file to send, and its length. It can be read to its end also if `prune` deletes it meanwhile.
+    fn open_blob(&self, d: &Digest) -> std::io::Result<(File, u64)> {
+        let file = File::open(self.blob(d))?;
+        let md = file.metadata()?;
+        if md.is_file() { Ok((file, md.len())) } else { Err(ErrorKind::NotFound.into()) }
+    }
+}
+
+/// A reply on its way, read as fast as whoever asked takes it.
+struct Sending {
+    releases: Shared,
+    /// What is left of the file being sent.
+    file: Option<Take<File>>,
+    /// The files of `/blobs/get` still to come, and the bytes there is room for.
+    want: std::vec::IntoIter<Digest>,
+    room: u64,
+}
+
+impl Sending {
+    /// The next bytes of the reply; none at its end.
+    fn piece(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        while (out.len() as u64) < PIECE {
+            if let Some(file) = &mut self.file {
+                let n = file.by_ref().take(PIECE - out.len() as u64).read_to_end(&mut out)?;
+                if file.limit() == 0 {
+                    self.file = None;
+                } else if n == 0 {
+                    return Err(ErrorKind::UnexpectedEof.into()); // so that the reply is seen to be cut short
+                }
+                continue;
+            }
+            let Some(d) = self.want.next() else { break };
+            let Ok((file, len)) = self.releases.open_blob(&d) else { continue };
+            if 36 + len > MAX_REPLY {
+                continue;
+            }
+            if 36 + len > self.room {
+                self.want = Vec::new().into_iter();
                 break;
             }
-            let Ok(data) = fs::read(path) else { continue };
-            let Ok(len) = u32::try_from(data.len()) else { continue };
+            self.room -= 36 + len;
             out.extend(d);
-            out.extend(len.to_le_bytes());
-            out.extend(data);
+            out.extend((len as u32).to_le_bytes());
+            self.file = Some(file.take(len));
         }
-        out
+        Ok(out)
+    }
+
+    fn body(self) -> Body {
+        Body::from_stream(unfold(Some(self), |sending| async {
+            let mut sending = sending?;
+            match tokio::task::spawn_blocking(move || (sending.piece(), sending)).await {
+                Ok((Ok(piece), _)) if piece.is_empty() => None,
+                Ok((Ok(piece), sending)) => Some((Ok(piece), Some(sending))),
+                Ok((Err(e), _)) => Some((Err(e), None)),
+                Err(e) => Some((Err(std::io::Error::other(e)), None)),
+            }
+        }))
     }
 }
 
@@ -485,9 +533,7 @@ async fn aside<T: Send + 'static>(r: Shared, work: impl FnOnce(&Releases) -> Res
     tokio::task::spawn_blocking(move || work(&r)).await.map_err(|e| internal(e.to_string()))?
 }
 
-fn bytes(data: Vec<u8>) -> Response {
-    ([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response()
-}
+const BYTES: (header::HeaderName, &str) = (header::CONTENT_TYPE, "application/octet-stream");
 
 fn nothing() -> Refused {
     (StatusCode::NOT_FOUND, "there is nothing here".into())
@@ -508,13 +554,18 @@ async fn release(State(r): State<Shared>, Segments((owner, own, version)): Segme
 
 async fn blob(State(r): State<Shared>, Segments(digest): Segments<String>) -> Result<Response, Refused> {
     let d = parse_hex(&digest).ok_or_else(nothing)?;
-    tokio::fs::read(r.blob(&d)).await.map(bytes).map_err(|_| nothing())
+    let (file, len) = aside(r.clone(), move |r| r.open_blob(&d).map_err(|_| nothing())).await?;
+    let sending = Sending { releases: r, file: Some(file.take(len)), want: Vec::new().into_iter(), room: 0 };
+    Ok(([BYTES], [(header::CONTENT_LENGTH, len)], sending.body()).into_response())
 }
 
 async fn blobs(State(r): State<Shared>, body: Bytes) -> Result<Response, Refused> {
     let want = serde_json::from_slice::<Vec<String>>(&body).ok().and_then(|l| l.iter().map(|d| parse_hex(d)).collect::<Option<Vec<_>>>());
-    let want = want.ok_or((StatusCode::BAD_REQUEST, "the body must be a JSON list of digests".into()))?;
-    aside(r, move |r| Ok(bytes(r.many(want)))).await
+    let mut want = want.ok_or((StatusCode::BAD_REQUEST, "the body must be a JSON list of digests".into()))?;
+    let mut once = HashSet::new();
+    want.retain(|d| once.insert(*d));
+    let sending = Sending { releases: r, file: None, want: want.into_iter(), room: MAX_REPLY };
+    Ok(([BYTES], sending.body()).into_response())
 }
 
 async fn have(State(r): State<Shared>, body: String) -> Result<String, Refused> {
@@ -562,4 +613,45 @@ pub fn router(releases: Releases) -> Router {
         .route("/blobs/get", post(blobs).layer(DefaultBodyLimit::max(MAX_LIST)))
         .nest("/push", push)
         .with_state(releases)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_is_read_a_piece_at_a_time_without_what_has_gone_by_then() {
+        let dir = std::env::temp_dir().join(format!("subimago-sending-{}", std::process::id()));
+        init(&dir).unwrap();
+        let releases = Arc::new(Releases::open(dir.clone()).unwrap());
+        let (large, small) = (vec![1; 3 * PIECE as usize], vec![2; 5]);
+        let want = vec![sha256(&large), sha256(&small)];
+        want.iter().zip([&large, &small]).for_each(|(d, data)| fs::write(releases.blob(d), data).unwrap());
+        let start = || Sending { releases: releases.clone(), file: None, want: want.clone().into_iter(), room: MAX_REPLY };
+        let rest = |s: &mut Sending, mut all: Vec<u8>| -> std::io::Result<Vec<u8>> {
+            loop {
+                let piece = s.piece()?;
+                assert!(piece.len() as u64 <= PIECE + 36);
+                if piece.is_empty() {
+                    return Ok(all);
+                }
+                all.extend(piece);
+            }
+        };
+
+        // A file that is cut short under it ends the reply with an error.
+        let mut sending = start();
+        sending.piece().unwrap();
+        File::options().write(true).open(releases.blob(&want[0])).unwrap().set_len(1).unwrap();
+        assert!(rest(&mut sending, Vec::new()).is_err());
+        fs::write(releases.blob(&want[0]), &large).unwrap();
+
+        // One that is deleted is sent to its end if it was begun, and is left out if not.
+        let mut sending = start();
+        let first = sending.piece().unwrap();
+        want.iter().for_each(|d| fs::remove_file(releases.blob(d)).unwrap());
+        let got = rest(&mut sending, first).unwrap();
+        assert_eq!(got, [&want[0][..], &(large.len() as u32).to_le_bytes(), &large].concat());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
