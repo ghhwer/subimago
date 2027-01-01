@@ -80,7 +80,7 @@ limits on exchanges, streams and lookups by itself, and the two on what is queue
 | | |
 |---|---|
 | exchanges at a time | 4. One more is refused with `429`, before its body is read; the reference client ends the session with `relay error 429` on every stream. It has at most two: one that sends, one long-poll. |
-| body of an exchange | 4 MiB, else `413` |
+| body of an exchange | 4 MiB, else `413`. All of it has to arrive within 120 s (for 4 MiB, at about 280 kbit/s), else `408`, and none of its frames count. The `wait` for server frames begins only after that. |
 | DATA on its way to targets | 16 MiB over all streams. Beyond that, the exchange carrying more returns only when targets have read some; datagrams are dropped. |
 | frames waiting for the client | about 1 MiB of DATA, 2 MiB with the other kinds. Beyond that, remotes are not read, and an exchange whose frames need an answer returns only when a long-poll has taken some. |
 | streams and UDP flows | 256. A closed one counts until its `CLOSE` or `ERROR` is queued. |

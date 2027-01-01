@@ -7,8 +7,7 @@
 //! Frame: `kind:u8, stream:u32 BE, len:u32 BE, payload`.
 
 use axum::{
-    body::Bytes,
-    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderName, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -593,7 +592,7 @@ async fn exchange(
     let Ok(_slot) = sess.exchanges.try_acquire() else {
         return (StatusCode::TOO_MANY_REQUESTS, "too many requests at once for this session").into_response();
     };
-    let body = match Bytes::from_request(request, &()).await {
+    let body = match crate::body(request).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
@@ -631,6 +630,7 @@ pub fn router(relay: Arc<Relay>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
 
     #[tokio::test]
     async fn data_for_targets_that_do_not_read_is_bounded() {
@@ -677,5 +677,29 @@ mod tests {
         relay.handle(&sess, Frame::new(proto::OPEN, 1, "example.com:80")).await;
         relay.handle(&sess, Frame::new(proto::UDP, 2, "192.0.2.1:53")).await;
         assert!(sess.streams.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_has_a_deadline_and_the_wait_after_it_has_not() {
+        let relay = Relay::new(Config::default());
+        relay.sessions.lock().unwrap().insert("s".into(), Arc::new(Session::new()));
+        let send = |body, wait: &str| {
+            let query = Query(HashMap::from([("wait".to_string(), wait.to_string())]));
+            let reply = exchange(State(relay.clone()), HeaderMap::new(), Path("s".into()), query, Request::new(body));
+            async { tokio::time::timeout(Duration::from_secs(600), reply).await.expect("a reply").status() }
+        };
+        let endless = || send(crate::tests::endless(), "0");
+        let (a, b, c, d, more) = tokio::join!(endless(), endless(), endless(), endless(), endless());
+        assert_eq!([a, b, c, d], [StatusCode::REQUEST_TIMEOUT; 4]);
+        assert_eq!(more, StatusCode::TOO_MANY_REQUESTS);
+
+        // There is room again, also for a body that takes long and then waits for frames.
+        let slow = Body::from_stream(futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_secs(110)).await;
+            Ok::<_, std::convert::Infallible>("")
+        }));
+        let began = tokio::time::Instant::now();
+        assert_eq!(send(slow, "30000").await, StatusCode::OK);
+        assert_eq!(began.elapsed().as_secs(), 140);
     }
 }
