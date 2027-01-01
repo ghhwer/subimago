@@ -3,8 +3,8 @@
 
 Usage: serve.py PORT SERVER    SERVER: the address of the subimago-server, which the app reads from config.json
 
-Any web server will do for an app that uses the SDK. The two headers below are what it has to send for machines with
-several cores at once: they let the page share memory. The page must also be on localhost or https.
+Any web server will do for an app that uses the SDK. The two headers below are what it has to send: without them
+no machine boots, because the page may not share memory. The page must also be on localhost or https.
 """
 import functools
 import json

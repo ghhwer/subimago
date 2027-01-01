@@ -12,7 +12,8 @@ pub use releases::Releases;
 pub use subimago_net::policy::Policy;
 
 use axum::{
-    extract::{Request, State},
+    body::Bytes,
+    extract::{FromRequest, Request, State},
     http::{header, HeaderName, HeaderValue, StatusCode},
     middleware::{from_fn_with_state, map_response, Next},
     response::{IntoResponse, Response},
@@ -20,6 +21,18 @@ use axum::{
 };
 use std::{sync::Arc, time::Duration};
 use tower_http::cors::{Any, CorsLayer};
+
+/// The time for all of a request's body, which takes up memory until then. One that trickles in gets no more. 4 MiB, the most that
+/// the relay and `/blobs/get` take, need about 280 kbit/s.
+const BODY_TIME: Duration = Duration::from_secs(120);
+
+/// The body of a request, or why it is refused.
+async fn body(request: Request) -> Result<Bytes, (StatusCode, String)> {
+    match tokio::time::timeout(BODY_TIME, Bytes::from_request(request, &())).await {
+        Ok(body) => body.map_err(|e| (e.status(), e.body_text())),
+        Err(_) => Err((StatusCode::REQUEST_TIMEOUT, format!("the body of the request was not here within {} seconds", BODY_TIME.as_secs()))),
+    }
+}
 
 /// The web apps whose machines may use the network, by the origin a browser says a request comes from. A program that is not a
 /// browser can say anything, or nothing: against those there is the token.
@@ -93,7 +106,7 @@ pub fn router(releases: Releases, network: Option<(Arc<Relay>, Apps)>) -> Router
     all.layer(map_response(|mut r: Response| async {
         let h = r.headers_mut();
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        // For pages that are isolated from other sites, which they have to be to run several cores at once.
+        // For pages that are isolated from other sites, which they have to be to run a machine.
         h.insert(HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("cross-origin"));
         h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         r
@@ -104,6 +117,14 @@ pub fn router(releases: Releases, network: Option<(Arc<Relay>, Apps)>) -> Router
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A body that always has another byte to come.
+    pub fn endless() -> axum::body::Body {
+        axum::body::Body::from_stream(futures_util::stream::unfold((), |_| async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Some((Ok::<_, std::convert::Infallible>("["), ()))
+        }))
+    }
 
     #[test]
     fn the_network_is_for_the_apps_that_were_named() {

@@ -53,7 +53,7 @@ no machines: those run in the browsers of your users. `make serve`, in this repo
   until you name your app: `--app https://app.example`. `--no-network` turns it off for all. Read [who may use
   it](RELAY.md#who-may-use-it) before others can reach your server.
 - It speaks plain HTTP. For the internet, put a web server with HTTPS in front of it: a page on https cannot use it otherwise.
-- To run several cores at once, the *app's* host has to send [two headers](SMP.md).
+- The *app's* host has to send [two headers](../README.md#the-sdk) with the page, or no machine boots in it.
 
 [Run a server](SERVER.md) says how to install and run one, [Make a release](RELEASES.md) how to push to it.
 
