@@ -127,10 +127,6 @@ for (const [name, bits] of [['subimago.wasm', 32], ['subimago64.wasm', 64]]) {
   const sm = (await Subimago.load(read(name))).create({ ramMib: 16 });
   if (sm.bits !== bits) throw new Error(`${name} has ${sm.bits} bits`);
 }
-for (const name of ['subimago-mt.wasm', 'subimago-mt64.wasm']) {
-  const shared = WebAssembly.Module.imports(await WebAssembly.compile(read(name)));
-  if (!shared.some((i) => i.kind === 'memory')) throw new Error(`${name} has a memory of its own`);
-}
 J
 "${NODE:-node}" "$T/app/try.mjs" "$url"
 kill "$SERVER"

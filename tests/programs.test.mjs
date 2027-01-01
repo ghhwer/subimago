@@ -4,6 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { availableParallelism } from 'node:os';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { Subimago } from '../sdk/emulator.js';
@@ -16,8 +18,12 @@ const SKIP = /^neon-O[02]-(vdot-exec|vrecpe)\.bin$/; // see torture.rs
 
 if (!isMainThread) {
   const bytes = readFileSync(wasm), failed = [];
-  let compiled = 0, instr = 0, jitInstr = 0;
+  let compiled = 0, instr = 0, jitInstr = 0, made = 0;
+  // Thousands of machines, one after another: V8 is slow to collect their shared memories, so ask it to.
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc');
   for (const f of workerData) {
+    if (++made % 5 === 0) { gc(); await new Promise((r) => setImmediate(r)); }
     let r = 'trap', sm;
     try {
       sm = (await Subimago.load(bytes)).create({ ramMib: 16, firmware: false });

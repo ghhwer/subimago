@@ -40,7 +40,7 @@ export class Machine {
     if (lacking.length) throw new Error(`${release.name} needs a value for ${lacking.join(', ')}`);
     const net = network ? { relayUrl: absolute(network.url ?? `${url}relay`), token: network.token, allowPrivate: !!network.allowPrivate } : null;
     const machine = new Machine({
-      type: 'start', wasm, threads: build.threads, wide: build.wide, kernel, initrd: initramfs, net, ramMib: memoryMib, cores, nojit: !jit,
+      type: 'start', wasm, threads: build.threads, kernel, initrd: initramfs, net, ramMib: memoryMib, cores, nojit: !jit,
       // The guest has no calendar of its own; certificates need a plausible date.
       cmdline: `${cmdline} subimago.epoch=${Math.floor(Date.now() / 1000)}`,
       fs: {

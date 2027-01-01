@@ -520,7 +520,7 @@ impl CoreRunner {
             let soc = unsafe { &mut *{ sh.soc } };
             (soc.ram.as_mut_ptr(), soc.ram.len())
         };
-        let mut cpu = Cpu::new(CoreBus { sh: sh.clone(), ram, ram_len, h, ppi: false, waits: Vec::new(), serving: 0 });
+        let mut cpu = Cpu::new_of_many(CoreBus { sh: sh.clone(), ram, ram_len, h, ppi: false, waits: Vec::new(), serving: 0 });
         let shared = sh.clone();
         cpu.clock = Some(Box::new(move || shared.clock.now()));
         if let Some(mut core) = sh.boot.lock().get_mut(h).and_then(|s| s.take()) {

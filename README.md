@@ -80,7 +80,7 @@ You need Linux (the guest build scripts assume a Debian or Ubuntu host), Rust vi
 
 ```sh
 rustup target add wasm32-unknown-unknown aarch64-unknown-linux-musl
-rustup component add rust-src   # optional: enables the 64-bit wasm build
+rustup component add rust-src   # the wasm modules build the standard library from source
 
 make serve       # http://127.0.0.1:8000, with networking
 ```
@@ -194,11 +194,10 @@ the same layers underneath. It cannot tell that a download has a newer version: 
 in `/tmp` is not kept for the next build, so clean up and use such files in the same `RUN`.
 
 `subimago run` gives the guest one CPU core. `--cores N` gives it up to 16, each in a process of its
-own. In the page, choose *cores* under Boot options: each runs in a Worker, where the browser can
-share memory between them (localhost or https). See [docs/SMP.md](docs/SMP.md).
+own. In the page, choose *cores* under Boot options: each runs in a Worker. See [docs/SMP.md](docs/SMP.md).
 
 Memory and writable disk are `--mem MiB` and `--disk MiB`, and selectors in the same place in the page.
-2 GiB of memory and more uses the 64-bit module, which is slower and runs one core at a time.
+2 GiB of memory and more uses the 64-bit module, which is slower.
 
 `make help` lists every target.
 
@@ -240,6 +239,10 @@ rest, also what to do before others can reach it.
 
 `sdk/index.js` is what the demo is built on, and all that an app needs besides a server. The [downloads](https://github.com/ghhwer/subimago/releases/latest)
 have it as `subimago-sdk-VERSION.tar.gz`, with the wasm modules: unpack it where your web server finds it, here as `/sdk`.
+
+**Your page must be cross-origin isolated**, whatever the number of cores: send it with
+`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, over https or from localhost.
+Without that no machine boots, and `pageProblem()` says so beforehand.
 
 ```js
 import { Machine, Remote } from '/sdk/index.js';

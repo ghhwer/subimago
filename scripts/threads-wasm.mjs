@@ -1,7 +1,7 @@
 // Spike: the wasm module built with threads (shared memory, +atomics) booting Linux with a Worker
 // per core. The main thread is the device thread, as the page's emulator Worker would be.
 //
-//   make web-threads
+//   make wasm-modules
 //   node scripts/threads-wasm.mjs [--cores 4] [--jit] [--script FILE] [--real-time] [--flat BIN] [--threshold N] [--mem MiB]
 //   WASM_TARGET=wasm64-unknown-unknown: the 64-bit build
 //
@@ -11,11 +11,12 @@ import { Worker, isMainThread, workerData, parentPort } from 'node:worker_thread
 import { readFileSync, writeSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import { TICKS_PER_MS, clock_ms } from '../sdk/emulator.js';
-import { loadShared, coreMemory } from '../sdk/cores.js';
+import { Subimago } from '../sdk/emulator.js';
+import { coreMemory } from '../sdk/cores.js';
 
 const root = new URL('..', import.meta.url).pathname;
 const TARGET = process.env.WASM_TARGET ?? 'wasm32-unknown-unknown';
-const WASM = process.env.THREADS_WASM ?? `${root}target/wasm-mt/${TARGET}/release/subimago_web.wasm`;
+const WASM = process.env.THREADS_WASM ?? `${root}target/${TARGET}/release/subimago_web.wasm`;
 const GUEST = process.env.GUEST ?? `${root}image/cache/linux`;
 const big = (n) => BigInt(n);
 
@@ -36,7 +37,7 @@ if (!isMainThread) {
     x.sm_mt_jit_enable(big(base), 1n);
     if (threshold) x.sm_mt_jit_threshold(big(threshold));
   }
-  const env = jit && { env: { memory, ld: x.sm_jit_ld, st: x.sm_jit_st, fp: x.sm_jit_fp, step: x.sm_jit_step, lookup: x.sm_jit_lookup, table } };
+  const env = jit && { env: { memory, ld: x.sm_mt_jit_ld, st: x.sm_mt_jit_st, fp: x.sm_mt_jit_fp, step: x.sm_mt_jit_step, lookup: x.sm_mt_jit_lookup, table } };
   const mem = () => new Uint8Array(memory.buffer);
   parentPort.postMessage({ ready: h });
   let slices = 0;
@@ -66,7 +67,8 @@ if (!isMainThread) {
   const args = process.argv.slice(2);
   const opt = (k, d) => { const i = args.indexOf(`--${k}`); return i < 0 ? d : args[i + 1]; };
   const cores = +opt('cores', 4), jit = args.includes('--jit'), script = opt('script', null), threshold = +opt('threshold', 0), realTime = args.includes('--real-time'), flat = opt('flat', null), mem = +opt('mem', 256);
-  const { sm, module, memory } = await loadShared(readFileSync(WASM), TARGET.startsWith('wasm64'));
+  const sm = await Subimago.load(readFileSync(WASM));
+  const { module, raw: { memory } } = sm;
   sm.create({ ramMib: mem, firmware: true, fastForward: !realTime, cores });
   if (flat) sm.loadFlat(readFileSync(flat));
   else sm.bootLinux(readFileSync(`${GUEST}/Image`), readFileSync(`${GUEST}/initramfs.cpio.gz`), 'console=ttyS0 quiet');

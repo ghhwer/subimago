@@ -242,8 +242,10 @@ pub(crate) fn cond_packed(cond: u8, p: u64) -> bool {
     r != (cond & 1 != 0)
 }
 
-/// Large, as programs like Node are; less with threads, where every core has its own.
-pub(crate) const BLOCKS: usize = if cfg!(target_feature = "atomics") { 1 << 16 } else { 1 << 18 };
+/// Decoded blocks kept: many, as programs like Node are large.
+const BLOCKS: usize = 1 << 18;
+/// For each of several cores at once: less in wasm, where all of theirs are in one memory.
+const BLOCKS_OF_MANY: usize = if cfg!(target_family = "wasm") { 1 << 16 } else { BLOCKS };
 /// Compiled functions that can be installed at once (table slots); slot 0 is never used.
 pub(crate) const SLOTS: usize = 1 << 15;
 pub(crate) const MAX_OPS: usize = 64;
@@ -280,15 +282,25 @@ pub struct Cpu<B: Bus> {
     pub clock: Option<Box<dyn Fn() -> u64>>,
 }
 
-pub(crate) fn slot_of(pa: u64) -> usize {
-    ((pa >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BLOCKS.trailing_zeros())) as usize
-}
-
 impl<B: Bus> Cpu<B> {
-    pub fn new(mut bus: B) -> Self {
+    /// Where in `blocks` the block at `pa` goes.
+    pub(crate) fn slot_of(&self, pa: u64) -> usize {
+        ((pa >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - self.blocks.len().trailing_zeros())) as usize
+    }
+
+    pub fn new(bus: B) -> Self {
+        Self::with_blocks(bus, BLOCKS)
+    }
+
+    /// One of several cores that run at once.
+    pub fn new_of_many(bus: B) -> Self {
+        Self::with_blocks(bus, BLOCKS_OF_MANY)
+    }
+
+    fn with_blocks(mut bus: B, n: usize) -> Self {
         let (ram_ptr, len, ram_base) = bus.ram();
         let shared = bus.shared();
-        let blocks = (0..BLOCKS).map(|_| Block { pa: u64::MAX, gen: 0, hot: 0, slot: 0, queued: false, ops: Box::new([]) }).collect();
+        let blocks = (0..n).map(|_| Block { pa: u64::MAX, gen: 0, hot: 0, slot: 0, queued: false, ops: Box::new([]) }).collect();
         Self {
             h: Core::new(0),
             stats: Stats::default(),
@@ -437,7 +449,7 @@ impl<B: Bus> Cpu<B> {
             return Err(Exc { esr: 0x22 << 26 | 1 << 25, far: Some(pc) });
         }
         let pa = self.fetch_pa(pc)?;
-        let i = slot_of(pa);
+        let i = self.slot_of(pa);
         let page = (pa.wrapping_sub(self.ram_base) >> 12) as usize;
         if page >= self.page_gen.len() {
             // Running from a device: nothing sensible does.

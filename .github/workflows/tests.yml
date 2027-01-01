@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # A fixed version: the wasm64 and threaded builds use unstable parts of it.
+  # A fixed version: the wasm builds use unstable parts of it.
   RUST: 1.98.1
 
 defaults:
@@ -127,7 +127,6 @@ jobs:
           RUSTFLAGS: -D warnings
         run: |
           cargo check --locked --workspace --all-targets --target-dir target/check
-          cargo check --locked -p subimago-web --target wasm32-unknown-unknown --target-dir target/check
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -135,12 +134,12 @@ jobs:
       - name: Unpack the guest, and build the page's modules
         run: |
           tar -xzf guest.tar.gz
-          make web
+          RUSTFLAGS="-D warnings" make web CARGO="cargo --locked"
           npm install --no-save --no-package-lock --ignore-scripts jsdom@29.1.1 fake-indexeddb@6.2.9
       - name: Test
         run: |
           # The Rust tests that need these pass without them.
-          ls image/cache/baremetal/*.bin image/cache/linux/{Image,initramfs.cpio.gz} sdk/subimago{,64,-mt,-mt64}.wasm
+          ls image/cache/baremetal/*.bin image/cache/linux/{Image,initramfs.cpio.gz} sdk/subimago{,64}.wasm
           test "$(find image/cache/tests/bin -name "*.bin" | wc -l)" -gt 5000
           make test 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Nothing was skipped

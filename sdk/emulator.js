@@ -51,20 +51,41 @@ const unhex = (s) => Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16
 
 export class Subimago {
   /**
+   * The module shares its memory between Workers, so the memory is made here, and the module is kept for the other cores
+   * (cores.js). In a browser that takes a cross-origin isolated page.
    * @param {BufferSource | WebAssembly.Module | Response | string} source wasm bytes, a compiled module, a fetch Response, or a URL
-   * @param {WebAssembly.Imports} [imports] for the build with threads: its shared memory. The clock is always given
    */
-  static async load(source, imports = {}) {
+  static async load(source) {
     let bytes = source;
     if (typeof source === 'string') bytes = await fetch(source);
     if (typeof Response !== 'undefined' && bytes instanceof Response) bytes = await bytes.arrayBuffer();
-    const made = await WebAssembly.instantiate(bytes, { env: { clock_ms, ...imports.env } });
-    const instance = made.instance ?? made; // given a module, it returns the instance itself
-    return new Subimago(instance.exports, imports.env?.memory);
+    const module = bytes instanceof WebAssembly.Module ? bytes : await WebAssembly.compile(bytes);
+    // The maximum is the module's: 4 GiB, or 16 GiB with 64-bit addresses. Which it has shows when one is refused.
+    let memory = new WebAssembly.Memory({ initial: 256, maximum: 65536, shared: true }), instance;
+    try {
+      instance = await WebAssembly.instantiate(module, { env: { clock_ms, memory } });
+    } catch (e) {
+      if (!(e instanceof WebAssembly.LinkError)) throw e;
+      memory = new WebAssembly.Memory({ address: 'i64', initial: 256n, maximum: 262144n, shared: true });
+      instance = await WebAssembly.instantiate(module, { env: { clock_ms, memory } });
+    }
+    const sm = new Subimago(instance.exports, memory);
+    sm.module = module;
+    instance.exports.__wasm_init_tls(sm.tlsBlock());
+    return sm;
+  }
+
+  /** An address as the module takes it: a BigInt, or an i32, which is negative above 2 GiB. */
+  address(n) { return this.bits === 64 ? BigInt(n) : n | 0; }
+
+  /** Memory for the thread-local storage of an instance, this one's or a core's. */
+  tlsBlock() {
+    const size = Number(this.raw.__tls_size.value), align = Number(this.raw.__tls_align.value);
+    return this.address(Math.ceil(this.x.sm_alloc(size + align) / align) * align);
   }
 
   constructor(exports, memory) {
-    this.raw = memory && !exports.memory ? { ...exports, memory } : exports; // untouched exports (memory, the function table, helpers other modules import)
+    this.raw = { ...exports, memory }; // untouched exports (the function table, helpers other modules import), and the memory
     this.x = adapt(this.raw);
     this.jit = null;
   }
@@ -140,8 +161,7 @@ export class Subimago {
    * @param {{ramMib?: number, firmware?: boolean, fastForward?: boolean, cores?: number}} [o]
    *   firmware: answer PSCI calls, as Linux needs. fastForward: the guest's time is counted in instructions, and idle time is
    *   skipped instantly (tests); false: it is the real time, run() returns 'sleep' and the host waits sleepTicks / TICKS_PER_MS milliseconds.
-   *   cores: how many cores the guest sees (1 to 16). Several need the module with shared memory and a Worker each (cores.js);
-   *   the other modules refuse.
+   *   cores: how many cores the guest sees (1 to 16). Several need a Worker each (cores.js).
    */
   create({ ramMib = 256, firmware = true, fastForward = true, cores = 1 } = {}) {
     if (cores > 1) this._check(this.x.sm_create_smp(ramMib, firmware ? 1 : 0, fastForward ? 1 : 0, cores));

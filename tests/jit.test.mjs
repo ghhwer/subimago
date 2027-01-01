@@ -43,8 +43,7 @@ test('the module exports a growable function table', async () => {
   for (const n of ['__indirect_function_table', 'sm_jit_slots', 'sm_jit_enable', 'sm_jit_outbox_ptr', 'sm_jit_ack', 'sm_jit_ld', 'sm_jit_st']) {
     assert.ok(names.includes(n), n);
   }
-  const { instance } = await WebAssembly.instantiate(readFileSync(wasm), { env: { clock_ms: () => 0 } });
-  const t = instance.exports.__indirect_function_table;
+  const t = (await Subimago.load(readFileSync(wasm))).raw.__indirect_function_table;
   const wide = typeof t.length === 'bigint'; // wasm64: table64, indices are BigInt
   const before = BigInt(t.length);
   t.grow(wide ? 4n : 4);

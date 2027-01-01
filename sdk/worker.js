@@ -2,11 +2,11 @@
 //
 // Started by Machine (machine.js), which speaks this protocol. URLs in it are absolute: here, a relative one would not mean what it does in the page.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is a build with shared memory, which several cores need), wide? (with 64-bit memory), fs?: {base, layers, blobs, params: {NAME: value}, spaceMib?, serverUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (the cores run on Workers, as several do), fs?: {base, layers, blobs, params: {NAME: value}, spaceMib?, serverUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
 // worker -> main: {type:'output', data} | {type:'guest', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './emulator.js';
 import { NetBridge } from './net.js';
-import { loadShared, startCores } from './cores.js';
+import { startCores } from './cores.js';
 import { batches, downloadAhead } from './transfer.js';
 import { keptBlobs } from './local.js';
 
@@ -201,15 +201,14 @@ onmessage = async (e) => {
   const m = e.data;
   try {
     if (m.type === 'start') {
-      const shared = m.threads ? await loadShared(m.wasm, m.wide) : null;
       const cores = m.cores ?? 1;
-      sm = (shared?.sm ?? await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, firmware: true, fastForward: false, cores });
-      if (shared) slice = SLICE * cores; // counted over all of them
+      sm = (await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, firmware: true, fastForward: false, cores });
+      if (m.threads) slice = SLICE * cores; // counted over all of them
       // Compile hot blocks to wasm (see crates/core/src/jit.rs). `nojit` turns it off.
       let jitWhy = m.nojit ? 'off' : null;
       if (!m.nojit) {
         // On Workers each core compiles for itself.
-        try { if (shared) jit = { installed: 0, bytes: 0, installMs: 0 }; else if (sm.enableJit()) jit = sm.jit; } catch (e) { console.warn('JIT unavailable:', e); jitWhy = `unavailable: ${e.message ?? e}`; }
+        try { if (m.threads) jit = { installed: 0, bytes: 0, installMs: 0 }; else if (sm.enableJit()) jit = sm.jit; } catch (e) { console.warn('JIT unavailable:', e); jitWhy = `unavailable: ${e.message ?? e}`; }
       }
       postMessage({
         type: 'features',
@@ -239,7 +238,7 @@ onmessage = async (e) => {
         net = new NetBridge({ ...m.net, deliver: (frames) => { sm.netDeliver(frames); wake?.(); } });
       }
       sm.bootLinux(new Uint8Array(m.kernel), m.initrd ? new Uint8Array(m.initrd) : null, m.cmdline);
-      if (shared) await startCores(shared, { jit, onerror: (message) => postMessage({ type: 'error', message }) });
+      if (m.threads) await startCores(sm, { jit, onerror: (message) => postMessage({ type: 'error', message }) });
       loop().catch((err) => postMessage({ type: 'error', message: String(err) }));
     } else if (m.type === 'telemetry') {
       watch(m.on);

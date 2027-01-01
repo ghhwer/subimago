@@ -21,7 +21,7 @@
 //! slice by up to one region's straight-line length.
 
 use crate::bus::Bus;
-use crate::cpu::{cond_packed, f, slot_of, Cpu, Exc, Core, SLOTS};
+use crate::cpu::{cond_packed, f, Cpu, Exc, Core, SLOTS};
 use crate::mem::{Entry, Jc};
 use crate::op::{alu, decode, ext, mode, Op, K, ZW};
 use crate::sys;
@@ -147,7 +147,8 @@ impl<B: Bus> Cpu<B> {
             };
             r.ready = true;
             let pa = r.pa;
-            let b = &mut self.blocks[slot_of(pa)];
+            let i = self.slot_of(pa);
+            let b = &mut self.blocks[i];
             if b.pa == pa {
                 b.slot = slot;
                 b.queued = false;
@@ -269,7 +270,7 @@ impl<B: Bus> Cpu<B> {
                 continue;
             }
             if at != (pa & 0xfff) as u32 {
-                let b = &self.blocks[slot_of(page | at as u64)];
+                let b = &self.blocks[self.slot_of(page | at as u64)];
                 if b.pa != page | at as u64 || (b.hot == 0 && b.slot == 0) {
                     continue;
                 }
@@ -2898,9 +2899,9 @@ fn module(t: &Target, base: usize, regions: &[(u32, u64, Vec<u8>)]) -> Vec<u8> {
     for (n, ty) in [("ld", 1), ("st", 2), ("fp", 3), ("step", 4), ("lookup", 5)] {
         import(&mut im, n, &[0x00, ty]);
     }
-    // Memory limits: bit 2 64-bit; a build with threads has shared memory, which needs a maximum.
+    // Memory limits: bit 2 64-bit; the builds for the page have shared memory, also on one core, which needs a maximum.
     let wide = if t.mem64 { 4 } else { 0 };
-    if t.shared {
+    if t.shared || cfg!(target_feature = "atomics") {
         import(&mut im, "memory", &[0x02, wide | 3, 1]);
         // No less than the maximum of the memory it is given (sdk/cores.js): 4 GiB, or 16 GiB with 64-bit addresses.
         uleb(&mut im, if t.mem64 { 262144 } else { 65536 });

@@ -13,7 +13,7 @@ in a process of its own, in wasm each in a Worker. There is nothing to choose.
 ## Time
 
 `crates/machine/src/clock.rs` is the one place that reads the host's clock (natively the TSC, calibrated once; in wasm the
-function `clock_ms`, the module's only import besides shared memory). It is read when the guest reads its counter or sets a timer,
+function `clock_ms`, the module's only import besides its memory). It is read when the guest reads its counter or sets a timer,
 when a core sleeps or wakes, and every 131072 instructions to see whether a timer is due. Not more often, because on some
 hosts it takes microseconds. Workers' clocks can differ a little, so the latest time anyone was told is shared: it never goes back.
 
@@ -40,11 +40,14 @@ such signal, so there each core asks for its parent at least every 100 ms.
 
 ### In the browser: Workers
 
-The same loop, built with shared memory and atomics, for 32- and 64-bit memory (`make web-threads`, which needs `rust-src` as
-the wasm64 build does):
+The same loop. Both modules (32- and 64-bit memory) are built with shared memory and atomics, for one core as for several
+(`make wasm-modules`, which needs `rust-src`: the standard library is built with atomics):
 
-- The module **imports** its memory (shared memory must be created by the host). The ordinary modules import only the
-  clock, and there is a test that says so.
+- The module **imports** its memory (shared memory must be created by the host) and the clock, nothing else, and there is a
+  test that says so.
+- So **every** machine needs a page that may share memory: see the headers below.
+- One core runs on the emulator's own Worker, as natively on the emulator's own thread, with the large block cache. The
+  rest of this list is about several.
 - One instance of the module per core, each in its own Worker, all on the same memory. The page's emulator Worker boots the
   machine, calls `sm_mt_prepare`, then `sm_run` as before. A core's Worker gives its instance a stack and TLS block from
   the shared heap (`__stack_pointer`, `__wasm_init_tls`), calls `sm_mt_core_new(h)`, then `sm_mt_core_slice()` in a loop.
@@ -54,10 +57,10 @@ the wasm64 build does):
 - Serving the page needs `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`;
   `examples/demo/serve.py` sends both. The server with the layers can be elsewhere: `subimago-server` allows it. The page must also be a secure context: localhost or https.
 
-In the page (`sdk/cores.js`, `sdk/core-worker.js`), *cores* under Boot options picks 1, 2, 4 or 8. More than one
-needs `sdk/subimago-mt.wasm`, or from 2 GiB of memory `sdk/subimago-mt64.wasm` (`make web` builds both if the toolchain
-can). Nothing is given less than it asks for: without that module, or on a page that may not share memory, booting fails.
-`coresProblem()` of the SDK says beforehand whether the page may, and the demo shows it. The machine's Worker waits for every core to report before its
+In the page (`sdk/cores.js`, `sdk/core-worker.js`), *cores* under Boot options picks 1, 2, 4 or 8. A machine gets
+`sdk/subimago.wasm`, or from 2 GiB of memory `sdk/subimago64.wasm` (`make web` builds both). Nothing is given less than
+it asks for: without that module, or on a page that may not share memory, booting fails. `pageProblem()` of the SDK says
+beforehand whether the page may, and the demo shows it. The machine's Worker waits for every core to report before its
 first `sm_run`: that call blocks, and a browser starts nested Workers only while their parent is free. There is no
 automated test of the page's part: it needs a real browser.
 

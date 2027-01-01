@@ -39,13 +39,13 @@ be built there too.
 | Needs | For |
 |---|---|
 | `make programs` | the instruction-set programs (interpreter and JIT) and the bare-metal machine tests; `make baremetal` builds only the latter |
-| `make linux` | Linux boot, JIT lock-step, process and threaded wasm tests |
+| `make linux` | Linux boot, JIT lock-step, process and multi-core wasm tests |
 | `make linux layer web` | guest networking test (`tests/net.test.mjs`) |
 | `make linux layer`, `rust-src`, the musl Rust target of this machine and Docker | installing (`make test-install`; the target and Docker on Linux only) |
 | `make linux layer` | layered filesystem tests, and commands, terminals and files in a real guest (`tests/guest.test.mjs`) |
 | `rustup target add aarch64-unknown-linux-musl` | building the guest's agent (`make layer`) |
 | `npm i --no-save jsdom fake-indexeddb` | page tests (`tests/page.test.mjs`) |
-| `rustup component add rust-src` | wasm64 and threaded wasm builds and tests |
+| `rustup component add rust-src` | the wasm modules, and so every wasm test |
 
 The page tests stub the Worker and the terminal. A change to the page's looks or to
 `sdk/worker.js` still needs a real browser.
@@ -72,7 +72,9 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 - No URL in `sdk/` may be relative to the page: use `import.meta.url` or an option. The worker's own base is `/sdk/`.
 - Releases and the network come from another address than the page (`subimago-server`). What it sends needs CORS.
 - Layers, stacks and kernels are not in the public API: an app names a release. Don't bring them back for the demo's sake.
-- The emulator module depends on nothing: all it imports is a clock, which `sdk/emulator.js` gives it. Keep it that way; there is a test.
+- The emulator module depends on nothing: all it imports is its memory, which is shared, and a clock, and `sdk/emulator.js` gives
+  it both. Keep it that way; there is a test. Build the modules with `make wasm-modules`: a plain `cargo build` for wasm makes
+  one the SDK cannot load.
 - The same Rust builds for wasm32 and wasm64. Every integer crossing to JS is 64-bit
   (`sm_jit_ld` and `sm_jit_st` take a `u32` size, but only compiled code calls them).
   `sdk/emulator.js` converts.
