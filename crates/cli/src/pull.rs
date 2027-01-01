@@ -13,10 +13,15 @@ use crate::config::{self, Config, STATE_DIR};
 use crate::lock::{Lock, Locked, KERNEL, LOCK_FILE};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 use subimago_machine::vfs::sha256::sha256;
 use subimago_machine::vfs::{hex, parse_hex};
 use subimago_store::toml::pairs;
 use subimago_store::{base_of, INITRAMFS};
+use subimago_term::format::{rate, size};
+use subimago_term::progress::{self, Status};
+use subimago_term::style::{fancy, Stream};
+use crate::SAY;
 
 const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/manifest.toml"));
 const DOWNLOADS: &str = "https://github.com/ghhwer/subimago/releases/download";
@@ -55,12 +60,35 @@ fn fetch(from: &str, name: &str, to: &Path) -> Result<PathBuf, String> {
     let file = to.join(name);
     if from.contains("://") {
         let url = format!("{from}/{name}");
-        run("curl", &["-fL".as_ref(), "--retry".as_ref(), "3".as_ref(), "--progress-bar".as_ref(), "-o".as_ref(), file.as_ref(), "--".as_ref(), url.as_ref()]).map_err(|e| format!("cannot download {url}: {e}"))?;
+        if name.ends_with(".sha256") { run("curl", &["-fsSL".as_ref(), "--retry".as_ref(), "3".as_ref(), "-o".as_ref(), file.as_ref(), "--".as_ref(), url.as_ref()]) } else { download(&url, name, &file) }.map_err(|e| format!("cannot download {url}: {e}"))?;
     } else {
         let source = Path::new(from).join(name);
         at(&source, std::fs::copy(&source, &file))?;
     }
     Ok(file)
+}
+
+/// Get `url` into `file`. On a terminal a line of ours says how far it is, and in a log curl's does.
+fn download(url: &str, name: &str, file: &Path) -> Result<(), String> {
+    let get = |how: &str| run("curl", &[how.as_ref(), "--retry".as_ref(), "3".as_ref(), "-o".as_ref(), file.as_ref(), "--".as_ref(), url.as_ref()]);
+    if !fancy(Stream::Err) {
+        return run("curl", &["-fL".as_ref(), "--retry".as_ref(), "3".as_ref(), "--progress-bar".as_ref(), "-o".as_ref(), file.as_ref(), "--".as_ref(), url.as_ref()]);
+    }
+    let total = length(url);
+    let here = || std::fs::metadata(file).map_or(0, |m| m.len());
+    let began = Instant::now();
+    progress::wait(|| Status { what: format!("downloading {name}"), bytes: Some((here(), total)) }, || get("-fsSL"))?;
+    let took = began.elapsed();
+    SAY.ok(&format!("downloaded {name}, {} in {:.1}s, {}", size(here()), took.as_secs_f64(), rate(here(), took)));
+    Ok(())
+}
+
+/// How long the file at `url` says it is. Only for showing how far a download is.
+fn length(url: &str) -> Option<u64> {
+    let head = Command::new("curl").args(["-fsSIL", "--max-time", "10", "--", url]).output().ok().filter(|o| o.status.success())?;
+    // The last one: those before it are of the answers that sent us on.
+    let lines = String::from_utf8_lossy(&head.stdout).to_ascii_lowercase();
+    lines.lines().rev().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).filter(|n| *n > 0)
 }
 
 /// The line of `name` in a file with checksums.
@@ -210,7 +238,7 @@ impl<'a> Pull<'a> {
         let sum = if right && !self.force { has_sum.to_string() } else { self.get(i, &version, sum, known.and_then(|l| l.digest.as_deref()))? };
         let new = Locked { version, archive: sum, digest: if i.name == KERNEL { None } else { self.digest(i) } };
         if let Some(dir) = self.project.filter(|_| lock.0.get(i.called) != Some(&new)) {
-            eprintln!("subimago: locked {} {} in {LOCK_FILE}", i.name, new.version);
+            SAY.info(&format!("locked {} {} in {LOCK_FILE}", i.name, new.version));
             lock.0.insert(i.called.into(), new);
             lock.save(dir)?;
         }
@@ -250,17 +278,17 @@ impl<'a> Pull<'a> {
         };
         let kept = self.cache.as_ref().map(|c| c.join(name));
         if let Some(kept) = kept.as_ref().filter(|k| std::fs::read(k).is_ok_and(|data| hex(&sha256(&data)) == expected)) {
-            eprintln!("subimago: {name} was downloaded before");
+            SAY.info(&format!("{name} was downloaded before"));
             return Ok((kept.clone(), expected));
         }
-        eprintln!("subimago: getting {name} from {from}");
+        SAY.info(&format!("getting {name} from {from}"));
         let file = fetch(from, name, temp)?;
         let got = hex(&sha256(&at(&file, std::fs::read(&file))?));
         if got != expected {
             return Err(format!("{name} is not the right file: its SHA-256 is {got}, not {expected}. Nothing was changed"));
         }
         if let Some(Err(e)) = kept.map(|k| replace(&file, &k)) {
-            eprintln!("subimago: the next project will download it again: {e}");
+            SAY.warn(&format!("the next project will download it again: {e}"));
         }
         Ok((file, expected))
     }

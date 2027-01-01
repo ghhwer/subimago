@@ -66,6 +66,6 @@ pub fn build(store: &dyn Store, dir: &Path, exclude: &[String], templates: &[Str
     let (n, params) = (entries.len(), params.into_iter().collect::<Vec<_>>());
     let needs = if params.is_empty() { String::new() } else { format!(", needs {}", params.join(", ")) };
     let d = store.put(&Manifest { params, entries, ..Default::default() }.encode());
-    eprintln!("subimago: layer of {n} entries{needs}");
+    crate::SAY.info(&format!("layer of {n} entries{needs}"));
     Ok(hex(&d))
 }

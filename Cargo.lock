@@ -537,6 +537,7 @@ dependencies = [
  "subimago-agent",
  "subimago-machine",
  "subimago-store",
+ "subimago-term",
 ]
 
 [[package]]
@@ -568,6 +569,7 @@ dependencies = [
  "serde_json",
  "subimago-net",
  "subimago-store",
+ "subimago-term",
  "subimago-vfs",
  "tokio",
  "tower-http",
@@ -579,6 +581,10 @@ version = "0.0.1"
 dependencies = [
  "subimago-vfs",
 ]
+
+[[package]]
+name = "subimago-term"
+version = "0.0.1"
 
 [[package]]
 name = "subimago-vfs"

@@ -10,6 +10,7 @@
 mod build;
 mod cache;
 mod config;
+mod help;
 mod init;
 mod layer;
 mod lock;
@@ -22,105 +23,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use subimago_store::{self as store, Layers};
+use subimago_term::format::{ago, count, size, table};
+use subimago_term::report::{result, Report};
+use subimago_term::style::{fancy, paint, Stream, Style};
 use subimago_machine::net::{NetConfig, Policy};
 use subimago_machine::vfs::{self, parse_hex, DirStore, Limits, Params, Quota, Vfs};
 use subimago_machine::{Machine, MachineConfig, Stop, RAM_BASE};
-
-const USAGE: &str = "Subimago works on this computer: it builds, keeps and runs layers in a project's folder. No server has to run. Only this
-reaches out: getting a kernel or a base when a project first uses it; push, which sends a release to a server; and a guest with a network,
-during a build (unless --no-net) or with run --net.
-
-usage:
-  subimago init [DIR] [options]             start a project here or in DIR: the first thing to do, as the other commands work
-                                            in a project
-  subimago sync [options]                   get the kernel and the bases that the project uses, as after a clone. The other
-                                            commands get what they need too, and subimago.lock says which that was
-  subimago run LAYER [options]              boot a layer by its name or digest (Ctrl-A x quits)
-  subimago build RECIPE [options]           make a layer from a recipe, and print its digest
-  subimago build [NAME...] [options]        make the project's layers, or some and what they start from
-  subimago layer COMMAND                    list, show, name and remove the project's layers: `subimago layer help`
-  subimago push [NAME...] [--dev]           make the project's releases, or some, and send them to the remote: a layer, what it
-                                            was made on and the kernel, under the names and versions in subimago.toml.
-                                            Apps run releases, never layers
-  subimago remote set ADDRESS [--user]      the server that push sends to, a subimago-server: of the project, or of all
-  subimago config show                      the settings, and where each is set
-  subimago config set KEY VALUE [--user]    in the project's subimago.toml, or for all projects
-  subimago --version
-
-A LAYER is a name, a digest, or the first four or more characters of one. alpine and hello are bases, which are downloaded; alpine:3.25.1
-is the one of that version.
-
-run, build, layer and push:
-  --state DIR                               the folder with the kernel and the layers; default .subimago in the project,
-                                            which git ignores and which can be deleted: it has your layers until you build again
-
-init:
-  --name NAME                               the project's name, such as acme/python; default: the directory's
-  --state DIR                               where the kernel and the layers go, if not in .subimago
-sync:
-  --upgrade                                 go to the kernel and the bases that this version of Subimago was released with, unless
-                                            the project names a version
-  --from DIR|ADDRESS                        where downloads are, if not at GitHub. The environment variable SUBIMAGO_DOWNLOADS
-                                            says it for all commands
-  --force                                   replace a kernel and bases that you built, or repair them
-
-run:
-  --mem MiB, --disk MiB                     memory, and how much the guest can write (256 each)
-  --cores N [--processes] [--quantum INSTR] cores that take turns, or run at the same time as processes (Linux)
-  --net                                     a network card; without it the guest has none
-  --net-allow-private, --net-allow-ports LIST, --net-allow-udp true|false
-  --param NAME[=@FILE]                      a value the layer needs, from the environment variable NAME or a file
-  --commit                                  save what changed as a new layer
-  --until TEXT, --fast-forward, --stats     for scripts
-  --kernel FILE [--initrd FILE] [--append CMDLINE] [--base DIGEST [--layer DIGEST]...]
-                                            choose every part, instead of LAYER
-  --bare BIN                                run a program without an operating system
-
-build:
-  --name NAME                               name the new layer
-  --force                                   do everything again; otherwise only what has changed, and what follows it
-  --mem MiB, --disk MiB, --cores N, --timeout SECONDS
-                                            the machine that builds; they win over the recipe's BUILD line
-  --param NAME[=@FILE], --no-net
-
-push:
-  --dev                                     as NAME@dev, which the next push --dev replaces: to try unfinished work in an app
-  --remote ADDRESS                          another server, this time
-  The token that the server gave is taken from the environment variable SUBIMAGO_PUSH_TOKEN.
-
-A project is described in subimago.toml:
-  [project]
-  name = \"acme/python\"
-  version = \"0.1.0\"
-  [layers]
-  python = \"recipes/python.recipe\"
-  tools = \"recipes/tools.recipe\"            which may say FROM python
-  [release]
-  layer = \"tools\"                         what push releases, with all it was made on
-  data = [\"/home\"]                        what belongs to who uses it, now and in later versions
-  [releases.\"acme/python\"]                another release, with a name of its own; any number of them
-  layer = \"python\"
-  version = \"1.2.0\"                       if it is not the project's";
-
-const LAYER_USAGE: &str = "The project's layers, on this computer. These commands read and change a folder here and nothing else: no server is asked or told.
-Layers stay in the project. What others get is a release, which `subimago push` makes of one.
-
-usage:
-  subimago layer list                       what is here
-  subimago layer show LAYER [--verify]      one layer; --verify reads all its data
-  subimago layer name LAYER NAME            give it a name to call it by
-  subimago layer unname NAME                forget a name; the layer stays
-  subimago layer remove LAYER...            delete layers from this computer, with the data nothing else uses
-  subimago layer prune [--dry-run]          delete what unfinished builds left (not while one is under way)
-  subimago layer prune --builds             delete the steps that builds saved to go on from
-  subimago layer build DIR [--exclude PATH]... [--template PATH]...
-                                            make a layer from a directory
-
-A LAYER is a name, a digest, or the first four or more characters of one. alpine and hello are bases, which are downloaded; alpine:3.25.1
-is the one of that version.
-They are in the folder `store` of the project's state (`subimago config show`), or of --state DIR. Names are kept there too.";
 
 enum Event {
     Input(Vec<u8>),
@@ -148,9 +58,11 @@ impl Drop for RawTerminal {
     }
 }
 
+/// How this program says what it does.
+pub(crate) const SAY: Report = help::HELP.report;
+
 fn die(msg: &str) -> ! {
-    eprintln!("subimago: {msg}");
-    std::process::exit(2)
+    SAY.die(msg)
 }
 
 /// `--param NAME` (from the environment) or `NAME=@FILE`. A value cannot be written on the command
@@ -176,19 +88,31 @@ fn add_param(params: &mut Params, arg: &str) -> Result<(), String> {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("run") => {}
-        Some("build") => return recipe_build(args),
-        Some("layer") => return layer_command(args),
-        Some("push") => return push_command(args),
-        Some("remote") => return remote_command(args),
-        Some("config") => return config_command(args),
-        Some("init") => return init_command(args),
-        Some("sync") => return sync_command(args),
-        Some("version" | "--version" | "-V") => return println!("subimago {}", env!("CARGO_PKG_VERSION")),
-        Some("help" | "--help" | "-h") => return println!("{USAGE}"),
-        _ => die(USAGE),
+    let mut args = std::env::args().skip(1).peekable();
+    let Some(command) = args.next() else {
+        eprint!("{}", help::HELP.overview(Stream::Err));
+        std::process::exit(2)
+    };
+    match command.as_str() {
+        "version" | "--version" | "-V" => return println!("subimago {}", env!("CARGO_PKG_VERSION")),
+        "help" | "--help" | "-h" => return help::HELP.print(args.next().as_deref()),
+        c if help::HELP.find(c).is_none() => die(&help::HELP.unknown(c)),
+        _ => {}
+    }
+    let rest: Vec<String> = args.collect();
+    if rest.iter().any(|a| a == "--help" || a == "-h") || rest.first().is_some_and(|a| a == "help") {
+        return help::HELP.print(Some(&command));
+    }
+    let mut args = rest.into_iter();
+    match command.as_str() {
+        "build" => return recipe_build(args),
+        "layer" => return layer_command(args),
+        "push" => return push_command(args),
+        "remote" => return remote_command(args),
+        "config" => return config_command(args),
+        "init" => return init_command(args),
+        "sync" => return sync_command(args),
+        _ => {} // run
     }
     let (mut kernel, mut initrd, mut bare, mut mem) = (None, None, None, 256usize);
     let (mut until, mut fast_forward, mut stats) = (None::<String>, false, false);
@@ -228,7 +152,7 @@ fn main() {
                 (networked, policy.allowed_ports) = (true, Some(ports.unwrap_or_else(|_| die("bad --net-allow-ports"))));
             }
             _ if !a.starts_with('-') && what.is_none() => what = Some(a),
-            _ => unknown(&a),
+            _ => unknown("run", &a),
         }
     }
     let digest = |s: &str| parse_hex(s).unwrap_or_else(|| die(&format!("bad digest {s:?}")));
@@ -270,7 +194,7 @@ fn main() {
         let mut seed = [0u8; 64];
         match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)) {
             Ok(()) => m.seed_rng(&seed),
-            Err(e) => eprintln!("subimago: no entropy for the guest: {e}"),
+            Err(e) => SAY.warn(&format!("no entropy for the guest: {e}")),
         }
     }
     match (&kernel, &bare) {
@@ -282,7 +206,7 @@ fn main() {
             m.load(RAM_BASE, &read(b));
             m.set_entry(RAM_BASE);
         }
-        _ => die(USAGE),
+        _ => die("give a LAYER to boot: see `subimago help run`"),
     }
 
     m.start_cores(); // before there are threads: they are forks
@@ -315,10 +239,10 @@ fn main() {
         if commit {
             let done = m.fs_mut().map(|f| f.commit().map_err(|e| f.commit_error(e)));
             match done {
-                Some(Ok(Some(d))) => eprintln!("\r\nsubimago: committed layer {}", vfs::hex(&d)),
-                Some(Ok(None)) => eprintln!("\r\nsubimago: no changes to commit"),
+                Some(Ok(Some(d))) => below(|| SAY.ok(&format!("committed layer {}", vfs::hex(&d)))),
+                Some(Ok(None)) => below(|| SAY.info("no changes to commit")),
                 Some(Err(e)) => {
-                    eprintln!("\r\nsubimago: {e}");
+                    below(|| SAY.error(&e));
                     return false;
                 }
                 None => {}
@@ -330,7 +254,7 @@ fn main() {
         if stats {
             let secs = started.elapsed().as_secs_f64();
             let n = m.retired();
-            eprintln!("\r\nsubimago: {:.1}M instructions in {:.2}s wall ({:.1} MIPS), guest time {:.2}s", n as f64 / 1e6, secs, n as f64 / secs / 1e6, m.now() as f64 / 10e6);
+            below(|| SAY.info(&format!("{:.1}M instructions in {:.2}s wall ({:.1} MIPS), guest time {:.2}s", n as f64 / 1e6, secs, n as f64 / secs / 1e6, m.now() as f64 / 10e6)));
         }
     };
     let code = loop {
@@ -349,7 +273,7 @@ fn main() {
         match stop {
             Stop::Exit(c) => break c,
             Stop::Reboot => {
-                eprintln!("\r\nsubimago: guest requested reboot");
+                below(|| SAY.info("guest requested reboot"));
                 break 0;
             }
             Stop::Fetch => die("guest filesystem needs chunks the store does not have"),
@@ -379,7 +303,7 @@ fn main() {
             if escape {
                 escape = false;
                 if b == b'x' {
-                    eprintln!("\r\nsubimago: quit");
+                    below(|| SAY.info("quit"));
                     return;
                 }
             } else if b == 0x01 {
@@ -396,6 +320,12 @@ fn main() {
     let ok = finish(&mut m);
     report(&m);
     std::process::exit(if ok || code != 0 { code } else { 1 });
+}
+
+/// Say something under what the guest printed.
+fn below(say: impl FnOnce()) {
+    eprint!("\r\n");
+    say();
 }
 
 /// `--state`, if given: the folder with the kernel, and with the layers and their names in `store`.
@@ -432,34 +362,13 @@ fn load_config() -> config::Config {
     config::Config::load().unwrap_or_else(|e| die(&e))
 }
 
-fn unknown(arg: &str) -> ! {
-    die(&format!("unexpected {arg:?}: see `subimago help`"))
-}
-
-fn size(bytes: u64) -> String {
-    match bytes {
-        0..=999 => format!("{bytes} B"),
-        1_000..=999_999 => format!("{:.0} kB", bytes as f64 / 1e3),
-        1_000_000..=999_999_999 => format!("{:.0} MB", bytes as f64 / 1e6),
-        _ => format!("{:.1} GB", bytes as f64 / 1e9),
-    }
-}
-
-fn ago(t: SystemTime) -> String {
-    let minutes = SystemTime::now().duration_since(t).unwrap_or_default().as_secs() / 60;
-    let (n, unit) = match minutes {
-        0 => return "just now".into(),
-        1..=59 => (minutes, "minute"),
-        60..=1439 => (minutes / 60, "hour"),
-        _ => (minutes / 1440, "day"),
-    };
-    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+fn unknown(command: &str, arg: &str) -> ! {
+    die(&format!("unexpected {arg:?}: see `subimago help {command}`"))
 }
 
 fn layer_command(mut args: impl Iterator<Item = String>) {
-    let command = args.next().unwrap_or("help".into());
+    let Some(command) = args.next() else { return help::HELP.print(Some("layer")) };
     match command.as_str() {
-        "help" | "-h" | "--help" => return println!("{LAYER_USAGE}"),
         "push" | "pull" | "publish" => die("layers stay in the project: `subimago push` releases one, with all it was made on"),
         _ => {}
     }
@@ -472,7 +381,7 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
             ("build", "--exclude") => exclude.push(val()),
             ("build", "--template") => templates.push(val()),
             ("show", "--verify") | ("prune", "--dry-run" | "--builds") => flags.push(a),
-            _ if a.starts_with('-') => unknown(&a),
+            _ if a.starts_with('-') => unknown("layer", &a),
             _ => given.push(a),
         }
     }
@@ -487,8 +396,15 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
         ("list", []) => {
             let l = state.layers();
             let dir = state.store();
-            eprintln!("On this computer, in {}:", dir.canonicalize().unwrap_or(dir).display()); // not part of the table
+            let heading = format!("On this computer, in {}:", dir.canonicalize().unwrap_or(dir).display());
+            eprintln!("{}", paint(Stream::Err, Style::Dim, &heading)); // not part of the table
             list(&l);
+            if fancy(Stream::Err) {
+                // What layers share is there once, so this is less than their sizes together.
+                let used = std::fs::read_dir(state.store()).map_or(0, |d| d.flatten().filter_map(|f| f.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum());
+                let summary = format!("{}, {} on disk", count(l.all.len(), "layer"), size(used));
+                eprintln!("{}", paint(Stream::Err, Style::Dim, &summary));
+            }
         }
         ("show", [what]) => show(&state.layers(), what, !flags.is_empty()),
         ("name", [what, name]) => {
@@ -503,8 +419,8 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
             let found: Vec<_> = given.iter().map(|what| (what, l.find(what).unwrap_or_else(|e| die(&e)).digest)).collect();
             for (what, d) in found {
                 match l.remove(&d) {
-                    Ok(Some(f)) => println!("removed {what} from this computer: {} freed", size(f.bytes)),
-                    Ok(None) => println!("removed {what} from this computer; its data was kept, because the store has a damaged layer or lacks a base"),
+                    Ok(Some(f)) => result(&format!("removed {what} from this computer: {} freed", size(f.bytes))),
+                    Ok(None) => result(&format!("removed {what} from this computer; its data was kept, because the store has a damaged layer or lacks a base")),
                     Err(e) => die(&e),
                 }
             }
@@ -513,15 +429,16 @@ fn layer_command(mut args: impl Iterator<Item = String>) {
             if flags.len() > 1 {
                 die("--builds and --dry-run do not go together");
             }
-            println!("removed the saved steps, {}", size(cache::clear(&state.store()).unwrap_or_else(|e| die(&e))));
+            result(&format!("removed the saved steps, {}", size(cache::clear(&state.store()).unwrap_or_else(|e| die(&e)))));
         }
         ("prune", []) => {
             let dry = !flags.is_empty();
             let f = state.layers().prune(!dry).unwrap_or_else(|e| die(&e));
             let kept = if f.recent > 0 { format!("; {} kept, being less than ten minutes old", f.recent) } else { String::new() };
-            println!("{}{} unused files, {}{kept}", if dry { "" } else { "removed " }, f.blobs, size(f.bytes));
+            result(&format!("{}{} unused files, {}{kept}", if dry { "" } else { "removed " }, f.blobs, size(f.bytes)));
         }
-        _ => die(LAYER_USAGE),
+        ("list" | "show" | "name" | "unname" | "remove" | "prune" | "build", _) => die(&format!("`layer {command}` takes something else: see `subimago help layer`")),
+        _ => die(&format!("there is no `layer {command}`: see `subimago help layer`")),
     }
 }
 
@@ -539,36 +456,38 @@ fn list(l: &Layers) {
         let needs = x.manifest.as_ref().map_or(String::new(), |m| m.params.join(", "));
         rows.push([vfs::hex(&x.digest)[..12].into(), l.names_of(&x.digest).join(", "), size(x.bytes()), ago(x.saved), on, needs]);
     }
-    let widths: Vec<usize> = (0..6).map(|i| rows.iter().map(|r| r[i].len()).max().unwrap_or(0)).collect();
-    for r in &rows {
-        let line: String = r.iter().zip(&widths).map(|(cell, w)| format!("{cell:<w$}  ")).collect();
-        println!("{}", line.trim_end());
+    for line in table(Stream::Out, &rows, [Style::Plain, Style::Cyan, Style::Plain, Style::Dim, Style::Plain, Style::Yellow]) {
+        println!("{line}");
     }
 }
 
 fn show(l: &Layers, what: &str, verify: bool) {
     let x = l.find(what).unwrap_or_else(|e| die(&e));
-    println!("digest    {}", vfs::hex(&x.digest));
+    field("digest", &vfs::hex(&x.digest));
     if !l.names_of(&x.digest).is_empty() {
-        println!("name      {}", l.names_of(&x.digest).join(", "));
+        field("name", &l.names_of(&x.digest).join(", "));
     }
-    println!("saved     {}", ago(x.saved));
+    field("saved", &ago(x.saved));
     let Some(m) = &x.manifest else { die("the layer is damaged") };
     match &x.chain {
-        Some(chain) => println!("made on   {}", chain.iter().map(|d| l.call(d)).collect::<Vec<_>>().join(", ")),
-        None if m.built_on.is_some() => println!("made on   layers that are not in the store"),
+        Some(chain) => field("made on", &chain.iter().map(|d| l.call(d)).collect::<Vec<_>>().join(", ")),
+        None if m.built_on.is_some() => field("made on", "layers that are not in the store"),
         None => {}
     }
-    println!("size      {}, {} of it in no other layer", size(x.bytes()), size(l.own_bytes(x)));
-    println!("entries   {}", m.entries.len());
+    field("size", &format!("{}, {} of it in no other layer", size(x.bytes()), size(l.own_bytes(x))));
+    field("entries", &m.entries.len().to_string());
     if !m.params.is_empty() {
-        println!("needs     {}", m.params.join(", "));
+        field("needs", &m.params.join(", "));
     }
     let (missing, damaged) = l.check(x, verify);
     if missing + damaged > 0 {
         die(&format!("of its data, {missing} pieces are missing and {damaged} damaged"));
     }
-    println!("data      {}", if verify { "complete and verified" } else { "complete" });
+    field("data", if verify { "complete and verified" } else { "complete" });
+}
+
+fn field(name: &str, value: &str) {
+    println!("{}{value}", paint(Stream::Out, Style::Dim, &format!("{name:<10}")));
 }
 
 fn init_command(mut args: impl Iterator<Item = String>) {
@@ -580,10 +499,10 @@ fn init_command(mut args: impl Iterator<Item = String>) {
             "--state" => o.state = Some(val()),
             "--name" => o.name = Some(val()),
             _ if !a.starts_with('-') && dir.is_none() => dir = Some(a),
-            _ => unknown(&a),
+            _ => unknown("init", &a),
         }
     }
-    println!("{}", init::init(Path::new(dir.as_deref().unwrap_or(".")), &o).unwrap_or_else(|e| die(&e)));
+    result(&init::init(Path::new(dir.as_deref().unwrap_or(".")), &o).unwrap_or_else(|e| die(&e)));
 }
 
 fn sync_command(mut args: impl Iterator<Item = String>) {
@@ -593,10 +512,10 @@ fn sync_command(mut args: impl Iterator<Item = String>) {
             "--from" => from = Some(args.next().unwrap_or_else(|| die("--from needs a value"))),
             "--force" => force = true,
             "--upgrade" => upgrade = true,
-            _ => unknown(&a),
+            _ => unknown("sync", &a),
         }
     }
-    println!("{}", init::sync(from.as_deref(), force, upgrade).unwrap_or_else(|e| die(&e)));
+    result(&init::sync(from.as_deref(), force, upgrade).unwrap_or_else(|e| die(&e)));
 }
 
 fn push_command(mut args: impl Iterator<Item = String>) {
@@ -608,7 +527,7 @@ fn push_command(mut args: impl Iterator<Item = String>) {
             "--remote" => remote = Some(val()),
             "--dev" => dev = true,
             _ if !a.starts_with('-') => wanted.push(a),
-            _ => unknown(&a),
+            _ => unknown("push", &a),
         }
     }
     let config = load_config();
@@ -625,7 +544,7 @@ fn push_command(mut args: impl Iterator<Item = String>) {
 fn remote_command(args: impl Iterator<Item = String>) {
     let args: Vec<_> = args.collect();
     if args.first().is_none_or(|a| a != "set") {
-        die(USAGE);
+        die("`remote` is set with `subimago remote set ADDRESS`");
     }
     // Only that server is told anything, and only by push.
     config_command(["set".to_string(), "remote".into()].into_iter().chain(args.into_iter().skip(1)));
@@ -637,11 +556,22 @@ fn config_command(args: impl Iterator<Item = String>) {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["show"] if !user => print!("{}", load_config().show()),
         ["set", key, value] => match config::set(key, value, user) {
-            Ok(file) => println!("{key} set in {}", file.display()),
+            Ok(file) => result(&format!("{key} set in {}", file.display())),
             Err(e) => die(&e),
         },
-        _ => die(USAGE),
+        _ => die("`config` takes `show`, or `set KEY VALUE [--user]`: see `subimago help config`"),
     }
+}
+
+/// For who looks: how large the layer is, and how long it took.
+fn built_stats(state: &State, d: &vfs::Digest, began: Instant, unchanged: bool) {
+    if unchanged || !fancy(Stream::Err) {
+        return;
+    }
+    let layers = state.layers();
+    let Some(x) = layers.all.get(d) else { return };
+    let entries = x.manifest.as_ref().map_or(0, |m| m.entries.len());
+    SAY.info(&format!("layer of {}, {} of it its own, {entries} {}, built in {:.1}s", size(x.bytes()), size(layers.own_bytes(x)), if entries == 1 { "entry" } else { "entries" }, began.elapsed().as_secs_f64()));
 }
 
 /// What it takes to build a recipe: the bases it names, and a kernel if it has commands to run.
@@ -668,7 +598,7 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
             "--no-net" => network = false,
             "--force" => force = true,
             _ if !a.starts_with('-') => wanted.push(a),
-            _ => unknown(&a),
+            _ => unknown("build", &a),
         }
     }
     if let Some(name) = &name {
@@ -687,18 +617,20 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
             die(&format!("{recipe} is neither a file nor in [layers] of the configuration"));
         }
         pull_for(&state, &build::read_recipe(&o.recipe).unwrap_or_else(|e| die(&e)));
+        let began = Instant::now();
         let built = build::build(&o).unwrap_or_else(|e| die(&e));
         match built.digest {
             Some(d) => {
                 if built.unchanged {
-                    eprintln!("subimago: nothing has changed since it was built (--force builds it again)");
+                    SAY.info("nothing has changed since it was built (--force builds it again)");
                 }
+                built_stats(&state, &d, began, built.unchanged);
                 println!("{}", vfs::hex(&d));
                 if let Some(name) = name {
                     state.layers().set_name(&name, &d).unwrap_or_else(|e| die(&e));
                 }
             }
-            None => eprintln!("subimago: the recipe changed nothing"),
+            None => SAY.info("the recipe changed nothing"),
         }
         return;
     }
@@ -711,12 +643,13 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         die("give one recipe, or names from [layers] in the configuration, not both");
     }
     if project.is_empty() {
-        die("give a recipe, or list the project's under [layers] in subimago.toml: see `subimago help`");
+        die("give a recipe, or list the project's under [layers] in subimago.toml: see `subimago help project`");
     }
     let all: Vec<_> = project.iter().map(|(n, path)| (n.clone(), build::read_recipe(path).unwrap_or_else(|e| die(&e)))).collect();
     let order = build::order(&all, &wanted).unwrap_or_else(|e| die(&e));
     let given = std::mem::take(&mut o.params);
     let mut used = std::collections::HashSet::new();
+    let (all_began, total, mut same) = (Instant::now(), order.len(), 0);
     for i in order {
         let (name, recipe) = &all[i];
         o.recipe = project[i].1.clone();
@@ -726,13 +659,19 @@ fn recipe_build(mut args: impl Iterator<Item = String>) {
         let needs = build::needs(&state.layers(), recipe).unwrap_or_else(|e| die(&format!("{name}: FROM: {e}")));
         o.params = given.only(&needs);
         used.extend(needs);
-        eprintln!("subimago: {name}");
+        SAY.step(name);
+        let began = Instant::now();
         let built = build::build(&o).unwrap_or_else(|e| die(&format!("{name}: {e}")));
         let Some(d) = built.digest else { die(&format!("{name}: the recipe changes nothing, so there is no layer to name")) };
         state.layers().set_name(name, &d).unwrap_or_else(|e| die(&e));
+        same += usize::from(built.unchanged);
+        built_stats(&state, &d, began, built.unchanged);
         println!("{}  {name}{}", vfs::hex(&d), if built.unchanged { "  (unchanged)" } else { "" });
     }
     for p in given.names().filter(|p| !used.contains(*p)) {
-        eprintln!("subimago: --param {p} was not needed");
+        SAY.warn(&format!("--param {p} was not needed"));
+    }
+    if total > 1 && fancy(Stream::Err) {
+        SAY.ok(&format!("{}, {same} unchanged, in {:.1}s", count(total, "layer"), all_began.elapsed().as_secs_f64()));
     }
 }

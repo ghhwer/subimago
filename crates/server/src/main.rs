@@ -1,36 +1,14 @@
+mod help;
+
 use std::io::{stdin, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 use subimago_server::{releases, router, Apps, Config, Policy, Relay, Releases};
+use subimago_term::format::{count, size, table};
+use subimago_term::report::{result, Report};
+use subimago_term::style::{commands, fancy, paint, Stream, Style};
 
-const USAGE: &str = "subimago-server keeps the releases that `subimago push` sends to it, and gives them to web apps, with a network for their
-machines. It is a program of its own, for whoever runs a server: it makes no layers, knows no projects and serves no web app.
-
-usage:
-  subimago-server init                make the server's folder, and print the token for pushing, once
-  subimago-server serve [OPTIONS]     run the server
-  subimago-server list                the releases here
-  subimago-server remove NAME@VERSION [--yes]
-                                      withdraw a release: apps cannot get it any more, and its version is not used again
-  subimago-server prune [--dry-run]   delete the files that no release has used for a day
-  subimago-server token               make another push token; the one before stops working at once
-  subimago-server --version
-
-  --data DIR          the server's folder, for each of these; default ~/.local/share/subimago-server (also: SUBIMAGO_SERVER_DATA)
-
-serve:
-  --listen ADDR       default 127.0.0.1:8787 (0.0.0.0:PORT: other computers can reach it). It speaks HTTP: on the internet, put a
-                      proxy with HTTPS before it
-
-The network. A machine gets one only if its web app asks for it.
-  --app ORIGIN        a web app that may use it, such as https://app.example; can be given more than once. Default: those on
-                      this computer. '*': any
-  --network-token T   whoever uses it must send this (also: SUBIMAGO_NETWORK_TOKEN). Not the token for pushing
-  --no-network        there is none
-  --allow-private     machines may reach this computer and its local network (for developing only)
-  --allow-ports LIST  only these ports, such as 80,443
-  --allow-udp BOOL    UDP, and ping (runs this computer's `ping`); default true
-  --idle-secs N       forget a machine that was silent for this long (default 120)";
+const SAY: Report = help::HELP.report;
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -44,13 +22,19 @@ fn default_data() -> PathBuf {
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let command = if args.is_empty() { String::new() } else { args.remove(0) };
+    if args.is_empty() {
+        eprint!("{}", help::HELP.overview(Stream::Err));
+        std::process::exit(2)
+    }
+    let command = args.remove(0);
     match command.as_str() {
         "--version" | "-V" | "version" => return println!("subimago-server {}", env!("CARGO_PKG_VERSION")),
-        "-h" | "--help" | "help" => return println!("{USAGE}"),
-        "init" | "serve" | "list" | "remove" | "prune" | "token" => {}
-        "" => die(USAGE),
-        c => die(&format!("there is no command {c:?}\n\n{USAGE}")),
+        "-h" | "--help" | "help" => return help::HELP.print(args.first().map(String::as_str)),
+        c if help::HELP.find(c).is_none() => die(&help::HELP.unknown(c)),
+        _ => {}
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return help::HELP.print(Some(&command));
     }
     let mut data = env("SUBIMAGO_SERVER_DATA").map(PathBuf::from);
     if let Some(i) = args.iter().position(|a| a == "--data") {
@@ -68,7 +52,7 @@ fn main() {
     let flag = args.len() < before;
     let which = if command == "remove" && !args.is_empty() { args.remove(0) } else { String::new() };
     if command != "serve" && !args.is_empty() || which.starts_with('-') {
-        die(&format!("unknown option {}\n\n{USAGE}", args.first().unwrap_or(&which)));
+        die(&format!("unknown option {}: see `subimago-server help {command}`", args.first().unwrap_or(&which)));
     }
     // The token alone goes to stdout, for a script to keep.
     let show = |token: String| {
@@ -78,7 +62,7 @@ fn main() {
     };
     if command == "init" {
         let token = releases::init(&data).unwrap_or_else(|e| die(&e));
-        eprintln!("The server's folder is {}. `subimago-server serve` runs it.", data.display());
+        eprintln!("{}", commands(Stream::Err, &format!("The server's folder is {}. `subimago-server serve` runs it.", data.display())));
         return show(token);
     }
     let releases = Releases::open(data).unwrap_or_else(|e| die(&e));
@@ -89,25 +73,28 @@ fn main() {
         "prune" => {
             let p = releases.prune(!flag).unwrap_or_else(|e| die(&e));
             let kept = if p.recent > 0 { format!("; {} kept, because they came or were in use less than a day ago", p.recent) } else { String::new() };
-            println!("{}{} unused files, {}{kept}", if flag { "" } else { "removed " }, p.files, size(p.bytes));
+            result(&format!("{}{} unused files, {}{kept}", if flag { "" } else { "removed " }, p.files, size(p.bytes)));
         }
         _ => serve(releases, args),
     }
 }
 
-fn size(bytes: u64) -> String {
-    if bytes < 1_000_000 { format!("{} kB", bytes.div_ceil(1000)) } else { format!("{} MB", bytes.div_ceil(1_000_000)) }
-}
-
 fn list(r: &Releases) -> Result<(), String> {
     let names = r.names()?;
+    let mut rows = vec![["RELEASE", "SIZE"].map(String::from)];
     for (name, (versions, dev)) in &names {
         for v in dev.then(|| "dev".to_string()).iter().chain(versions) {
-            println!("{:<48}  {}", format!("{name}@{v}"), r.size(name, v).map_or_else(|e| format!("damaged: {e}"), size));
+            rows.push([format!("{name}@{v}"), r.size(name, v).map_or_else(|e| format!("damaged: {e}"), size)]);
         }
     }
+    // The header is for a person: a script gets the releases alone.
+    let header = usize::from(!fancy(Stream::Out) || rows.len() == 1);
+    for line in table(Stream::Out, &rows, [Style::Cyan, Style::Plain]).iter().skip(header) {
+        println!("{line}");
+    }
     let note = if names.is_empty() { "no releases yet: `subimago push` in a project sends one" } else { "what releases share is there once" };
-    eprintln!("{} on this computer ({note})", size(r.used()?));
+    let many = if fancy(Stream::Err) && rows.len() > 1 { format!("{} of {}, ", count(rows.len() - 1, "release"), count(names.len(), "name")) } else { String::new() };
+    eprintln!("{}", paint(Stream::Err, Style::Dim, &format!("{many}{} on this computer ({note})", size(r.used()?))));
     Ok(())
 }
 
@@ -119,7 +106,7 @@ fn remove(r: &Releases, which: &str, yes: bool) -> Result<(), String> {
             return Err("nobody is here to ask: --yes removes it without".into());
         }
         let again = if version == "dev" { "" } else { ", and this version cannot be pushed again" };
-        eprintln!("Remove {which}? Apps cannot get it any more{again}. [y/N]");
+        eprintln!("{} Apps cannot get it any more{again}. [y/N]", paint(Stream::Err, Style::Yellow, &format!("Remove {which}?")));
         let mut answer = String::new();
         stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
@@ -127,7 +114,7 @@ fn remove(r: &Releases, which: &str, yes: bool) -> Result<(), String> {
         }
     }
     r.remove(name, version)?;
-    println!("removed {which}. `subimago-server prune` frees what only it used, from tomorrow on");
+    result(&format!("removed {which}. `subimago-server prune` frees what only it used, from tomorrow on"));
     Ok(())
 }
 
@@ -151,14 +138,14 @@ async fn serve(releases: Releases, args: Vec<String>) {
                 policy.allowed_ports = Some(ports.unwrap_or_else(|_| die("bad --allow-ports")));
             }
             "--idle-secs" => cfg.idle_timeout = Duration::from_secs(val().parse().unwrap_or_else(|_| die("bad --idle-secs"))),
-            _ => die(&format!("unknown option {a}\n\n{USAGE}")),
+            _ => die(&format!("unknown option {a}: see `subimago-server help serve`")),
         }
     }
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| die(&format!("{listen}: {e}")));
     let addr = listener.local_addr().unwrap_or_else(|e| die(&e.to_string()));
     releases.tidy(); // only now: another server may use the folder at this address
     if network && !addr.ip().is_loopback() && cfg.token.is_none() {
-        eprintln!("subimago-server: other computers can reach {addr}, and there is no --network-token: any program there can use the network of this computer, whatever --app says");
+        SAY.warn(&format!("other computers can reach {addr}, and there is no --network-token: any program there can use the network of this computer, whatever --app says"));
     }
     let network = network.then(|| {
         cfg.policy = policy;
@@ -166,11 +153,11 @@ async fn serve(releases: Releases, args: Vec<String>) {
         relay.spawn_reaper();
         (relay, apps)
     });
-    println!("subimago-server on http://{addr}/ ({})", if network.is_some() { "releases and network" } else { "releases, no network" });
+    // A script reads the address from this line.
+    println!("subimago-server on {} ({})", paint(Stream::Out, Style::Cyan, &format!("http://{addr}/")), if network.is_some() { "releases and network" } else { "releases, no network" });
     axum::serve(listener, router(releases, network)).await.unwrap_or_else(|e| die(&e.to_string()));
 }
 
 fn die(why: &str) -> ! {
-    eprintln!("subimago-server: {why}");
-    std::process::exit(2)
+    SAY.die(why)
 }

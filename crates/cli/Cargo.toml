@@ -10,6 +10,7 @@ name = "subimago"
 path = "src/main.rs"
 
 [dependencies]
+subimago-term = { path = "../term" }
 subimago-machine = { path = "../machine" }
 subimago-store = { path = "../store" }
 subimago-agent = { path = "../agent" }

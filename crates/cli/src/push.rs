@@ -6,16 +6,20 @@
 
 use crate::config::{Config, Declared, PROJECT_FILE};
 use std::collections::HashMap;
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
 use subimago_machine::vfs::sha256::sha256;
 use subimago_machine::vfs::{hex, parse_hex, Digest};
 use subimago_store::release::{check_release_name, Release, DEV};
 use subimago_store::{Layers, INITRAMFS};
+use std::time::Instant;
+use subimago_term::format::{count, rate, size};
+use subimago_term::style::{fancy, Stream};
+use subimago_term::progress::{self, Status};
+use subimago_term::report::result;
+use crate::SAY;
 
 pub const TOKEN: &str = "SUBIMAGO_PUSH_TOKEN";
 /// Of one request, in bytes. A larger file goes alone.
@@ -139,13 +143,13 @@ fn release(declared: Declared, layers: &Layers, state: &Path, dev: bool) -> Resu
     Ok((r, files))
 }
 
-/// Send what the remote lacks. Returns how many bytes that were.
-fn send(remote: &Remote, all: &HashMap<Digest, u64>, contents: &Contents) -> Result<u64, String> {
+/// Send what the remote lacks. Returns how many files that were, and how many bytes.
+fn send(remote: &Remote, all: &HashMap<Digest, u64>, contents: &Contents) -> Result<(usize, u64), String> {
     let list: String = all.keys().map(|d| hex(d) + "\n").collect();
     let lacking = remote.ask("POST", "have", list.as_bytes())?;
     let lacking = lacking.lines().map(|l| parse_hex(l).filter(|d| all.contains_key(d))).collect::<Option<Vec<_>>>().ok_or(format!("{} did not answer as a subimago-server does", remote.url))?;
     let total: u64 = lacking.iter().map(|d| all[d]).sum();
-    eprintln!("subimago: sending {} of {} files, {}", lacking.len(), all.len(), super::size(total));
+    SAY.info(&format!("sending {} of {} files, {}", lacking.len(), all.len(), size(total)));
     let groups = batches(&lacking, all);
     let (next, sent, failed) = (AtomicUsize::new(0), AtomicU64::new(0), AtomicBool::new(false));
     let worker = || -> Result<(), String> {
@@ -163,11 +167,8 @@ fn send(remote: &Remote, all: &HashMap<Digest, u64>, contents: &Contents) -> Res
         }
         Ok(())
     };
-    let progress = || {
-        let done = sent.load(Ordering::Relaxed);
-        format!("{} of {} sent, {}%", super::size(done), super::size(total), done * 100 / total.max(1))
-    };
-    showing(progress, || {
+    let status = || Status { what: "sending".into(), bytes: Some((sent.load(Ordering::Relaxed), Some(total))) };
+    progress::wait(status, || {
         std::thread::scope(|scope| {
             let worker = &worker;
             let failed = &failed;
@@ -175,7 +176,7 @@ fn send(remote: &Remote, all: &HashMap<Digest, u64>, contents: &Contents) -> Res
             workers.into_iter().try_for_each(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
         })
     })?;
-    Ok(total)
+    Ok((lacking.len(), total))
 }
 
 /// Split into what goes in one request each.
@@ -193,33 +194,6 @@ fn batches<'a>(files: &'a [Digest], sizes: &HashMap<Digest, u64>) -> Vec<&'a [Di
         out.push(&files[from..]);
     }
     out
-}
-
-/// Do `work`, and on a terminal keep a line that says how it goes and for how long, so that a wait does not look like a hang.
-fn showing<T>(status: impl Fn() -> String + Sync, work: impl FnOnce() -> T) -> T {
-    if !std::io::stderr().is_terminal() {
-        return work();
-    }
-    let (done, began) = (mpsc::channel::<()>(), Instant::now());
-    std::thread::scope(|scope| {
-        let (stop, stopped, status) = (done.0, done.1, &status);
-        scope.spawn(move || {
-            let draw = || eprint!("\r\x1b[Ksubimago: {} ({} s)", status(), began.elapsed().as_secs());
-            // Nothing for what is over at once.
-            let mut drawn = false;
-            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(500)) {
-                draw();
-                drawn = true;
-            }
-            if drawn {
-                draw();
-                eprintln!();
-            }
-        });
-        let out = work();
-        drop(stop);
-        out
-    })
 }
 
 /// Push the releases called `wanted`, or all of them. Says on standard output what was done.
@@ -241,17 +215,17 @@ pub fn push(config: &Config, layers: &Layers, state: &Path, wanted: &[String], d
     let releases = declared.into_iter().map(|d| release(d, layers, state, dev)).collect::<Result<Vec<_>, _>>()?;
     let remote = Remote::new(&address)?;
     if address.starts_with("http://") && !is_here(&address) {
-        eprintln!("subimago: {address} has no HTTPS: whoever can listen in on the way there gets the token");
+        SAY.warn(&format!("{address} has no HTTPS: whoever can listen in on the way there gets the token"));
     }
     let (count, mut failed) = (releases.len(), Vec::new());
     for (release, files) in releases {
         let name = release.name.clone();
         match push_one(&remote, layers, release, files, dev) {
-            Ok(done) => println!("{done}"),
+            Ok(done) => result(&done),
             Err(e) if count == 1 => return Err(e),
             // They do not depend on each other.
             Err(e) => {
-                eprintln!("subimago: {name}: {e}");
+                SAY.error(&format!("{name}: {e}"));
                 failed.push(name);
             }
         }
@@ -264,16 +238,26 @@ fn push_one(remote: &Remote, layers: &Layers, release: Release, files: HashMap<D
     let (called, address) = (format!("{}@{}", release.name, release.version), &remote.url);
     let all = release.blobs(&layers.store)?;
     let text = release.encode()?;
-    eprintln!("subimago: {called} to {address}");
+    SAY.step(&format!("{called} to {address}"));
     let (path, contents) = (format!("releases/{}/{}", release.name, release.version), Contents { store: layers.store.0.clone(), files });
-    let mut sent = 0;
+    let (mut sent, mut files_sent, began) = (0, 0, Instant::now());
     // The release goes first too: if the remote does not want it, nothing need be sent. Then again for what it found damaged.
     for _ in 0..3 {
-        let answer = showing(|| "server is checking".into(), || remote.send("PUT", &path, text.as_bytes()))?;
+        let answer = progress::wait(|| Status::of("server is checking"), || remote.send("PUT", &path, text.as_bytes()))?;
         match answer {
             (200, reply) if reply.starts_with("it was there") && sent == 0 => return Ok(format!("{called} is at {address} already, just as it is here")),
-            (200, _) => return Ok(format!("pushed {called} to {address}, {} sent{}", super::size(sent), if dev { ". An app gets it only if it asks for @dev" } else { "" })),
-            (LACKING, _) => sent += send(remote, &all, &contents)?,
+            (200, _) => {
+                if fancy(Stream::Err) {
+                    let (took, whole) = (began.elapsed(), all.values().sum::<u64>());
+                    let speed = if sent > 0 { format!(", {}", rate(sent, took)) } else { String::new() };
+                    SAY.info(&format!("{} in the release, {}: {} of them sent, in {:.1}s{speed}", count(all.len(), "file"), size(whole), files_sent, took.as_secs_f64()));
+                }
+                return Ok(format!("pushed {called} to {address}, {} sent{}", size(sent), if dev { ". An app gets it only if it asks for @dev" } else { "" }));
+            }
+            (LACKING, _) => {
+                let (files, bytes) = send(remote, &all, &contents)?;
+                (files_sent, sent) = (files_sent + files, sent + bytes);
+            }
             (status, reply) => return Err(remote.refused(status, &reply)),
         }
     }
