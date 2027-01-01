@@ -215,10 +215,16 @@ T etc/app.conf 600 0 0 0 26 <digest>:26      a file whose text has {{subimago:AP
 
 - **In the page** the values are called *secrets*. Fields for them appear above the boot button when the chosen
   release asks for any. A typed value stays in the page's memory unless it is saved. A saved one (*Save* next to
-  the field, or the *Secrets* view) is kept in this browser's IndexedDB and fills in by name for every release that
-  asks for it; a typed value goes before it. None of them is in localStorage or in any request.
+  the field, or the *Secrets* view, which also lists and deletes them) is kept in this browser's IndexedDB; a typed
+  value goes before it. None of them is in localStorage or in any request.
+  - A value belongs to one release of one server: the server's address and the release's name, not its version, so
+    an upgrade keeps it. Another release that asks for the same name, or the same release name on another server,
+    does not get it, typed or saved. Whoever can push to that name on that server can publish a version that reads it.
+  - Values saved by an earlier version of the page are by name only. No release gets one until the user presses
+    *Use the one saved by name* next to its field, which saves it for that release.
+  - In the SDK: `savedSecrets(release)` is what a release may be given, `savedSecrets()` lists all of them,
+    and `saveSecret(name, value, release)` and `deleteSecret(name, release)` take the release they are for.
   - They are not encrypted: whoever can use the browser profile, or run a script on the page's origin, can read them.
-  - Any release can ask for any name. The boot bar names what it is about to get.
 - A commit happens as the machine goes away, so a refused one loses the session.
 
 - **In a recipe**, `TEMPLATE src /dest` lines come last. The files are checked before the machine boots and go

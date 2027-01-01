@@ -7,7 +7,8 @@ import { sha256hex, parseManifest } from './layers.js';
 import { batches, each, getBlobs } from './transfer.js';
 
 // blobs: digest -> bytes. releases: digest -> { digest, name, version, refs: [[digest, len]], complete }, where refs are all it is made
-// of. secrets: name -> { name, value: string | Uint8Array }.
+// of. secrets: name -> { name: a key, secret, release: { server, name }, value: string | Uint8Array }. Rows saved before secrets
+// belonged to a release are { name, value }: their key is the secret's name.
 const STORES = { blobs: undefined, releases: 'digest', secrets: 'name' };
 const VERSION = 2; // 1 kept layers
 
@@ -123,16 +124,30 @@ export const dropReleases = (which) => drop((r) => !which || which.some((w) => w
 
 export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/; // as in a {{subimago:NAME}} placeholder
 
-/** Map(name -> value), sorted by name. */
-export const savedSecrets = async () => new Map((await readAll('secrets')).map((s) => [s.name, s.value]));
+// A saved secret belongs to one release of one server, whatever its version: another release that asks for the same name does not
+// get it. `release`: one from remote.release(), or the `release` of a saved secret. Only its server and name count.
+const secretKey = (name, release) => (release ? JSON.stringify([release.server, release.name, name]) : name);
 
-export async function saveSecret(name, value) {
-  if (!SECRET_NAME.test(name)) throw new Error('a name is letters, digits and _, and does not start with a digit');
-  if (!value?.length) throw new Error(`${name} has no value`);
-  await transact(['secrets'], 'readwrite', (tx) => { tx.objectStore('secrets').put({ name, value }); });
+/**
+ * What `release` may be given: Map(name -> value), sorted by name. Without a release, all that is saved: [{ name, value, release }],
+ * where `release` is { server, name }, or null for one saved by name only, which belongs to none and is for the user to assign.
+ */
+export async function savedSecrets(release) {
+  const all = (await readAll('secrets')).map((s) => ({ name: s.secret ?? s.name, value: s.value, release: s.release ?? null }));
+  if (!release) return all;
+  return new Map(all.filter((s) => s.release?.server === release.server && s.release.name === release.name).map((s) => [s.name, s.value]));
 }
 
-export const deleteSecret = (name) => transact(['secrets'], 'readwrite', (tx) => { tx.objectStore('secrets').delete(name); });
+export async function saveSecret(name, value, release) {
+  if (!SECRET_NAME.test(name)) throw new Error('a name is letters, digits and _, and does not start with a digit');
+  if (!value?.length) throw new Error(`${name} has no value`);
+  if (!release?.server || !release.name) throw new Error(`say which release ${name} is for`);
+  const row = { name: secretKey(name, release), secret: name, release: { server: release.server, name: release.name }, value };
+  await transact(['secrets'], 'readwrite', (tx) => { tx.objectStore('secrets').put(row); });
+}
+
+/** Without a release: the one saved by name only. */
+export const deleteSecret = (name, release) => transact(['secrets'], 'readwrite', (tx) => { tx.objectStore('secrets').delete(secretKey(name, release)); });
 
 /** The value in a file the user picked. */
 export async function secretFromFile(file) {

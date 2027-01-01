@@ -45,7 +45,7 @@ test('what a project pushes is what an app gets, and layers that were not releas
   assert.match((await good('push')).out, /already, just as it is here/);
 
   const release = await new Remote(server.url).release('acme/python');
-  assert.deepEqual({ ...release }, { name: 'acme/python', version: '0.1.0', secrets: ['API_KEY'], data: ['/home', '/srv'] });
+  assert.deepEqual({ ...release }, { name: 'acme/python', version: '0.1.0', secrets: ['API_KEY'], data: ['/home', '/srv'], server: `${server.url}/` });
   const got = await contents(release), text = (b) => new TextDecoder().decode(b);
   assert.deepEqual([got.kernel, got.initramfs, ...got.templates].map(text), ['this is Image', 'this is initramfs-9p.cpio.gz', 'key={{subimago:API_KEY}}\n']);
   assert.deepEqual([got.secrets, got.layers.length], [['API_KEY'], 1]);
