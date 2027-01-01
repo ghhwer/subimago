@@ -2,6 +2,7 @@
 // is in tests/relay-e2e.test.mjs; the command line's side is in tests/push.test.mjs. Needs `cargo build -p subimago-server`.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { makeRelease, pack, push, pushTo, putRelease, runServer, sha, startServer } from './start-server.mjs';
@@ -226,11 +227,39 @@ test('files come one at a time or many', async () => {
   for (const bad of ['', '{}', '[1]', '["x"]', `["${sha('one')}"`, `["../${sha('one')}"]`]) assert.equal((await get('blobs/get', { method: 'POST', body: bad })).status, 400, bad);
   assert.equal((await pushTo(server, 'POST', 'have', '../x')).status, 400);
 
-  // A reply is 16 MiB at most, but a file larger than that comes alone.
+  // A reply is 16 MiB at most. A larger file is left out, and what is after it is not; it comes on its own.
   const [a, b, big] = [7, 10, 20].map((n) => Buffer.alloc(n << 20, n));
   assert.equal((await pushTo(server, 'POST', 'blobs', pack([a, b, big]))).status, 200);
   const size = async (...f) => (await (await many(f.map(sha))).arrayBuffer()).byteLength;
-  assert.deepEqual([await size(a, b), await size(big, a), await size(a, big)], [(7 << 20) + 36, (20 << 20) + 36, (7 << 20) + 36]);
+  assert.deepEqual([await size(a, b), await size(big, a), await size(a, big)], [(7 << 20) + 36, (7 << 20) + 36, (7 << 20) + 36]);
+  assert.equal(await size(big), 0);
+  for (const method of ['GET', 'HEAD']) {
+    const whole = await get(`blob/${sha(big)}`, { method });
+    assert.deepEqual([whole.status, whole.headers.get('content-length'), (await whole.arrayBuffer()).byteLength], [200, String(20 << 20), method === 'GET' ? 20 << 20 : 0], method);
+  }
+});
+
+test('large files are read as they are sent, not kept whole in memory, and one that is deleted meanwhile arrives', async () => {
+  const own = await startServer();
+  const [one, many] = [32, 15].map((n) => Buffer.alloc(n << 20, n));
+  for (const b of [one, many]) writeFileSync(`${own.data}/blobs/${sha(b)}`, b); // not pushed: that would leave memory in use
+  const memory = () => Number(spawnSync('ps', ['-o', 'rss=', '-p', String(own.pid)], { encoding: 'utf8' }).stdout) / 1024;
+  try {
+    for (const [file, path, o, want] of [
+      [one, `blob/${sha(one)}`, {}, one],
+      [many, 'blobs/get', { method: 'POST', body: JSON.stringify([sha(many)]) }, pack([many])],
+    ]) {
+      const idle = memory();
+      assert.ok(idle > 0);
+      // Eight at once, and nobody reads yet.
+      const all = await Promise.all(Array.from({ length: 8 }, () => fetch(`${own.url}/${path}`, o)));
+      await new Promise((r) => setTimeout(r, 300));
+      const more = memory() - idle;
+      assert.ok(more < 48, `${path}: ${more.toFixed(0)} MiB more for 8 replies of ${file.length >> 20} MiB`);
+      rmSync(`${own.data}/blobs/${sha(file)}`);
+      for (const r of all) assert.ok(Buffer.from(await r.arrayBuffer()).equals(want));
+    }
+  } finally { await own.stop(); }
 });
 
 test('a page from anywhere may read the releases, also one that is isolated', async () => {
