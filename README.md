@@ -155,6 +155,9 @@ Without `state` they are in `.subimago`, next to the file. That folder has a `.g
 The kernel and the bases are downloaded when they are first used: by `run`, by `build` for the recipe's `FROM`, or by `push`. `subimago.lock` then has
 their versions and checksums, and only of those that the project uses. Put both files in git. After a clone the same ones are used, and `subimago sync`
 gets them all at once. They never change by themselves. `subimago sync --upgrade` goes to those that your version of Subimago was released with.
+Before one in the lock file is used, it is checked: the kernel and its initramfs are compared with the files in the archive that the lock file
+names, and a base by the digest of its layer. A command stops if they were changed, or built here: `subimago sync --force` puts the locked ones
+back. What you built yourself is used as it is where the lock file has no entry for it, and everything in a folder given with `--state`.
 To choose, write `alpine:3.25.1` instead of `alpine`, and `kernel = "6.12.122-1"` in `[project]`. All versions are in one [release on GitHub](https://github.com/ghhwer/subimago/releases/tag/kernel-and-bases).
 
 To try a build that is not public, put its downloads in a folder or on a web server, as they are at GitHub: a folder for the programs, such as `v0.1.0`,

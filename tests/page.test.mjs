@@ -185,15 +185,22 @@ test('a release with a key asks for it before boot, and gives it to the worker o
   await wait(() => $('params').hidden, 'not asked for');
 });
 
-test('a saved secret fills in by name, without being shown', async (t) => {
+test('a saved secret fills in for its release, without being shown', async (t) => {
   if (!ready || !storage) return t.skip('needs jsdom, fake-indexeddb and a built sdk/subimago.wasm');
   const Ev = picker.ownerDocument.defaultView.Event;
   const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
   const secrets = $('secrets'), q = (sel) => secrets.shadowRoot.querySelector(sel);
   await push(server, makeRelease({ name: 'acme/token', layers: [['P PAGE_TOKEN', 'T zz-token 600 0 0 0 {token={{subimago:PAGE_TOKEN}}}']], secrets: ['PAGE_TOKEN'] }));
 
+  click(button(picker.shadowRoot, 'Refresh'));
+  await wait(() => card('acme/token'), 'listed');
+  pick('acme/token@0.1.0');
+  const field = () => $('params').querySelector('[data-param=PAGE_TOKEN]');
+  await wait(field, 'the release asks for it');
+
   click($('tab-secrets'));
   assert.ok(active('view-secrets'));
+  await wait(() => /Add a secret for acme\/token/.test(secrets.shadowRoot.textContent), 'added for the chosen release');
   const add = (name, value) => { type(q('[data-field=name]'), name); type(q('[data-field=value]'), value); q('[data-field=name]').form.dispatchEvent(new Ev('submit', { cancelable: true })); };
   add('not a name', 'x');
   await wait(() => /not saved: a name is/.test($('status').textContent), () => $('status').textContent);
@@ -202,9 +209,7 @@ test('a saved secret fills in by name, without being shown', async (t) => {
   assert.ok(!secrets.shadowRoot.innerHTML.includes('saved-value'));
 
   click($('tab-machine'));
-  pick('acme/token@0.1.0');
-  const field = () => $('params').querySelector('[data-param=PAGE_TOKEN]');
-  await wait(field, 'the release asks for it');
+  await wait(() => field().placeholder === 'saved', 'filled in');
   assert.deepEqual([field().value, field().placeholder], ['', 'saved']);
   const boot = async () => {
     workers.length = 0;
@@ -231,6 +236,88 @@ test('a saved secret fills in by name, without being shown', async (t) => {
   workers.length = 0;
   click($('boot'));
   await wait(() => /enter a value for PAGE_TOKEN/.test($('status').textContent), () => $('status').textContent);
+  pick('acme/plain@0.2.0');
+  await selected('acme/plain', '0.2.0');
+});
+
+test('a secret is given to no other release, and one saved by name only when the user says so', async (t) => {
+  if (!ready || !storage) return t.skip('needs jsdom, fake-indexeddb and a built sdk/subimago.wasm');
+  const { Remote, savedSecrets, saveSecret, deleteSecret } = await import('../sdk/index.js');
+  const Ev = picker.ownerDocument.defaultView.Event;
+  const type = (el, text) => { el.value = text; el.dispatchEvent(new Ev('input')); };
+  const secrets = $('secrets'), q = (sel) => secrets.shadowRoot.querySelector(sel);
+  const field = () => $('params').querySelector('[data-param=SHARED_KEY]');
+  const asks = (name, version = '0.1.0') => push(server, makeRelease({ name, version, layers: [['P SHARED_KEY', 'T zz-key 600 0 0 0 {key={{subimago:SHARED_KEY}}}']], secrets: ['SHARED_KEY'] }));
+  const select = async (name, version = '0.1.0') => {
+    click(button(picker.shadowRoot, 'Refresh'));
+    await wait(() => card(name), name);
+    pick(`${name}@${version}`);
+    await selected(name, version);
+    await wait(() => field() && $('status') && secrets.shadowRoot.textContent.includes(`Add a secret for ${name}`), `the fields of ${name}`);
+  };
+  const boot = async () => {
+    workers.length = 0;
+    click($('boot'));
+    await wait(() => workers.length === 1, () => $('status').textContent, 30000);
+    const { params } = workers[0].sent[0].fs;
+    click($('stop'));
+    return params;
+  };
+  const refused = async () => {
+    workers.length = 0;
+    $('status').textContent = '';
+    click($('boot'));
+    await status(/enter a value for SHARED_KEY/);
+    assert.equal(workers.length, 0);
+  };
+
+  // As an earlier version of the page saved one.
+  const db = await new Promise((r) => { const o = indexedDB.open('subimago'); o.onsuccess = () => r(o.result); });
+  await new Promise((r) => { const tx = db.transaction('secrets', 'readwrite'); tx.objectStore('secrets').put({ name: 'SHARED_KEY', value: 'by-name' }); tx.oncomplete = r; });
+  db.close();
+
+  await asks('acme/trusted');
+  await asks('acme/other');
+  await select('acme/trusted');
+  assert.deepEqual([field().value, field().placeholder], ['', '']);
+  await refused();
+  click(button($('params'), 'Use the one saved by name'));
+  await wait(() => field().placeholder === 'saved', 'chosen');
+  assert.deepEqual(await boot(), { SHARED_KEY: 'by-name' });
+  type(field(), 'trusted-only');
+  click(button($('params'), 'Save'));
+  await wait(() => field().placeholder === 'saved' && !field().value, 'saved');
+
+  await select('acme/other');
+  assert.equal(field().placeholder, '');
+  await refused();
+  type(field(), 'typed-for-other');
+  await select('acme/trusted');
+  assert.equal(field().value, '', 'what was typed for one release is not given to another');
+  assert.deepEqual(await boot(), { SHARED_KEY: 'trusted-only' });
+
+  await asks('acme/trusted', '0.2.0');
+  await select('acme/trusted', '0.2.0');
+  assert.deepEqual(await boot(), { SHARED_KEY: 'trusted-only' }, 'an upgrade keeps it');
+
+  // The same name from another server.
+  const release = await new Remote(base).release('acme/trusted');
+  assert.deepEqual([...await savedSecrets(release)], [['SHARED_KEY', 'trusted-only']]);
+  assert.equal((await savedSecrets({ server: 'https://other.example/', name: 'acme/trusted' })).size, 0);
+  await assert.rejects(saveSecret('SHARED_KEY', 'v'), /which release/);
+
+  // Both are listed, and can be deleted.
+  click($('tab-secrets'));
+  await wait(() => q('[data-secret=SHARED_KEY][data-for="acme/trusted"]'), 'listed');
+  assert.match(secrets.shadowRoot.textContent, /Saved by name only/);
+  click(button(q('[data-secret=SHARED_KEY]:not([data-for])'), 'delete'));
+  await wait(() => !q('[data-secret=SHARED_KEY]:not([data-for])'), 'the one by name is forgotten');
+  click(button(q('[data-secret=SHARED_KEY][data-for="acme/trusted"]'), 'delete'));
+  await wait(() => !q('[data-secret=SHARED_KEY]'), 'forgotten');
+  assert.ok(!(await savedSecrets()).some((s) => s.name === 'SHARED_KEY'));
+  await deleteSecret('SHARED_KEY', release);
+  click($('tab-machine'));
+  workers.length = 0; // for the tests that follow
   pick('acme/plain@0.2.0');
   await selected('acme/plain', '0.2.0');
 });

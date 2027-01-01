@@ -1,5 +1,5 @@
 // Starts the real subimago-server for a test, in a folder of its own unless `--data` names one: { url (without a slash at the end),
-// data, token (for pushing), stop, said() }, or null if it is not built. Also makes releases to push to it, without the command line.
+// data, token (for pushing), pid, stop, said() }, or null if it is not built. Also makes releases to push to it, without the command line.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
@@ -31,7 +31,7 @@ export async function startServer(...args) {
     p.on('close', (code) => { tidy(); reject(new Error(`subimago-server ended with ${code}: ${err}`)); });
   });
   await new Promise((r) => setTimeout(r, 50)); // for what it said on the other pipe
-  return { url, data, token, said: () => err, stop: async () => { if (p.exitCode === null) { const ended = once(p, 'exit'); p.kill(); await ended; } tidy(); } };
+  return { url, data, token, pid: p.pid, said: () => err, stop: async () => { if (p.exitCode === null) { const ended = once(p, 'exit'); p.kill(); await ended; } tidy(); } };
 }
 
 const bytes = (x) => Buffer.from(x);

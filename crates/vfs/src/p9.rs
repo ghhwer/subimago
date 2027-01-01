@@ -8,6 +8,9 @@ use crate::tree::*;
 use std::collections::HashMap;
 
 pub const MAX_MSIZE: u32 = 256 * 1024;
+/// Fids the guest may have at a time: each is memory here, which the quotas do not count. Linux keeps one for every file it has cached,
+/// so this is well above the files there is room for (`Quota::max_inodes`).
+pub const MAX_FIDS: usize = 1 << 20;
 const NOFID: u32 = !0;
 const VERSION: &[u8] = b"9P2000.L";
 
@@ -149,11 +152,15 @@ impl P9Server {
         self.fids.get(&f).ok_or(EBADF)
     }
 
-    fn bind(&mut self, id: u32, f: Fid) {
+    fn bind(&mut self, id: u32, f: Fid) -> R<()> {
+        if self.fids.len() >= MAX_FIDS && !self.fids.contains_key(&id) {
+            return Err(ENFILE);
+        }
         self.vfs.retain(f.ino);
         if let Some(old) = self.fids.insert(id, f) {
             self.vfs.release(old.ino);
         }
+        Ok(())
     }
 
     fn clunk(&mut self, id: u32) -> R<()> {
@@ -232,7 +239,7 @@ impl P9Server {
                 let (fid, _afid, _uname, _aname) = (r.u32()?, r.u32()?, r.str()?, r.str()?);
                 let uid = r.u32().unwrap_or(0);
                 let uid = if uid == NOFID { 0 } else { uid };
-                self.bind(fid, Fid { ino: ROOT, link: None, open: None, uid });
+                self.bind(fid, Fid { ino: ROOT, link: None, open: None, uid })?;
                 self.qid(&mut w, ROOT)?;
             }
             TFLUSH => {
@@ -267,7 +274,7 @@ impl P9Server {
                     }
                 }
                 if walked as usize == n {
-                    self.bind(newfid, Fid { ino: cur, link: if n == 0 { start_link(&self.fids, fid) } else { link }, open: None, uid });
+                    self.bind(newfid, Fid { ino: cur, link: if n == 0 { start_link(&self.fids, fid) } else { link }, open: None, uid })?;
                 }
                 w.u16(walked);
                 w.0.extend(qids.0);
@@ -304,7 +311,7 @@ impl P9Server {
                 }
                 let (dir, uid) = (f.ino, f.uid);
                 let ino = self.vfs.create(dir, name, mode, uid, gid)?;
-                self.bind(fid, Fid { ino, link: Some((dir, name.to_vec())), open: Some(flags), uid });
+                self.bind(fid, Fid { ino, link: Some((dir, name.to_vec())), open: Some(flags), uid })?;
                 w.qid(NodeType::File, ino).u32(0);
             }
             TSYMLINK => {

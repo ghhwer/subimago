@@ -61,7 +61,7 @@ impl Client {
         c
     }
     fn call(&mut self, ty: u8, body: &[u8]) -> Reply {
-        self.tag += 1;
+        self.tag = self.tag.wrapping_add(1);
         let mut m = ((7 + body.len()) as u32).to_le_bytes().to_vec();
         m.push(ty);
         m.extend(self.tag.to_le_bytes());
@@ -347,4 +347,20 @@ fn lazy_requests_park_and_retry_with_the_same_bytes() {
 
 fn s_(x: &str) -> Vec<u8> {
     s(x)
+}
+
+#[test]
+fn fids_are_limited() {
+    let mut c = Client::new();
+    // The one of the root is there.
+    for fid in 1..MAX_FIDS as u32 {
+        c.walk(0, fid, &[]).ok();
+    }
+    let more = MAX_FIDS as u32;
+    assert_eq!(c.walk(0, more, &[]).errno(), ENFILE);
+    assert_eq!(c.walk(0, more, &["etc"]).errno(), ENFILE);
+    // Those there are still work, also where one takes the place of another, and a clunk makes room.
+    c.walk(1, 1, &["etc"]).ok();
+    c.call(TCLUNK, &u32s(&[2])).ok();
+    c.walk(0, more, &[]).ok();
 }

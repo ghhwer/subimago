@@ -72,6 +72,22 @@ client grants automatically after `onData` returns, unless `stream.autoGrant` is
 In the other direction the relay has no window: the client knows the server took the
 bytes when the exchange carrying them returns.
 
+## Limits of a session
+
+What one session can make the relay hold is bounded. The reference client does not run into the
+limits on exchanges, streams and lookups by itself, and the two on what is queued only slow it down:
+
+| | |
+|---|---|
+| exchanges at a time | 4. One more is refused with `429`, before its body is read; the reference client ends the session with `relay error 429` on every stream. It has at most two: one that sends, one long-poll. |
+| body of an exchange | 4 MiB, else `413` |
+| DATA on its way to targets | 16 MiB over all streams. Beyond that, the exchange carrying more returns only when targets have read some; datagrams are dropped. |
+| frames waiting for the client | about 1 MiB of DATA, 2 MiB with the other kinds. Beyond that, remotes are not read, and an exchange whose frames need an answer returns only when a long-poll has taken some. |
+| streams and UDP flows | 256. A closed one counts until its `CLOSE` or `ERROR` is queued. |
+| lookups, pings | 64 and 8, each until its answer is queued |
+
+So a client that sends frames has to keep a long-poll going while it waits for them to return.
+
 ## The gateway speaks it too
 
 The in-wasm gateway has no sockets. It emits these frames to its host and takes them
@@ -107,6 +123,10 @@ of bytes written.
 - A remote that finishes sending closes the whole stream: half-close works only from
   the client's side.
 - A remote that reads slowly delays every client->server exchange of its session.
+- With several MiB in flight in both directions a session can stall: window grants wait behind the
+  data being sent, which the remote does not read until its own output is taken.
+- The reference client puts everything that piled up into one request, so more than 4 MiB written
+  at once ends the session with `413`.
 - Every guest->remote write costs an HTTP round trip to the relay (no streaming
   request bodies; they need HTTP/2 and a Chromium-only `duplex: 'half'`).
   Writes issued while a send is in flight are coalesced into the next request.

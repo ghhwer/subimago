@@ -70,7 +70,7 @@ test('a remote gives a release by its name and version, and what it is made of i
   const remote = new Remote('https://server.example/v1'), url = 'https://server.example/v1/';
   const made = serve(url, { version: '1.2.0', secrets: [], data: ['/home'] });
   const r = await remote.release('acme/python');
-  assert.deepEqual({ ...r }, { name: 'acme/python', version: '1.2.0', secrets: [], data: ['/home'] }, 'no digests');
+  assert.deepEqual({ ...r }, { name: 'acme/python', version: '1.2.0', secrets: [], data: ['/home'], server: url }, 'no digests');
   assert.equal((await remote.release('acme/python@1.2.0')).version, '1.2.0');
   await assert.rejects(remote.release('acme/python@1.3.0'), { status: 404 });
   await assert.rejects(remote.releases(), { status: 404 });

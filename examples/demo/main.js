@@ -203,7 +203,14 @@ async function choose(which) {
   const got = which && await server.release(which);
   if (chosen !== which) return; // another was picked while this waited
   release = got;
+  // What was typed or saved is for one release of one server: another one does not get it.
+  if (got && scopeOf(got) !== secretsOf) {
+    secretsOf = scopeOf(got);
+    typed.clear();
+    saved = new Map();
+  }
   renderParams();
+  await loadSecrets();
 }
 
 app.addEventListener('release-use', async ({ detail: { which } }) => {
@@ -214,32 +221,41 @@ app.addEventListener('refresh-releases', () => loadReleases().catch((e) => setSt
 
 // ---- secrets: the values for the release's templates ----
 //
-// Typed ones stay in this page's memory; those the user saves are kept in this browser (local.js) and fill in by
-// name. Both go to the machine at boot, and never to the server.
+// Typed ones stay in this page's memory; those the user saves are kept in this browser (local.js) for the release of that server
+// they were saved for. Both go to the machine at boot, and never to the server.
 
 const typed = new Map(); // name -> string, or bytes from a file. Goes before a saved one
 let saved = new Map();   // the same, from this browser
+let unassigned = new Map(); // saved by name only: given to a release only when the user says so
+let secretsOf = '';      // the server and release name that `typed` and `saved` are of
 let asked = '';          // what is on screen, so that typing is not disturbed by a refresh
+const scopeOf = (r) => `${r.server} ${r.name}`;
 const neededParams = () => release?.secrets ?? [];
 const hasSecret = (name) => typed.has(name) || saved.has(name);
 const secrets = () => Object.fromEntries([...saved, ...typed]); // the machine gets only those its release asks for
 
 async function loadSecrets() {
-  saved = await savedSecrets();
-  secretsView.names = [...saved.keys()];
+  const of = release;
+  const all = await savedSecrets();
+  const mine = of ? await savedSecrets(of) : new Map();
+  if (of !== release) return; // another was picked while this waited
+  saved = mine;
+  unassigned = new Map(all.filter((s) => !s.release).map((s) => [s.name, s.value]));
+  secretsView.secrets = all.map(({ name, release }) => ({ name, release }));
+  secretsView.release = of;
   renderParams();
 }
 
-async function keepSecret(name, value) {
-  await saveSecret(name, value);
-  typed.delete(name); // the saved one is the same, or newer
+async function keepSecret(name, value, of) {
+  await saveSecret(name, value, of);
+  if (scopeOf(of) === secretsOf) typed.delete(name); // the saved one is the same, or newer
   asked = '';         // so that the field shows it, also when it replaced another
   await loadSecrets();
 }
 
 function renderParams() {
-  const names = neededParams();
-  const now = names.map((n) => `${n} ${saved.has(n)}`).join();
+  const names = neededParams(), of = release;
+  const now = `${secretsOf} ${names.map((n) => `${n} ${saved.has(n)} ${unassigned.has(n)}`).join()}`;
   if (now === asked) return;
   asked = now;
   $('params').hidden = !names.length;
@@ -250,35 +266,42 @@ function renderParams() {
     const input = el('input', { type: 'password', autocomplete: 'off', value: typeof v === 'string' ? v : '', placeholder: v && typeof v !== 'string' ? 'from a file' : unset });
     input.dataset.param = name;
     if (unset) input.title = `the ${name} saved under Secrets is used; type here to use another value this time`;
-    const save = el('button', { type: 'button', className: 'secondary', textContent: 'Save', disabled: !v, title: `keep this value in this browser, for every release that asks for ${name}` });
-    save.onclick = () => keepSecret(name, typed.get(name)).then(() => setStatus(`saved ${name} in this browser`), (e) => setStatus(`could not save ${name}: ${e.message}`, true));
+    const keep = (value) => keepSecret(name, value, of).then(() => setStatus(`saved ${name} in this browser for ${of.name}`), (e) => setStatus(`could not save ${name}: ${e.message}`, true));
+    const save = el('button', { type: 'button', className: 'secondary', textContent: 'Save', disabled: !v, title: `keep this value in this browser, for ${of.name} from this server` });
+    save.onclick = () => keep(typed.get(name));
+    let reuse = '';
+    if (!saved.has(name) && unassigned.has(name)) {
+      reuse = el('button', { type: 'button', className: 'secondary', textContent: 'Use the one saved by name', title: `give the ${name} saved before to ${of.name}, and keep it for this release` });
+      reuse.onclick = () => keep(unassigned.get(name));
+    }
     input.oninput = () => { if (input.value) typed.set(name, input.value); else typed.delete(name); input.placeholder = unset; save.disabled = !input.value; };
     const file = el('input', { type: 'file', title: `read ${name} from a file (for keys of several lines)` });
     file.onchange = async () => {
       if (!file.files[0]) return;
-      const bytes = await secretFromFile(file.files[0]);
+      const scope = secretsOf, bytes = await secretFromFile(file.files[0]);
+      if (scope !== secretsOf) return; // another release was picked while it was read
       if (!bytes.length) return setStatus(`the file for ${name} is empty`, true);
       typed.set(name, bytes);
       input.value = '';
       input.placeholder = `from ${file.files[0].name}`;
       save.disabled = false;
     };
-    return el('label', {}, name, input, file, save);
+    return el('label', {}, name, input, file, save, reuse);
   }));
 }
 
-app.addEventListener('secret-save', async ({ detail: { name, value } }) => {
+app.addEventListener('secret-save', async ({ detail: { name, value, release: of } }) => {
   try {
-    await keepSecret(name, typeof value === 'string' ? value : await secretFromFile(value));
-    secretsView.notice = { kind: 'info', text: `Saved ${name}.` };
+    await keepSecret(name, typeof value === 'string' ? value : await secretFromFile(value), of);
+    secretsView.notice = { kind: 'info', text: `Saved ${name} for ${of.name}.` };
   } catch (e) {
     setStatus(`not saved: ${e.message}`, true); // a notice would redraw the form and lose what was typed
   }
 });
-app.addEventListener('secret-delete', async ({ detail: { name } }) => {
-  if (!confirm(`Delete the secret ${name} from this browser?`)) return;
+app.addEventListener('secret-delete', async ({ detail: { name, release: of } }) => {
+  if (!confirm(`Delete the secret ${name}${of ? ` of ${of.name}` : ''} from this browser?`)) return;
   try {
-    await deleteSecret(name);
+    await deleteSecret(name, of);
     secretsView.notice = null;
     await loadSecrets();
   } catch (e) {
