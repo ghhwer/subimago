@@ -120,7 +120,7 @@ fn main() {
     let (mut base, mut layers, mut commit) = (None::<String>, Vec::<String>::new(), false);
     let mut params = Params::default();
     let (mut networked, mut policy, mut allow_udp) = (false, Policy::default(), true);
-    let (mut cores, mut quantum, mut processes) = (None::<usize>, MachineConfig::default().quantum, false);
+    let mut cores = 1;
     let mut quota = Quota::default();
     let mut cmdline = "console=ttyS0 panic=-1 rdinit=/init".to_string();
     while let Some(a) = args.next() {
@@ -132,10 +132,7 @@ fn main() {
             "--bare" => bare = Some(val()),
             "--mem" => mem = val().parse().unwrap_or_else(|_| die("bad --mem")),
             "--disk" => quota = Quota::with_space(val().parse().unwrap_or_else(|_| die("bad --disk"))),
-            "--cores" => cores = Some(val().parse().unwrap_or_else(|_| die("bad --cores"))),
-            "--processes" if cfg!(target_os = "linux") => processes = true,
-            "--processes" => die("--processes needs Linux"),
-            "--quantum" => quantum = val().parse().unwrap_or_else(|_| die("bad --quantum")),
+            "--cores" => cores = val().parse().unwrap_or_else(|_| die("bad --cores")),
             "--until" => until = Some(val()),
             "--fast-forward" => fast_forward = true,
             "--stats" => stats = true,
@@ -175,7 +172,7 @@ fn main() {
     }
     let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
 
-    let mut m = Machine::new(MachineConfig { ram_mib: mem, firmware: bare.is_none(), fast_forward: fast_forward && !processes, cores: cores.unwrap_or(if processes { std::thread::available_parallelism().map_or(2, |n| n.get().min(4)) } else { 1 }), quantum, processes, ..Default::default() });
+    let mut m = Machine::new(MachineConfig { ram_mib: mem, firmware: bare.is_none(), fast_forward, cores, ..Default::default() });
     if let [base, layers @ ..] = &stack[..] {
         let store = Rc::new(DirStore(state.store()));
         let fs = Vfs::mount_with(store, base, layers, params, quota, Limits::default()).unwrap_or_else(|e| die(&format!("mount: {e}")));

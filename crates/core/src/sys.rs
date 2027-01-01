@@ -3,7 +3,7 @@
 use crate::bus::{Bus, Gic};
 use crate::cpu::{Cpu, Exc, Core, R};
 use crate::mem::Acc;
-use crate::op::{Op, K};
+use crate::op::Op;
 
 /// System registers with storage. `sp_el0`, `tpidr_el0` and `tpidr_el1` are read by compiled code.
 #[derive(Clone, Default)]
@@ -458,11 +458,5 @@ impl<B: Bus> Cpu<B> {
             _ => return Err(Exc::undefined()),
         }
         Ok(())
-    }
-
-    /// Whether `o`, a `Sys` op, is one that compiled code runs itself.
-    #[allow(dead_code)]
-    pub(crate) fn is_mrs(o: &Op) -> bool {
-        o.kind == K::Sys && o.inst >> 21 & 1 != 0
     }
 }

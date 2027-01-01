@@ -1,5 +1,5 @@
 // Commands, terminals and files in a real guest, through what the page uses (sdk/guest.js) and without its Worker.
-// Needs `make linux layer` and the wasm module. WASM_TARGET, CORES as in the other tests.
+// Needs `make linux layer` and the wasm module. WASM_TARGET as in the other tests.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
@@ -14,8 +14,8 @@ const missing = [wasm, `${linux}Image`, `${linux}initramfs-9p.cpio.gz`, `${linux
 const dec = new TextDecoder();
 
 /** A machine that runs by itself, as in sdk/worker.js. */
-async function boot({ cores = Number(process.env.CORES ?? 1), kernel = 'Image' } = {}) {
-  const sm = (await Subimago.load(readFileSync(wasm))).create({ ramMib: 256, fastForward: false, cores });
+async function boot({ kernel = 'Image' } = {}) {
+  const sm = (await Subimago.load(readFileSync(wasm))).create({ ramMib: 256, fastForward: false });
   sm.enableJit();
   const digest = readFileSync(`${linux}store/names/alpine.digest`, 'utf8').trim();
   sm.putBlob(readFileSync(`${linux}store/${digest}`));

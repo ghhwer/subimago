@@ -92,10 +92,6 @@ const USER: u32 = 0x80;
 const COND: u32 = 0x100;
 
 impl<B: Bus> Cpu<B> {
-    pub fn jit_enabled(&self) -> bool {
-        self.jit.enabled
-    }
-
     /// Turn the JIT on (wasm builds; elsewhere this does nothing). `base` is the first
     /// function-table slot the host reserved for compiled code, of `jit_slots()`.
     pub fn jit_enable(&mut self, base: usize) {
@@ -441,7 +437,6 @@ fn name(out: &mut Vec<u8>, s: &str) {
 }
 
 /// Opcodes.
-#[allow(dead_code)]
 pub(crate) mod w {
     pub const BLOCK: u8 = 0x02;
     pub const LOOP: u8 = 0x03;
@@ -474,8 +469,6 @@ pub(crate) mod w {
     pub const I64_STORE32: u8 = 0x3e;
     pub const I32_CONST: u8 = 0x41;
     pub const I64_CONST: u8 = 0x42;
-    pub const F32_CONST: u8 = 0x43;
-    pub const F64_CONST: u8 = 0x44;
     pub const I32_EQZ: u8 = 0x45;
     pub const I32_EQ: u8 = 0x46;
     pub const I32_NE: u8 = 0x47;
@@ -489,7 +482,6 @@ pub(crate) mod w {
     pub const I64_LT_U: u8 = 0x54;
     pub const I64_GT_S: u8 = 0x55;
     pub const I64_GT_U: u8 = 0x56;
-    pub const I64_LE_U: u8 = 0x58;
     pub const I64_GE_S: u8 = 0x59;
     pub const I64_GE_U: u8 = 0x5a;
     pub const F32_NE: u8 = 0x5c;
@@ -501,8 +493,6 @@ pub(crate) mod w {
     pub const F64_GE: u8 = 0x66;
     pub const I32_ADD: u8 = 0x6a;
     pub const I32_SUB: u8 = 0x6b;
-    pub const I32_MUL: u8 = 0x6c;
-    pub const I32_DIV_S: u8 = 0x6d;
     pub const I32_DIV_U: u8 = 0x6e;
     pub const I32_AND: u8 = 0x71;
     pub const I32_OR: u8 = 0x72;
@@ -525,28 +515,18 @@ pub(crate) mod w {
     pub const I64_SHR_S: u8 = 0x87;
     pub const I64_SHR_U: u8 = 0x88;
     pub const I64_ROTR: u8 = 0x8a;
-    pub const F32_ABS: u8 = 0x8b;
     pub const F32_NEG: u8 = 0x8c;
     pub const F32_CEIL: u8 = 0x8d;
     pub const F32_FLOOR: u8 = 0x8e;
     pub const F32_TRUNC: u8 = 0x8f;
     pub const F32_NEAREST: u8 = 0x90;
     pub const F32_SQRT: u8 = 0x91;
-    pub const F32_ADD: u8 = 0x92;
-    pub const F32_SUB: u8 = 0x93;
-    pub const F32_MUL: u8 = 0x94;
-    pub const F32_DIV: u8 = 0x95;
-    pub const F64_ABS: u8 = 0x99;
     pub const F64_NEG: u8 = 0x9a;
     pub const F64_CEIL: u8 = 0x9b;
     pub const F64_FLOOR: u8 = 0x9c;
     pub const F64_TRUNC: u8 = 0x9d;
     pub const F64_NEAREST: u8 = 0x9e;
     pub const F64_SQRT: u8 = 0x9f;
-    pub const F64_ADD: u8 = 0xa0;
-    pub const F64_SUB: u8 = 0xa1;
-    pub const F64_MUL: u8 = 0xa2;
-    pub const F64_DIV: u8 = 0xa3;
     pub const I32_WRAP: u8 = 0xa7;
     pub const EXT32_S: u8 = 0xac; // i64.extend_i32_s
     pub const EXT32_U: u8 = 0xad; // i64.extend_i32_u
@@ -554,7 +534,6 @@ pub(crate) mod w {
     pub const F32_FROM_I64_U: u8 = 0xb5;
     pub const F32_DEMOTE: u8 = 0xb6;
     pub const F64_FROM_I32_S: u8 = 0xb7;
-    pub const F64_FROM_I32_U: u8 = 0xb8;
     pub const F64_FROM_I64_S: u8 = 0xb9;
     pub const F64_FROM_I64_U: u8 = 0xba;
     pub const F64_PROMOTE: u8 = 0xbb;
@@ -2923,7 +2902,8 @@ fn module(t: &Target, base: usize, regions: &[(u32, u64, Vec<u8>)]) -> Vec<u8> {
     let wide = if t.mem64 { 4 } else { 0 };
     if t.shared {
         import(&mut im, "memory", &[0x02, wide | 3, 1]);
-        uleb(&mut im, 65536);
+        // No less than the maximum of the memory it is given (sdk/cores.js): 4 GiB, or 16 GiB with 64-bit addresses.
+        uleb(&mut im, if t.mem64 { 262144 } else { 65536 });
     } else {
         import(&mut im, "memory", &[0x02, wide, 1]);
     }

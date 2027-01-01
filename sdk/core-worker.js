@@ -7,9 +7,11 @@ onmessage = async ({ data: { module, memory, h, stack, tls, jit } }) => {
   x.__wasm_init_tls(tls);
   if (x.sm_mt_core_new(BigInt(h)) !== 0n) throw new Error('there is no machine to join');
   const table = x.__indirect_function_table;
+  // The 64-bit build has a 64-bit table: its indices are BigInt.
+  const ix = typeof table.length === 'bigint' ? BigInt : Number;
   let base = 0;
   if (jit) {
-    base = table.grow(Number(x.sm_jit_slots()));
+    base = Number(table.grow(ix(x.sm_jit_slots())));
     x.sm_mt_jit_enable(BigInt(base), TAIL_CALLS ? 1n : 0n);
   }
   const env = { env: { memory, ld: x.sm_jit_ld, st: x.sm_jit_st, fp: x.sm_jit_fp, step: x.sm_jit_step, lookup: x.sm_jit_lookup, table } };
@@ -26,7 +28,7 @@ onmessage = async ({ data: { module, memory, h, stack, tls, jit } }) => {
     const dv = new DataView(box.buffer);
     for (let o = 0; o < n; ) {
       const idx = dv.getUint32(o, true), len = dv.getUint32(o + 4, true);
-      table.set(base + idx, new WebAssembly.Instance(new WebAssembly.Module(box.subarray(o + 8, o + 8 + len)), env).exports.f);
+      table.set(ix(base + idx), new WebAssembly.Instance(new WebAssembly.Module(box.subarray(o + 8, o + 8 + len)), env).exports.f);
       total.installed++;
       total.bytes += len;
       o += 8 + len;

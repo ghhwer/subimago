@@ -33,15 +33,14 @@ export class Machine {
    * @param {boolean} [o.loadAhead] download the release's files in the background, not only as they are needed
    * @param {boolean} [o.jit]
    * @param {boolean} [o.wide] see pickBuild()
-   * @param {boolean} [o.threads] see pickBuild()
    */
-  static async boot({ release, cmdline = CMDLINE, memoryMib = 256, spaceMib = 0, cores = 1, secrets = {}, network = false, loadAhead = true, jit = true, wide = false, threads = true }) {
-    const [{ wasm, ...build }, { url, kernel, initramfs, layers, manifests, chunks, templates, secrets: needed }] = await Promise.all([pickBuild({ memoryMib, cores, wide, threads }), contents(release)]);
+  static async boot({ release, cmdline = CMDLINE, memoryMib = 256, spaceMib = 0, cores = 1, secrets = {}, network = false, loadAhead = true, jit = true, wide = false }) {
+    const [{ wasm, ...build }, { url, kernel, initramfs, layers, manifests, chunks, templates, secrets: needed }] = await Promise.all([pickBuild({ memoryMib, cores, wide }), contents(release)]);
     const lacking = needed.filter((n) => !secrets[n]?.length);
     if (lacking.length) throw new Error(`${release.name} needs a value for ${lacking.join(', ')}`);
     const net = network ? { relayUrl: absolute(network.url ?? `${url}relay`), token: network.token, allowPrivate: !!network.allowPrivate } : null;
     const machine = new Machine({
-      type: 'start', wasm, threads: build.threads, kernel, initrd: initramfs, net, ramMib: memoryMib, cores, nojit: !jit,
+      type: 'start', wasm, threads: build.threads, wide: build.wide, kernel, initrd: initramfs, net, ramMib: memoryMib, cores, nojit: !jit,
       // The guest has no calendar of its own; certificates need a plausible date.
       cmdline: `${cmdline} subimago.epoch=${Math.floor(Date.now() / 1000)}`,
       fs: {
@@ -52,7 +51,7 @@ export class Machine {
         serverUrl: absolute(url || './'),
       },
     }, [wasm]);
-    /** Which build it runs on: { file, why, threads }, see pickBuild(). */
+    /** Which build it runs on: { file, why, threads, wide }, see pickBuild(). */
     machine.build = build;
     /** What it was booted from: { name, version, bytes }. */
     machine.release = { name: release.name, version: release.version, bytes: chunks.reduce((n, c) => n + c.len, 0) };
@@ -72,7 +71,7 @@ export class Machine {
   /**
    * Call `listener(message)` for every message of this type; returns a function that ends it.
    * - output { data }: bytes from the console
-   * - features { bits, ramMib, jit, jitWhy, cores, threads }: what it runs on, once
+   * - features { bits, ramMib, jit, jitWhy, cores }: what it runs on, once
    * - status { state, instret, ms, fetchedBytes, jit }
    * - telemetry: figures, while watch(true)
    * - changes { changes }: what changes() returns, too

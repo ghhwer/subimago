@@ -48,6 +48,8 @@
   nav#tabs button { background: none; color: var(--dim); border-radius: 0; border-bottom: 2px solid transparent; }
   nav#tabs button[aria-selected=true] { color: var(--fg); border-bottom-color: var(--accent); }
   #bootbar { border-top: 1px solid var(--line); background: var(--panel); padding: .6rem 1rem; display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; }
+  #coreswarning { margin: 0; padding: .5rem 1rem; border-bottom: 1px solid var(--line); background: var(--panel); color: #d29922; }
+  #coreswarning[hidden] { display: none; }
   #params { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: .4rem 1rem; align-items: center; }
   #params[hidden] { display: none; }
   #params input[type=password] { width: 16rem; }
@@ -100,6 +102,7 @@
   </details>
   <span id="status">idle</span>
 </header>
+<p id="coreswarning" role="alert" hidden></p>
 <main>
   <div id="views">
     <div id="view-machine" class="view active">
@@ -112,8 +115,8 @@
             <details>
               <summary>Boot options: memory, cores, disk, network</summary>
               <div>
-                <label title="The guest's RAM. 2 GiB and more uses the 64-bit build, which is slower and runs one core at a time">memory <select id="ram"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option><option value="2048">2 GiB</option><option value="4096">4 GiB</option></select></label>
-                <label title="Several run at once, each on a core of this computer">cores <select id="cores"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
+                <label title="The guest's RAM. 2 GiB and more uses the 64-bit build, which is slower">memory <select id="ram"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option><option value="2048">2 GiB</option><option value="4096">4 GiB</option></select></label>
+                <label title="Each runs on a core of this computer">cores <select id="cores"><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
                 <label title="How much the machine can write before its disk is full. Kept in this tab's memory, and gone when the machine stops">writable disk <select id="disk"><option value="256">256 MiB</option><option value="512">512 MiB</option><option value="1024">1 GiB</option></select></label>
                 <label title="Files come from the server. Ahead: all of them, in the background, so programs do not wait for each one. As needed: only what is opened, which saves memory and traffic">load files <select id="load"><option value="ahead">ahead</option><option value="needed">as needed</option></select></label>
                 <label title="Through the server that has the releases. Off: the machine has no network card"><input id="network" type="checkbox"> network</label>

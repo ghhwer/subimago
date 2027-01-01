@@ -44,7 +44,7 @@ impl Clock {
     }
 
     /// Ticks since it was started, for short waits on the host.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     pub fn ticks(&self) -> u64 {
         self.host.ticks()
     }

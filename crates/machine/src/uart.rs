@@ -26,10 +26,6 @@ impl Uart {
         self.rx.extend(bytes);
     }
 
-    pub fn pop_rx(&mut self) -> Option<u8> {
-        self.rx.pop_front()
-    }
-
     /// Console output waiting for the host.
     pub fn has_output(&self) -> bool {
         !self.tx.is_empty()
@@ -37,11 +33,6 @@ impl Uart {
 
     pub fn take_tx(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.tx)
-    }
-
-    /// Console output that bypasses the register interface (a hypercall console).
-    pub fn write_tx(&mut self, b: u8) {
-        self.tx.push(b);
     }
 
     fn iir(&self) -> u8 {

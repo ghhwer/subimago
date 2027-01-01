@@ -82,14 +82,12 @@ pub struct Soc {
     pub vsock: Option<VirtioVsock>,
     /// Set when the guest writes the test finisher (bare-metal tests).
     pub exit: Option<i32>,
-    /// Invalidations one core broadcast, for the machine to pass on to the others (cores on one thread).
-    pub remote: Vec<[u64; 2]>,
 }
 
 impl Soc {
     /// `common`: RAM and the interrupt controller stay shared with processes forked later.
     pub fn new(ram_bytes: usize, cores: usize, common: bool) -> Self {
-        Self { ram: Ram::new(ram_bytes, common), gic: Seg::new(Gic::new(cores), common), uart: Uart::default(), virtio: None, net: None, vsock: None, exit: None, remote: Vec::new() }
+        Self { ram: Ram::new(ram_bytes, common), gic: Seg::new(Gic::new(cores), common), uart: Uart::default(), virtio: None, net: None, vsock: None, exit: None }
     }
 
     pub fn ram_end(&self) -> u64 {
@@ -227,8 +225,5 @@ impl Bus for Soc {
     }
     fn irq_line(&mut self, core: usize) -> bool {
         self.gic.signalled(core)
-    }
-    fn broadcast(&mut self, _core: usize, op: [u64; 2], _asid: Option<u16>) {
-        self.remote.push(op);
     }
 }

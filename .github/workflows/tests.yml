@@ -140,7 +140,7 @@ jobs:
       - name: Test
         run: |
           # The Rust tests that need these pass without them.
-          ls image/cache/baremetal/*.bin image/cache/linux/{Image,initramfs.cpio.gz} sdk/subimago{,64,-mt}.wasm
+          ls image/cache/baremetal/*.bin image/cache/linux/{Image,initramfs.cpio.gz} sdk/subimago{,64,-mt,-mt64}.wasm
           test "$(find image/cache/tests/bin -name "*.bin" | wc -l)" -gt 5000
           make test 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Nothing was skipped

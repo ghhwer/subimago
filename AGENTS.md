@@ -42,7 +42,7 @@ be built there too.
 | `make linux` | Linux boot, JIT lock-step, process and threaded wasm tests |
 | `make linux layer web` | guest networking test (`tests/net.test.mjs`) |
 | `make linux layer`, `rust-src`, the musl Rust target of this machine and Docker | installing (`make test-install`; the target and Docker on Linux only) |
-| `make linux layer` | layered filesystem tests, and commands, terminals and files in a real guest (`tests/guest.test.mjs`; `CORES=4` for several cores) |
+| `make linux layer` | layered filesystem tests, and commands, terminals and files in a real guest (`tests/guest.test.mjs`) |
 | `rustup target add aarch64-unknown-linux-musl` | building the guest's agent (`make layer`) |
 | `npm i --no-save jsdom fake-indexeddb` | page tests (`tests/page.test.mjs`) |
 | `rustup component add rust-src` | wasm64 and threaded wasm builds and tests |
@@ -62,7 +62,7 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
 - The JIT exists in wasm only, so native `cargo test` covers the interpreter; the Node tests cover the JIT.
 - Compiled code reads the processor's state, the TLB and the jump cache by memory offset. Those structures are `repr(C)` for
   that reason.
-- Natively, cores that run at once are processes, not threads: what they share must live in the shared mapping
+- Several cores run at the same time: natively processes (Linux, macOS), in wasm Workers, never threads or turns. What processes share must live in the shared mapping
   (`crates/machine/src/share.rs`).
 
 **Wasm and JavaScript**

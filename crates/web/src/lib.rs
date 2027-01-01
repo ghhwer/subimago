@@ -90,23 +90,25 @@ pub unsafe extern "C" fn sm_free(ptr: u64, len: u64) {
 /// reported via `sm_run` = 4.
 #[no_mangle]
 pub extern "C" fn sm_create(ram_mib: u64, firmware: u64, fast_forward: u64) -> i64 {
-    sm_create_smp(ram_mib, firmware, fast_forward, 1, 0)
+    sm_create_smp(ram_mib, firmware, fast_forward, 1)
 }
 
-/// Like `sm_create`, with `cores` cores (1 to 16) taking turns of `quantum` instructions
-/// (0: the default).
+/// Like `sm_create`, with `cores` cores (1 to 16). Several need a build with shared memory and a Worker each
+/// (`sm_mt_*`); the other builds refuse.
 #[no_mangle]
-pub extern "C" fn sm_create_smp(ram_mib: u64, firmware: u64, fast_forward: u64, cores: u64, quantum: u64) -> i64 {
+pub extern "C" fn sm_create_smp(ram_mib: u64, firmware: u64, fast_forward: u64, cores: u64) -> i64 {
     with(|st| {
         if ram_mib.checked_mul(1 << 20).and_then(|b| usize::try_from(b).ok()).is_none() {
             return fail(st, format!("{ram_mib} MiB of guest RAM does not fit this {}-bit build; use the 64-bit module", usize::BITS));
+        }
+        if cores > 1 && !cfg!(target_feature = "atomics") {
+            return fail(st, format!("{cores} cores need a module with shared memory"));
         }
         st.machine = Some(Machine::new(MachineConfig {
             ram_mib: ram_mib as usize,
             firmware: firmware != 0,
             fast_forward: fast_forward != 0,
             cores: cores.clamp(1, 16) as usize,
-            quantum: if quantum == 0 { MachineConfig::default().quantum } else { quantum },
             ..Default::default()
         }));
         st.out.clear();
@@ -674,21 +676,20 @@ pub extern "C" fn sm_ret_len() -> u64 {
     with(|st| st.ret.len() as u64)
 }
 
-/// Differential tests: one turn of `chunk` instructions for every core, or, with `exact` != 0, of just as many
-/// as the 16 u64 at `counts` say, in the interpreter. What each core ran goes to `counts` and the cores' states to
-/// the return buffer. Returns 0 while there is more to do.
+/// Differential tests, with one core: one turn of `chunk` instructions, or, with `exact` != 0, of just as many as the
+/// u64 at `count` says, in the interpreter. What it ran goes to `count` and the core's state to the return buffer.
+/// Returns 0 while there is more to do.
 /// # Safety
-/// `counts` must point at 16 u64s.
+/// `count` must point at a u64.
 #[no_mangle]
-pub unsafe extern "C" fn sm_round(chunk: u64, exact: u64, counts: u64) -> i64 {
+pub unsafe extern "C" fn sm_round(chunk: u64, exact: u64, count: u64) -> i64 {
     with(|st| {
         let Some(m) = st.machine.as_mut() else { return fail(st, "sm_create first") };
-        let counts = &mut *(counts as usize as *mut [u64; 16]);
-        let want = *counts;
-        let (stop, did) = m.round(chunk, (exact != 0).then_some(&want));
-        *counts = did;
+        let count = &mut *(count as usize as *mut u64);
+        let (stop, did) = m.round(chunk, (exact != 0).then_some(*count));
+        *count = did;
         st.out.extend(m.take_output());
-        st.ret = (0..m.cores()).flat_map(|h| m.core_state(h)).flat_map(|v| v.to_le_bytes()).collect();
+        st.ret = m.core_state().into_iter().flat_map(|v| v.to_le_bytes()).collect();
         (stop != Stop::Budget) as i64
     })
 }

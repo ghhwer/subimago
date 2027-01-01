@@ -59,7 +59,7 @@ pub(crate) mod f {
     pub const FCMP: u32 = 6;
 }
 
-/// One core's state. A machine that interleaves cores swaps these in and out of a [`Cpu`]; decoded
+/// One core's state. Swapped into a [`Cpu`] to hand a core over to another; decoded
 /// and compiled code is shared, as it is keyed by physical address.
 #[repr(C)] // compiled code reads and writes the leading fields by offset
 pub struct Core {
