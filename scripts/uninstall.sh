@@ -17,7 +17,7 @@ main() {
   [ -n "${HOME:-}" ] || fail "HOME is not set"
   bin="${SUBIMAGO_BIN:-$HOME/.local/bin}"
   found=
-  for file in "$bin/subimago" "$bin/subimago-server" "${XDG_CACHE_HOME:-$HOME/.cache}"/subimago/subimago-*.tar.gz; do
+  for file in "$bin/subimago" "$bin/subimago-server" "${XDG_CACHE_HOME:-$HOME/.cache}"/subimago/subimago-*.tar.gz "${XDG_CACHE_HOME:-$HOME/.cache}"/subimago/subimago-*.kernel; do
     [ -f "$file" ] || [ -L "$file" ] || continue
     rm -f "$file"
     echo "removed $file"

@@ -5,7 +5,9 @@
 //! Where one comes from need not be trusted if its checksum is known: from the lock file, or, for the versions this command line was
 //! released with, from when it was built. Any other goes by the `.sha256` next to it, once.
 //!
-//! What somebody built is theirs: a kernel or a base that was not downloaded is used as it is, and is not in the lock file.
+//! What somebody built is theirs: a kernel or a base that was not downloaded is used as it is, and is not in the lock file. One that is in the
+//! lock file is used only if it is what the lock file says: a base by the digest of its layer (what is in a layer is checked when it is read), the
+//! kernel by what its files are in the archive.
 //!
 //! `curl` and `tar` do the work, which every system we build for has.
 
@@ -33,6 +35,7 @@ const RELEASE: &str = "kernel-and-bases";
 const MARKS: &str = "pulled";
 /// What the mark says while the files are being replaced.
 const UNFINISHED: &str = "unfinished";
+const KERNEL_FILES: [&str; 2] = ["Image", INITRAMFS];
 
 fn at<T>(path: &Path, r: std::io::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("{}: {e}", path.display()))
@@ -116,6 +119,11 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 fn read_digest(file: &Path) -> Result<String, String> {
     let text = at(file, std::fs::read_to_string(file))?.trim().to_string();
     if parse_hex(&text).is_some() { Ok(text) } else { Err(format!("{}: not a digest", file.display())) }
+}
+
+/// `file` is in the place of `called`, which the project uses in this version, and is something else.
+fn changed(file: &Path, called: &str, version: &str) -> String {
+    format!("{} is not of the {called} {version} that the project uses: it was changed, or built here. `subimago sync --force` puts that one back. To use your own, give the folder with it as --state", file.display())
 }
 
 /// What `kernel-and-bases/manifest.toml` says of the kernel or a base: its version and, if that was published, the checksum of its archive.
@@ -206,16 +214,17 @@ impl<'a> Pull<'a> {
     }
 
     fn is_there(&self, i: &Part) -> bool {
-        if i.name == KERNEL { ["Image", INITRAMFS].iter().all(|f| self.state.join(f).is_file()) } else { self.digest(i).is_some() }
+        if i.name == KERNEL { KERNEL_FILES.iter().all(|f| self.state.join(f).is_file()) } else { self.digest(i).is_some() }
     }
 
     fn pull(&self, i: &Part) -> Result<bool, String> {
         let mut lock = self.lock()?;
         let (mark, there) = (std::fs::read_to_string(self.mark(i)).ok(), self.is_there(i));
-        if mark.is_none() && there && !self.force {
+        let known = lock.0.get(i.called);
+        if mark.is_none() && there && !self.force && known.is_none() {
             return Ok(false); // somebody built it
         }
-        let known = lock.0.get(i.called);
+        let locked = known;
         if let (Some(wanted), Some(l), false) = (&i.version, known, self.upgrade) {
             if *wanted != l.version {
                 return Err(format!("the project is to use the {} {wanted}, and {LOCK_FILE} has {}: `subimago sync --upgrade` changes that", i.name, l.version));
@@ -231,10 +240,23 @@ impl<'a> Pull<'a> {
             }
         }
         // What is there may be the right one. It was checked when it came, so its checksum will do if nothing else says one.
-        let (has_version, has_sum) = mark.as_deref().and_then(|m| m.trim().split_once(' ')).unwrap_or_default();
+        // Without a mark, that is what the lock file has, if the check below agrees.
+        let has = mark.as_deref().map_or_else(|| locked.filter(|_| there).map(|l| (l.version.as_str(), l.archive.as_str())), |m| m.trim().split_once(' '));
+        let (has_version, has_sum) = has.unwrap_or_default();
         let sum = known.map(|l| l.archive.clone()).or(own_sum);
         let same_layer = known.is_none_or(|l| l.digest.is_none() || l.digest == self.digest(i));
         let right = there && has_version == version && sum.as_ref().is_none_or(|s| s == has_sum) && same_layer;
+        // What runs is what the lock file names, or what was downloaded: nothing else passes for it.
+        if there && !self.force && self.project.is_some() {
+            if let (None, Some(l)) = (&mark, locked) {
+                if l.digest.is_some() && l.digest != self.digest(i) {
+                    return Err(changed(&self.name_file(i.called), i.called, &l.version));
+                }
+            }
+            if i.name == KERNEL && (mark.is_none() || right) {
+                self.check_kernel(has_version, has_sum)?;
+            }
+        }
         let sum = if right && !self.force { has_sum.to_string() } else { self.get(i, &version, sum, known.and_then(|l| l.digest.as_deref()))? };
         let new = Locked { version, archive: sum, digest: if i.name == KERNEL { None } else { self.digest(i) } };
         if let Some(dir) = self.project.filter(|_| lock.0.get(i.called) != Some(&new)) {
@@ -245,15 +267,55 @@ impl<'a> Pull<'a> {
         Ok(!right || self.force)
     }
 
-    /// Download the kernel or a base and put it in place. Returns the checksum of its archive.
-    fn get(&self, i: &Part, version: &str, sum: Option<String>, layer: Option<&str>) -> Result<String, String> {
+    /// Whether the kernel's files are those in the archive with the checksum `sum`.
+    fn check_kernel(&self, version: &str, sum: &str) -> Result<(), String> {
+        let unpacked = if KERNEL_FILES.iter().all(|f| self.kept_file(sum, f).is_some_and(|k| k.is_file())) {
+            None
+        } else {
+            let (temp, new, _) = self.unpack(KERNEL, version, Some(sum.into())).map_err(|e| format!("cannot check the kernel in {}: {e}", self.state.display()))?;
+            self.keep_kernel(&new, sum);
+            Some((temp, new))
+        };
+        let read = |file: &Path| at(file, std::fs::read(file));
+        for name in KERNEL_FILES {
+            let right = unpacked.as_ref().map(|(_, new)| new.join(name)).or_else(|| self.kept_file(sum, name)).expect("one or the other");
+            let file = self.state.join(name);
+            if read(&file)? != read(&right)? {
+                return Err(changed(&file, KERNEL, version));
+            }
+        }
+        Ok(())
+    }
+
+    /// A file of the kernel as the archive has it: next to the downloads, not in the state, which is what is checked.
+    fn kept_file(&self, sum: &str, name: &str) -> Option<PathBuf> {
+        Some(self.cache.as_ref()?.join(format!("subimago-{sum}-{name}.kernel")))
+    }
+
+    /// Keep the files in `new`, an unpacked archive, so that it is not unpacked for every command.
+    fn keep_kernel(&self, new: &Path, sum: &str) {
+        for name in KERNEL_FILES {
+            if let Some(Err(e)) = self.kept_file(sum, name).map(|kept| replace(&new.join(name), &kept)) {
+                SAY.warn(&format!("the next command will unpack the kernel again: {e}"));
+            }
+        }
+    }
+
+    /// The archive, unpacked in a folder of its own, and its checksum.
+    fn unpack(&self, name: &str, version: &str, sum: Option<String>) -> Result<(Temp, PathBuf, String), String> {
         prepare(self.state)?;
         let temp = Temp(self.state.join(format!(".pull-{}", std::process::id())));
         at(&temp.0, std::fs::create_dir(&temp.0))?;
-        let folder = format!("subimago-{}-{version}", i.name);
+        let folder = format!("subimago-{name}-{version}");
         let (archive, sum) = self.archive(&folder, sum, &temp.0)?;
         run("tar", &["-xzf".as_ref(), archive.as_ref(), "-C".as_ref(), temp.0.as_ref()])?;
         let new = temp.0.join(folder);
+        Ok((temp, new, sum))
+    }
+
+    /// Download the kernel or a base and put it in place. Returns the checksum of its archive.
+    fn get(&self, i: &Part, version: &str, sum: Option<String>, layer: Option<&str>) -> Result<String, String> {
+        let (_temp, new, sum) = self.unpack(i.name, version, sum)?;
         let digest = if i.name == KERNEL { None } else { Some(read_digest(&new.join("store/names").join(format!("{}.digest", i.name)))?) };
         if layer.is_some() && layer != digest.as_deref() {
             return Err(format!("{LOCK_FILE} has another layer for {} than the archive it names. Get the file back from git, or delete it and run `subimago sync`", i.called));
@@ -262,6 +324,9 @@ impl<'a> Pull<'a> {
         let mark = self.mark(i);
         at(&mark, std::fs::create_dir_all(self.state.join(MARKS)).and_then(|_| std::fs::write(&mark, UNFINISHED)))?;
         self.install(i, &new, digest.as_deref())?;
+        if i.name == KERNEL {
+            self.keep_kernel(&new, &sum);
+        }
         at(&mark, std::fs::write(&mark, format!("{version} {sum}\n")))?;
         Ok(sum)
     }
@@ -400,22 +465,23 @@ pub mod tests {
     #[test]
     fn only_what_is_used_is_pulled_and_locked() {
         let p = Project::new("use");
-        assert!(p.pull().base("alpine").unwrap());
+        let pull = || Pull { cache: Some(p.t.0.join("cache")), ..p.pull() };
+        assert!(pull().base("alpine").unwrap());
         assert_eq!(p.lock(), [pair("alpine", "3.1")]);
         assert!(!p.state.join("Image").exists());
-        assert!(p.pull().kernel().unwrap());
+        assert!(pull().kernel().unwrap());
         assert_eq!(p.lock(), [pair("alpine", "3.1"), pair(KERNEL, "6.1-1")]);
         assert_eq!((p.read(".subimago/Image"), p.read(".subimago/licenses/kernel/x/COPYING")), ("kernel".into(), "GPL".into()));
         assert!(p.read(".subimago/.gitignore").ends_with("\n*\n"));
         // Once. And a layer of the project is not pulled.
         std::fs::remove_dir_all(&p.from).unwrap();
-        assert!(!p.pull().base("alpine").unwrap() && !p.pull().kernel().unwrap() && !p.pull().base("python").unwrap());
-        assert!(p.pull().base("hello").unwrap_err().contains("No such file"));
+        assert!(!pull().base("alpine").unwrap() && !pull().kernel().unwrap() && !pull().base("python").unwrap());
+        assert!(pull().base("hello").unwrap_err().contains("No such file"));
         assert_eq!(p.lock().len(), 2);
         // The lock file can be made again from what is there.
         let before = p.read(LOCK_FILE);
         std::fs::remove_file(p.t.0.join(LOCK_FILE)).unwrap();
-        p.pull().base("alpine").and_then(|_| p.pull().kernel()).unwrap();
+        pull().base("alpine").and_then(|_| pull().kernel()).unwrap();
         assert_eq!(p.read(LOCK_FILE), before);
         assert_eq!(std::fs::read_dir(&p.state).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".pull")).count(), 0);
     }
@@ -489,6 +555,67 @@ pub mod tests {
         assert!(p.lock().is_empty());
         assert!(Pull { force: true, ..p.pull() }.kernel().unwrap());
         assert_eq!((p.read(".subimago/Image"), p.lock()), ("kernel".into(), vec![pair(KERNEL, "6.1-1")]));
+    }
+
+    #[test]
+    fn what_the_lock_file_names_is_what_is_used() {
+        let p = Project::new("verify");
+        p.pull().base("alpine").unwrap();
+        p.pull().kernel().unwrap();
+        let (lock, mark) = (p.read(LOCK_FILE), p.read(".subimago/pulled/kernel"));
+        let put = |path: &str, data: &str| std::fs::write(p.state.join(path), data).unwrap();
+        let unmark = |name: &str| std::fs::remove_file(p.state.join("pulled").join(name)).unwrap();
+        for marked in [true, false] {
+            if !marked {
+                unmark(KERNEL);
+                assert!(!p.pull().kernel().unwrap());
+            }
+            for (file, was) in [("Image", "kernel"), (INITRAMFS, "initramfs")] {
+                put(file, "mine");
+                let e = p.pull().kernel().unwrap_err();
+                assert!(e.contains(file) && e.contains("--force") && e.contains("--state"), "{e}");
+                // Nor does an upgrade put it aside, and nothing is changed.
+                assert!(Pull { upgrade: true, ..p.pull() }.kernel().is_err());
+                assert_eq!((p.read(&format!(".subimago/{file}")), p.read(LOCK_FILE)), ("mine".into(), lock.clone()));
+                put(file, was);
+            }
+        }
+        put("Image", "mine");
+        assert!(Pull { force: true, ..p.pull() }.kernel().unwrap());
+        assert_eq!((p.read(".subimago/Image"), p.read(".subimago/pulled/kernel")), ("kernel".into(), mark));
+
+        // A base without a mark is the one with the locked layer.
+        unmark("alpine");
+        assert!(!p.pull().base("alpine").unwrap());
+        let other = hex(&sha256(b"mine"));
+        put(&format!("store/{other}"), "mine");
+        put("store/names/alpine.digest", &other);
+        assert!(p.pull().base("alpine").unwrap_err().contains("alpine.digest"));
+        assert_eq!(p.read(LOCK_FILE), lock);
+
+        // A lock file is not made of what was changed since it was downloaded.
+        std::fs::remove_file(p.t.0.join(LOCK_FILE)).unwrap();
+        put("Image", "mine");
+        assert!(p.pull().kernel().is_err());
+        assert!(!p.t.0.join(LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn the_kernel_is_unpacked_once_to_be_checked() {
+        let p = Project::new("sums");
+        let cache = p.t.0.join("cache");
+        let pull = || Pull { cache: Some(cache.clone()), ..p.pull() };
+        pull().kernel().unwrap();
+        let kept = pull().kept_file(&sum(&p.from, KERNEL, "6.1-1"), "Image").unwrap();
+        // Without what was kept of it, it is unpacked again, from the archive that was kept.
+        std::fs::remove_file(&kept).unwrap();
+        std::fs::rename(&p.from, p.t.0.join("away")).unwrap();
+        assert!(!pull().kernel().unwrap() && kept.is_file());
+        // And with it, the archive is not needed.
+        std::fs::remove_file(cache.join("subimago-kernel-6.1-1.tar.gz")).unwrap();
+        assert!(!pull().kernel().unwrap());
+        std::fs::remove_file(&kept).unwrap();
+        assert!(pull().kernel().unwrap_err().contains("cannot check"));
     }
 
     #[test]
