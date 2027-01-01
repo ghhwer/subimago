@@ -565,6 +565,7 @@ name = "subimago-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "rand",
  "serde_json",
  "subimago-net",

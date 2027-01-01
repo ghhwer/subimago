@@ -11,6 +11,7 @@ subimago-net = { path = "../net" }
 subimago-store = { path = "../store" }
 subimago-vfs = { path = "../vfs" }
 axum = "0.8"
+futures-util = { version = "0.3", default-features = false }
 rand = "0.10.5"
 serde_json = "1"
 tokio = { version = "1.54.2", features = ["process", "rt-multi-thread", "net", "macros", "sync", "time", "io-util", "fs"] }

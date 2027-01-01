@@ -39,6 +39,8 @@ class Release {
     this.secrets = parsed.secrets;
     /** The folders whose files belong to the user, not to the release. */
     this.data = parsed.data;
+    /** The server it is from, as an absolute URL. */
+    this.server = new URL(url || './', globalThis.document?.baseURI ?? globalThis.location?.href).href;
     Object.freeze(this);
     inside.set(this, { url, digest, parsed });
   }
