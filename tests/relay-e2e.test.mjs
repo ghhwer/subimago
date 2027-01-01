@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import { once } from 'node:events';
-import { RelayClient, readAll, encodeFrame, decodeFrames, PING, ERROR } from '../sdk/relay-client.js';
+import { RelayClient, encodeFrame, decodeFrames, PING, ERROR } from '../sdk/relay-client.js';
 import { startServer } from './start-server.mjs';
 
 const servers = [];
@@ -25,6 +25,14 @@ before(async () => {
 after(() => { servers.forEach((s) => s.stop()); echo.close(); });
 
 const rnd = (n) => { const b = new Uint8Array(n); for (let i = 0; i < n; i += 65536) crypto.getRandomValues(b.subarray(i, Math.min(n, i + 65536))); return b; };
+
+/** Everything a stream sends until it closes. */
+const readAll = (stream) => new Promise((resolve, reject) => {
+  const parts = [];
+  stream.onError = reject;
+  stream.onClose = () => resolve(Buffer.concat(parts));
+  stream.onData = (p) => parts.push(p.slice());
+});
 
 test('echo roundtrip, 4 MiB, byte-exact (ordering + backpressure)', async () => {
   const url = await startRelay(['--allow-private']);
