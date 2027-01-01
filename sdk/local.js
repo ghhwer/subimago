@@ -122,7 +122,7 @@ export const dropReleases = (which) => drop((r) => !which || which.some((w) => w
 
 // ---- secrets ----
 
-export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/; // as in a {{subimago:NAME}} placeholder
+const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/; // as in a {{subimago:NAME}} placeholder
 
 // A saved secret belongs to one release of one server, whatever its version: another release that asks for the same name does not
 // get it. `release`: one from remote.release(), or the `release` of a saved secret. Only its server and name count.

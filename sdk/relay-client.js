@@ -35,7 +35,7 @@ function concat(parts) {
   return out;
 }
 
-export class RelayStream {
+class RelayStream {
   constructor(client, id) {
     this._c = client;
     this.id = id;
@@ -254,14 +254,4 @@ export class RelayClient {
     this._lookups.clear();
     this._outbox.splice(0).forEach((b) => b.rej(err));
   }
-}
-
-/** Convenience: collect everything a stream sends until it closes. */
-export function readAll(stream) {
-  return new Promise((resolve, reject) => {
-    const parts = [];
-    stream.onError = reject;
-    stream.onClose = () => resolve(concat(parts));
-    stream.onData = (p) => parts.push(p.slice());
-  });
 }
