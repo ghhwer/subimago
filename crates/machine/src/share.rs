@@ -287,22 +287,29 @@ mod native {
         #[cfg(target_os = "macos")]
         #[test]
         fn a_process_notices_that_its_parent_has_gone() {
+            // 1: the child runs. 2: it has noticed.
             let seen = Seg::new(AtomicU32::new(0), true);
+            let wait_for = |n: u32| {
+                let began = std::time::Instant::now();
+                while seen.load(SeqCst) < n {
+                    assert!(began.elapsed() < Duration::from_secs(5), "never got to {n}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
             let parent = spawn_process(c"parent", || {
                 spawn_process(c"child", || {
+                    seen.store(1, SeqCst);
                     while !orphaned() {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    seen.store(1, SeqCst);
+                    seen.store(2, SeqCst);
                 })
                 .unwrap();
+                wait_for(1); // one that finds its parent gone when it starts ends at once
             })
             .unwrap();
             assert_eq!(ended(parent, true), Some(true));
-            let began = std::time::Instant::now();
-            while seen.load(SeqCst) == 0 {
-                assert!(began.elapsed() < Duration::from_secs(5), "never noticed");
-            }
+            wait_for(2);
         }
 
         #[test]
