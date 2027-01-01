@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { batches } from '../sdk/transfer.js';
 import { makeRelease, pack, push, pushTo, putRelease, runServer, sha, startServer } from './start-server.mjs';
 
 const APP = 'https://app.example';
@@ -237,6 +238,18 @@ test('files come one at a time or many', async () => {
     const whole = await get(`blob/${sha(big)}`, { method });
     assert.deepEqual([whole.status, whole.headers.get('content-length'), (await whole.arrayBuffer()).byteLength], [200, String(20 << 20), method === 'GET' ? 20 << 20 : 0], method);
   }
+});
+
+test('a list of files may be as long as the longest of the SDK, and not much longer', async () => {
+  const list = (n) => Array.from({ length: n }, (_, i) => sha(String(i)));
+  // So many fit in one request if they are empty.
+  const [{ length }] = batches(Array(100_000).fill({ len: 0 }), undefined, (c) => c.len);
+  const ask = async (body) => (await get('blobs/get', { method: 'POST', body })).status;
+  const longest = JSON.stringify(list(length));
+  assert.ok(longest.length > 3 << 20, `${longest.length}`);
+  assert.equal(await ask(longest), 200);
+  assert.deepEqual([await ask(longest.padEnd(4 << 20)), await ask(longest.padEnd((4 << 20) + 1))], [200, 413]);
+  assert.equal((await pushTo(server, 'POST', 'have', `${list(70_000).join('\n')}\n`)).status, 200, 'a push may ask for more');
 });
 
 test('large files are read as they are sent, not kept whole in memory, and one that is deleted meanwhile arrives', async () => {

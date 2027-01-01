@@ -15,7 +15,8 @@
 //! - `GET /releases/acme/python`, `GET /releases/acme/python/0.1.0`: a release; without a version the newest, never `dev`
 //! - `GET /blob/DIGEST`: a file
 //! - `POST /blobs/get`: a JSON list of digests; those files, each as its digest (32 bytes), its length (u32, little endian) and its
-//!   bytes, without what is not here or would make the reply larger than 16 MiB: a file that large comes from `/blob` only
+//!   bytes, without what is not here or would make the reply larger than 16 MiB: a file that large comes from `/blob` only. The list
+//!   may have 4 MiB, and has two minutes to arrive
 //!
 //! Files are read as they are sent, so that however many and large, each request takes little memory.
 //!
@@ -56,8 +57,11 @@ use subimago_vfs::{hex, parse_hex, sha256::sha256, Digest, DirStore};
 const MAX_REPLY: u64 = 16 << 20;
 /// How much of a reply is read at a time.
 const PIECE: u64 = 64 << 10;
-/// A list of digests: about 250000 of them.
-const MAX_LIST: usize = 16 << 20;
+/// The list of `/blobs/get`, which anyone may send. The SDK asks for 2 MiB of files at a time and counts 36 bytes more for each
+/// (`batches` in sdk/transfer.js). So its longest list is 58255 digests, if all files are empty: 3.7 MiB, at 67 bytes for each.
+const MAX_LIST: usize = 4 << 20;
+/// The list of `/push/have`, of all files of a release: about 250000 of them.
+const MAX_HAVE: usize = 16 << 20;
 /// Files in one request. A kernel comes whole.
 const MAX_UPLOAD: usize = 64 << 20;
 const SETTINGS: &str = "server.toml";
@@ -559,7 +563,8 @@ async fn blob(State(r): State<Shared>, Segments(digest): Segments<String>) -> Re
     Ok(([BYTES], [(header::CONTENT_LENGTH, len)], sending.body()).into_response())
 }
 
-async fn blobs(State(r): State<Shared>, body: Bytes) -> Result<Response, Refused> {
+async fn blobs(State(r): State<Shared>, request: Request) -> Result<Response, Refused> {
+    let body = crate::body(request).await?;
     let want = serde_json::from_slice::<Vec<String>>(&body).ok().and_then(|l| l.iter().map(|d| parse_hex(d)).collect::<Option<Vec<_>>>());
     let mut want = want.ok_or((StatusCode::BAD_REQUEST, "the body must be a JSON list of digests".into()))?;
     let mut once = HashSet::new();
@@ -601,7 +606,7 @@ async fn only_with_token(State(r): State<Shared>, request: Request, next: Next) 
 pub fn router(releases: Releases) -> Router {
     let releases = Arc::new(releases);
     let push = Router::new()
-        .route("/have", post(have).layer(DefaultBodyLimit::max(MAX_LIST)))
+        .route("/have", post(have).layer(DefaultBodyLimit::max(MAX_HAVE)))
         .route("/blobs", post(upload).layer(DefaultBodyLimit::max(MAX_UPLOAD)))
         .route("/releases/{owner}/{name}/{version}", put(accept).layer(DefaultBodyLimit::max(MAX_TEXT)))
         .layer(from_fn_with_state(releases.clone(), only_with_token));
@@ -618,6 +623,7 @@ pub fn router(releases: Releases) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::handler::Handler;
 
     #[test]
     fn a_reply_is_read_a_piece_at_a_time_without_what_has_gone_by_then() {
@@ -653,5 +659,13 @@ mod tests {
         let got = rest(&mut sending, first).unwrap();
         assert_eq!(got, [&want[0][..], &(large.len() as u32).to_le_bytes(), &large].concat());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_that_does_not_end_is_refused() {
+        let releases = Arc::new(Releases { dir: PathBuf::new(), files: AtomicU64::default() });
+        let reply = blobs.call(Request::new(crate::tests::endless()), releases);
+        let reply = tokio::time::timeout(Duration::from_secs(600), reply).await.expect("a reply");
+        assert_eq!(reply.status(), StatusCode::REQUEST_TIMEOUT);
     }
 }
