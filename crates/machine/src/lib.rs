@@ -2,8 +2,8 @@
 //!
 //! RAM, a GICv3, the generic timer, a 16550 UART, virtio-9p over a layered VFS, virtio-net behind a
 //! gateway, virtio-vsock, a test finisher, a generated device tree and native PSCI (so no firmware blob is needed).
-//! Time derives from retired instructions unless cores run at once, which keeps runs deterministic and lets
-//! idle time be skipped.
+//! With one core, time can derive from retired instructions, which keeps runs deterministic and lets idle time be
+//! skipped. Several cores run at the same time, as processes or in wasm as Workers, on the host's clock.
 
 #![cfg_attr(all(target_family = "wasm", target_feature = "atomics"), feature(stdarch_wasm_atomic_wait))]
 

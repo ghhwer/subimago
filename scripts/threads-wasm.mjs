@@ -2,8 +2,9 @@
 // per core. The main thread is the device thread, as the page's emulator Worker would be.
 //
 //   make web-threads
-//   node scripts/threads-wasm.mjs [--cores 4] [--jit] [--script FILE] [--real-time]
+//   node scripts/threads-wasm.mjs [--cores 4] [--jit] [--script FILE] [--real-time] [--flat BIN] [--threshold N]
 //
+// --flat: run a bare-metal program instead of Linux, and say what it printed and how it ended.
 // --real-time: wait while the guest sleeps, and say how long it was from one line `CLOCK seconds` to the next, here and there.
 import { Worker, isMainThread, workerData, parentPort } from 'node:worker_threads';
 import { readFileSync, writeSync } from 'node:fs';
@@ -71,7 +72,7 @@ if (!isMainThread) {
   // ---- the device thread
   const args = process.argv.slice(2);
   const opt = (k, d) => { const i = args.indexOf(`--${k}`); return i < 0 ? d : args[i + 1]; };
-  const cores = +opt('cores', 4), jit = args.includes('--jit'), script = opt('script', null), threshold = +opt('threshold', 0), realTime = args.includes('--real-time');
+  const cores = +opt('cores', 4), jit = args.includes('--jit'), script = opt('script', null), threshold = +opt('threshold', 0), realTime = args.includes('--real-time'), flat = opt('flat', null);
   const bytes = readFileSync(WASM);
   const module = await WebAssembly.compile(bytes);
   const memory = new WebAssembly.Memory({ initial: 256, maximum: 16384, shared: true });
@@ -79,8 +80,8 @@ if (!isMainThread) {
   const alloc = (n) => sm.x.sm_alloc(n);
   setupThread(sm.raw, alloc, 0);
   sm.create({ ramMib: 256, firmware: true, fastForward: !realTime, cores });
-  const kernel = readFileSync(`${GUEST}/Image`), initrd = readFileSync(`${GUEST}/initramfs.cpio.gz`);
-  sm.bootLinux(kernel, initrd, 'console=ttyS0 quiet');
+  if (flat) sm.loadFlat(readFileSync(flat));
+  else sm.bootLinux(readFileSync(`${GUEST}/Image`), readFileSync(`${GUEST}/initramfs.cpio.gz`), 'console=ttyS0 quiet');
   const n = Number(sm.x.sm_mt_prepare());
   if (n !== cores) throw new Error(`prepared ${n} cores`);
   const workers = [];
@@ -94,8 +95,19 @@ if (!isMainThread) {
     w.on('message', (m) => { if (m.done === undefined && m.installed !== undefined && process.env.STATS) console.error(`core ${m.h}: ${(m.instret / 1e6).toFixed(0)}M instr, ${m.installed} blocks`); if (m.done !== undefined) console.error(`core ${m.done}: ${(m.instret / 1e6).toFixed(0)}M instr, ${m.installed} blocks compiled`); });
     workers.push(w);
   }
-  // Drive the console.
   const dec = new TextDecoder();
+  if (flat) {
+    let said = '', r;
+    const began = performance.now();
+    do {
+      r = sm.run(2_000_000);
+      said += dec.decode(sm.takeOutput(), { stream: true });
+      if (r === 'sleep') sm.skipTime(sm.sleepTicks);
+    } while (r !== 'exit' && performance.now() - began < 60_000);
+    console.log(`${r} ${r === 'exit' ? sm.exitCode : ''} ${said}`);
+    process.exit(0);
+  }
+  // Drive the console.
   let out = '', sent = false, t0 = 0;
   const began = performance.now(), clocks = [];
   const ending = process.env.END ?? 'MARKE1';

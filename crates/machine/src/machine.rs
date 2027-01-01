@@ -3,7 +3,7 @@ use crate::dtb::{self, DtbConfig};
 use crate::psci::{self, PsciEnv};
 use crate::soc::{Soc, MAX_CORES, RAM_BASE};
 use std::sync::Arc;
-use subimago_core::{Bus, Cpu, Core, Stats, PPI_VTIMER};
+use subimago_core::{Bus, Cpu, Stats, PPI_VTIMER};
 use crate::net::{Gateway, NetConfig};
 use crate::vfs::{self, P9Server, Vfs};
 use crate::{virtio::Virtio9p, virtio_net::VirtioNet, virtio_vsock::VirtioVsock};
@@ -25,18 +25,15 @@ pub struct MachineConfig {
     /// deadline (deterministic and instant: tests, CI). If false, guest time is the host's clock, and [`Stop::Sleep`] is
     /// returned so the host can wait.
     pub fast_forward: bool,
-    /// Number of cores. Core 0 starts running; the others wait for PSCI `CPU_ON`.
+    /// Number of cores. Core 0 starts running; the others wait for PSCI `CPU_ON`. Several run at the same time: natively
+    /// each in a process of its own, which the thread that starts them must outlive, and time is then the host's clock,
+    /// whatever `fast_forward` says; in wasm each in a Worker. A wasm build without shared memory has one.
     pub cores: usize,
-    /// How many instructions a core runs before the next one gets its turn.
-    pub quantum: u64,
-    /// Run each core in a process of its own (Linux): real parallelism, not reproducible. Needs `fast_forward` off.
-    /// The thread that starts them must outlive them.
-    pub processes: bool,
 }
 
 impl Default for MachineConfig {
     fn default() -> Self {
-        Self { ram_mib: 256, firmware: true, instr_per_tick: 10, fast_forward: true, cores: 1, quantum: POLL_INTERVAL, processes: false }
+        Self { ram_mib: 256, firmware: true, instr_per_tick: 10, fast_forward: true, cores: 1 }
     }
 }
 
@@ -60,26 +57,16 @@ pub enum Stop {
     Fetch,
 }
 
-pub(crate) struct Slot {
-    /// The core's state while it is not the one in `Machine::cpu` (stale while it is).
-    pub core: Core,
-    pub running: bool,
-    /// Executed `wfi` with nothing pending: skipped until something is.
-    pub parked: bool,
-}
-
 pub struct Machine {
     // Before `cpu`: the cores stop before the devices go.
     pub(crate) mt: Option<crate::mt::Mt>,
     pub cpu: Cpu<Soc>,
     pub(crate) cfg: MachineConfig,
-    pub(crate) cur: usize,
-    pub(crate) slots: Vec<Slot>,
+    // Of a machine with one core, which runs here: stopped by PSCI, and executed `wfi` with nothing pending.
+    off: bool,
+    parked: bool,
     /// Time skipped while the guest was idle.
     skipped: u64,
-    /// With several cores: instructions of guest time that have passed (a round of turns lasts as
-    /// long as its longest turn).
-    clock: u64,
     /// The host's clock, if guest time is that, and `counted` when it was last looked at.
     real: Option<Arc<Clock>>,
     looked: Option<u64>,
@@ -91,17 +78,22 @@ impl Machine {
     pub fn new(cfg: MachineConfig) -> Self {
         let mut cfg = cfg;
         cfg.cores = cfg.cores.clamp(1, MAX_CORES);
-        cfg.quantum = cfg.quantum.clamp(1, 1 << 30);
-        let soc = Soc::new(cfg.ram_mib.checked_mul(1 << 20).expect("guest RAM size does not fit this build's address space"), cfg.cores, cfg.processes);
+        if cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+            cfg.cores = 1; // nothing to run a second one on
+        }
+        let processes = cfg.cores > 1 && cfg!(not(target_family = "wasm"));
+        if processes {
+            cfg.fast_forward = false;
+        }
+        let soc = Soc::new(cfg.ram_mib.checked_mul(1 << 20).expect("guest RAM size does not fit this build's address space"), cfg.cores, processes);
         let mut cpu = Cpu::new(soc);
         cpu.instr_per_tick = cfg.instr_per_tick;
         // Cores that run at once make their own, to share.
-        let real = (!cfg.fast_forward && !cfg.processes).then(|| Arc::new(Clock::new(0)));
+        let real = (!cfg.fast_forward && cfg.cores == 1).then(|| Arc::new(Clock::new(0)));
         if let Some(c) = real.clone() {
             cpu.clock = Some(Box::new(move || c.now()));
         }
-        let slots = (0..cfg.cores).map(|h| Slot { core: Core::new(h), running: h == 0, parked: false }).collect();
-        Self { mt: None, cpu, cfg, cur: 0, slots, skipped: 0, clock: 0, real, looked: None, stop: None, rng_seed: Vec::new() }
+        Self { mt: None, cpu, cfg, off: false, parked: false, skipped: 0, real, looked: None, stop: None, rng_seed: Vec::new() }
     }
 
     /// Attach a guest filesystem, shown to Linux as a virtio-9p device with this mount tag.
@@ -225,18 +217,6 @@ impl Machine {
         self.cfg.cores
     }
 
-    pub(crate) fn switch_to(&mut self, h: usize) {
-        if h != self.cur {
-            self.cpu.swap_core(&mut self.slots[self.cur].core);
-            self.cpu.swap_core(&mut self.slots[h].core);
-            self.cur = h;
-        }
-    }
-
-    fn core(&mut self, h: usize) -> &mut Core {
-        if h == self.cur { &mut self.cpu.h } else { &mut self.slots[h].core }
-    }
-
     /// Current guest time in timer ticks.
     pub fn now(&self) -> u64 {
         if let Some(m) = &self.mt {
@@ -244,19 +224,15 @@ impl Machine {
         }
         match &self.real {
             Some(c) => c.now(),
-            None => self.counted() / self.cfg.instr_per_tick + self.skipped,
+            None => self.cpu.h.retired() / self.cfg.instr_per_tick + self.skipped,
         }
     }
 
-    fn counted(&self) -> u64 {
-        if self.slots.len() > 1 { self.clock } else { self.cpu.h.retired() }
-    }
-
-    /// The time for this round of turns. The host's clock is not read for each: see [`LOOK`].
+    /// The time for this turn. The host's clock is not read for each: see [`LOOK`].
     fn look(&mut self) -> u64 {
-        let n = self.counted();
-        // Nobody runs: it matters when exactly the next timer is due.
-        let idle = self.slots.iter().all(|s| s.parked || !s.running);
+        let n = self.cpu.h.retired();
+        // Nothing runs: it matters when exactly the next timer is due.
+        let idle = self.parked || self.off;
         match &self.real {
             Some(c) if !idle && self.looked.is_some_and(|at| n - at < LOOK) => c.last(),
             _ => {
@@ -268,10 +244,10 @@ impl Machine {
 
     /// Instructions retired by all cores.
     pub fn retired(&self) -> u64 {
-        if let Some(m) = &self.mt {
-            return m.sh.retired();
+        match &self.mt {
+            Some(m) => m.sh.retired(),
+            None => self.cpu.h.retired(),
         }
-        self.cpu.h.retired() + self.slots.iter().enumerate().filter(|(i, _)| *i != self.cur).map(|(_, s)| s.core.retired()).sum::<u64>()
     }
 
     pub fn stats(&self) -> (Stats, (usize, usize, usize)) {
@@ -298,50 +274,30 @@ impl Machine {
     /// Devices, timers and interrupt lines, brought up to date.
     fn poll(&mut self, now: u64) {
         self.cpu.bus.service(now);
-        for h in 0..self.slots.len() {
-            let level = self.core(h).timer_deadline().is_some_and(|d| now >= d);
-            self.cpu.bus.set_ppi(h, PPI_VTIMER, level);
-        }
+        let level = self.cpu.h.timer_deadline().is_some_and(|d| now >= d);
+        self.cpu.bus.set_ppi(0, PPI_VTIMER, level);
     }
 
     fn next_wakeup(&mut self, now: u64) -> Option<u64> {
-        let mut best = None;
-        for h in 0..self.slots.len() {
-            if self.slots[h].running {
-                best = best.into_iter().chain(self.core(h).timer_deadline().filter(|t| *t > now)).min();
-            }
-        }
+        let timer = self.cpu.h.timer_deadline().filter(|_| !self.off);
         let net = self.cpu.bus.net.as_ref().and_then(|n| n.gateway.deadline()).map(|us| us * TICKS_PER_US);
-        best.into_iter().chain(net.filter(|t| *t > now)).min()
+        timer.into_iter().chain(net).filter(|t| *t > now).min()
     }
 
-    fn run_core(&mut self, h: usize, chunk: u64, now: u64, exact: bool) -> u64 {
-        self.switch_to(h);
+    fn run_core(&mut self, chunk: u64, now: u64, exact: bool) -> u64 {
         self.cpu.set_time(now);
         let did = if exact { self.cpu.run_exact(chunk as u32) } else { self.cpu.run(chunk as u32) };
-        if !self.cpu.bus.remote.is_empty() {
-            for op in std::mem::take(&mut self.cpu.bus.remote) {
-                for (i, s) in self.slots.iter_mut().enumerate() {
-                    if i != h {
-                        s.core.remote(op);
-                    }
-                }
-            }
-        }
         if self.cpu.host_call {
             self.cpu.host_call = false;
             let x = std::array::from_fn(|i| self.cpu.h.x[i]);
-            let r = if self.cfg.firmware { psci::call(self, x) } else { u64::MAX };
-            // Starting another core swaps states.
-            self.core(h).x[0] = r;
-            self.switch_to(h);
+            self.cpu.h.x[0] = if self.cfg.firmware { psci::call(self, x) } else { u64::MAX };
         }
         did
     }
 
     /// Run for at most about `budget` instructions (all cores together).
     pub fn run(&mut self, budget: u64) -> Stop {
-        if self.cfg.processes || self.mt.is_some() {
+        if self.cfg.cores > 1 {
             return self.run_mt(budget);
         }
         self.run_inner(budget)
@@ -350,7 +306,7 @@ impl Machine {
     /// Start the cores' processes now instead of with the first `run`: best before the program has threads.
     /// The machine must not be moved afterwards: they know where its devices are.
     pub fn start_cores(&mut self) {
-        if self.cfg.processes {
+        if self.cfg.cores > 1 && cfg!(not(target_family = "wasm")) {
             self.ensure_cores();
         }
     }
@@ -359,86 +315,70 @@ impl Machine {
         self.looked = None; // the caller may have waited
         let mut left = budget;
         while left > 0 {
-            let (stop, did) = self.round(left.min(self.cfg.quantum), None);
+            let (stop, did) = self.round(left.min(POLL_INTERVAL), None);
             if stop != Stop::Budget {
                 return stop;
             }
-            left -= did.iter().sum::<u64>().min(left);
+            left -= did.min(left);
         }
         Stop::Budget
     }
 
-    /// Look at the devices once and give every core one turn of `chunk` instructions. Returns how many each ran,
-    /// with [`Stop::Budget`] if there is more to do. Given such counts as `exact`, the cores run just as
-    /// many in the interpreter: so a machine that uses compiled code can be compared with one that does
-    /// not, turn for turn.
-    pub fn round(&mut self, chunk: u64, exact: Option<&[u64; MAX_CORES]>) -> (Stop, [u64; MAX_CORES]) {
-        let mut all = [0; MAX_CORES];
+    /// Of a machine with one core: look at the devices once and run it for `chunk` instructions. Returns how many it ran,
+    /// with [`Stop::Budget`] if there is more to do. Given such a count as `exact`, it runs just as many in the
+    /// interpreter: so a machine that uses compiled code can be compared with one that does not, turn for turn.
+    pub fn round(&mut self, chunk: u64, exact: Option<u64>) -> (Stop, u64) {
         if let Some(s) = self.stop {
-            return (s, all);
+            return (s, 0);
         }
         if let Some(code) = self.cpu.bus.exit {
-            return (Stop::Exit(code), all);
+            return (Stop::Exit(code), 0);
         }
         let now = self.look();
         self.poll(now);
         if self.cpu.bus.virtio.as_ref().is_some_and(|v| v.parked()) {
-            return (Stop::Fetch, all);
+            return (Stop::Fetch, 0);
         }
-        let mut ran = false;
-        for h in 0..self.slots.len() {
-            if !self.slots[h].running {
-                continue;
-            }
-            if self.slots[h].parked {
-                if !self.cpu.bus.irq_line(h) {
-                    continue;
-                }
-                self.slots[h].parked = false;
-            }
-            ran = true;
-            all[h] = self.run_core(h, exact.map_or(chunk, |e| e[h]), now, exact.is_some());
-            if self.cpu.h.wfi {
-                self.cpu.h.wfi = false;
-                self.slots[h].parked = true;
-            }
-            if self.stop.is_some() {
-                break;
-            }
+        if self.parked && self.cpu.bus.irq_line(0) {
+            self.parked = false;
         }
-        self.clock += all.iter().max().unwrap();
-        if !ran {
+        if self.off || self.parked {
             match self.next_wakeup(now) {
                 // Time is not skipped while the outside world may still answer.
                 Some(t) if self.cfg.fast_forward && !self.net_waiting() => self.skipped += t - now,
-                Some(t) => return (Stop::Sleep(t - now), all),
-                None => return (Stop::Idle, all),
+                Some(t) => return (Stop::Sleep(t - now), 0),
+                None => return (Stop::Idle, 0),
             }
+            return (Stop::Budget, 0);
         }
-        (Stop::Budget, all)
+        let did = self.run_core(exact.unwrap_or(chunk), now, exact.is_some());
+        if self.cpu.h.wfi {
+            self.cpu.h.wfi = false;
+            self.parked = true;
+        }
+        (Stop::Budget, did)
     }
 
-    /// Everything a program could see of core `h`: for comparing machines.
-    pub fn core_state(&mut self, h: usize) -> Vec<u64> {
-        self.core(h).state()
+    /// Everything a program could see of the core of a machine with one: for comparing machines.
+    pub fn core_state(&mut self) -> Vec<u64> {
+        self.cpu.h.state()
     }
 }
 
 impl PsciEnv for Machine {
+    // Only for a machine with one core: several have their own (mt.rs).
     fn cores(&self) -> usize {
-        self.slots.len()
+        1
     }
-    fn core_on(&self, core: usize) -> bool {
-        self.slots[core].running
+    fn core_on(&self, _core: usize) -> bool {
+        !self.off
     }
-    fn start(&mut self, core: usize, pc: u64, x0: u64) {
-        self.switch_to(core);
+    fn start(&mut self, _core: usize, pc: u64, x0: u64) {
         self.cpu.reset(pc, x0);
-        self.slots[core].running = true;
-        self.slots[core].parked = false;
+        (self.off, self.parked) = (false, false);
     }
     fn stop_self(&mut self) {
-        self.slots[self.cur].running = false;
+        self.off = true;
     }
     fn shutdown(&mut self, stop: Stop) {
         self.stop = Some(stop);

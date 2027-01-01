@@ -1,4 +1,4 @@
-//! Cores that run at the same time: real parallelism. On Linux each is a process, forked from the one
+//! Several cores, which run at the same time. Natively each is a process, forked from the one
 //! that owns the machine once it is booted, and time is the host's clock. Wasm builds with shared memory
 //! (`+atomics`) run each core in a Worker that calls the `sm_mt_*` exports (crates/web). Whoever calls [`Machine::run`] serves the virtio devices and the network meanwhile
 //! and returns to its caller whenever there is something for the embedder to do.
@@ -14,16 +14,16 @@
 //! devices are the parent's alone: a core leaves what it wants from them in its `Call`, and
 //! [`Machine::run`] does it.
 //!
-//! Not deterministic: this mode is for speed, the interleaved mode (the default) is for tests.
+//! Not deterministic. A machine with one core runs on its caller's thread instead (machine.rs).
 
-// Builds that can do neither carry this code unused.
-#![cfg_attr(not(any(target_os = "linux", target_feature = "atomics")), allow(dead_code))]
+// A wasm build without shared memory has one core, and carries this code unused.
+#![cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), allow(dead_code))]
 
 use crate::clock::{Clock, LOOK};
 use crate::machine::{Machine, Stop, TICKS_PER_US};
 use crate::psci::{self, PsciEnv};
 use crate::share::{Lock, Parker, Seg};
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_family = "wasm")]
 use crate::soc::{VIRTIO_BASE, VIRTIO_SIZE, VSOCK_BASE};
 use crate::soc::{Soc, MAX_CORES, RAM_BASE};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
@@ -37,7 +37,7 @@ const SLICE: u32 = 8192;
 /// Ticks (100 ns) a core's process watches for the answer to a device access before it sleeps, and the parent for
 /// the next access. Sleeping and waking costs some 25 us, so windows shorter than that make the two put each other to
 /// sleep every time.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_family = "wasm"))]
 const WATCH: [u64; 2] = [300, 1000];
 
 /// Slices between looks at how full a core's block cache is: a few times a second at full speed.
@@ -63,7 +63,7 @@ impl Queue {
 }
 
 /// What a core's process wants from a device: a load or store the parent does for it.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 struct Call {
     /// 0 nothing, 1 asked, 2 answered
@@ -94,7 +94,7 @@ pub(crate) struct CoreCtl {
     queue: Lock<Queue>,
     asked: AtomicU32,
     done: AtomicU32,
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     call: Call,
     parker: Parker,
     retired: AtomicU64,
@@ -110,7 +110,7 @@ pub struct Shared {
     all: [CoreCtl; MAX_CORES],
     cores: usize,
     /// When the last `Call` was answered.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     last_call: AtomicU64,
     pub(crate) clock: Clock,
     psci: bool,
@@ -146,6 +146,15 @@ impl Shared {
         self.stop.lock().get_or_insert(s);
         (0..self.ctl().len()).for_each(|h| self.wake(h));
         self.kick_device();
+    }
+
+    /// Whether the machine is going away.
+    fn quitting(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if crate::share::orphaned() {
+            return true;
+        }
+        self.quit.load(SeqCst)
     }
 
     fn stopped(&self) -> Option<Stop> {
@@ -187,7 +196,7 @@ impl Shared {
     }
 
     /// Wait for a kick or `d`. Device accesses come in bursts: watch for the next one a while before going to sleep.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     fn wait(&self, d: Duration) {
         let until = self.last_call.load(Relaxed) + WATCH[1];
         while self.clock.ticks() < until {
@@ -198,13 +207,13 @@ impl Shared {
         }
         self.dev.park_timeout(d);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_family = "wasm")]
     fn wait(&self, d: Duration) {
         self.dev.park_timeout(d);
     }
 
     /// Do what cores' processes ask of the devices. Returns whether there was anything.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     fn answer_calls(&self) -> bool {
         let mut any = false;
         for c in self.ctl().iter().map(|c| &c.call) {
@@ -226,7 +235,7 @@ impl Shared {
     }
 
     /// The other side: core `h` has the parent do a device access.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     fn call(&self, h: usize, addr: u64, size: u32, v: u64) -> Result<u64, BusError> {
         let c = &self.ctl()[h].call;
         c.addr.store(addr, Relaxed);
@@ -240,7 +249,7 @@ impl Shared {
             std::hint::spin_loop();
         }
         while c.state.load(Acquire) != 2 {
-            if self.quit.load(SeqCst) {
+            if self.quitting() {
                 return Err(BusError); // nobody will answer
             }
             c.answer.park_timeout(Duration::from_millis(20));
@@ -289,14 +298,14 @@ impl CoreBus {
 
     /// A load (`v` none) or store outside RAM.
     fn mmio(&mut self, addr: u64, size: u8, v: Option<u64>) -> Result<u64, BusError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_family = "wasm"))]
         {
             if let Some(r) = self.sh.gic(|soc| soc.gic_access(addr, size, v)) {
                 return Ok(r);
             }
             self.sh.call(self.h, addr, size as u32 | (v.is_some() as u32) << 8, v.unwrap_or(0))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_family = "wasm")]
         {
             let r = self.sh.devices(|soc| match v {
                 Some(v) => soc.store(addr, size, v).map(|_| 0),
@@ -421,7 +430,7 @@ impl Bus for CoreBus {
                 && !c.parked.load(SeqCst)
                 && asid.is_none_or(|a| c.asid.load(SeqCst) == a as u32)
         });
-        if self.waits.is_empty() || sh.quit.load(SeqCst) || sh.stopped().is_some() {
+        if self.waits.is_empty() || sh.quitting() || sh.stopped().is_some() {
             self.waits.clear();
             return None;
         }
@@ -479,7 +488,7 @@ fn park(sh: &Shared, h: usize, cpu: &mut Cpu<CoreBus>) {
         serve(cpu);
         // The time, and with it whether its timer or anything else interrupts.
         cpu.set_time(sh.clock.now());
-        if cpu.h.irq || sh.stopped().is_some() || sh.quit.load(SeqCst) || !c.running.load(SeqCst) {
+        if cpu.h.irq || sh.stopped().is_some() || sh.quitting() || !c.running.load(SeqCst) {
             break;
         }
         let now = sh.clock.last();
@@ -564,7 +573,7 @@ impl CoreRunner {
         let (sh, h) = (&**self.sh.clone(), self.h);
         let cpu = &mut self.cpu;
         let c = &sh.ctl()[h];
-        if sh.quit.load(SeqCst) || sh.stopped().is_some() {
+        if sh.quitting() || sh.stopped().is_some() {
             return false;
         }
         serve(cpu);
@@ -603,7 +612,7 @@ impl CoreRunner {
 pub(crate) struct Mt {
     pub sh: Arc<SharedSeg>,
     /// The cores' processes, until they have ended.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     pids: Vec<i32>,
 }
 
@@ -613,7 +622,7 @@ impl Drop for Mt {
         for h in 0..self.sh.ctl().len() {
             self.sh.wake(h);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_family = "wasm"))]
         for p in self.pids.drain(..) {
             crate::share::ended(p, true);
         }
@@ -624,10 +633,9 @@ impl Machine {
     /// What the cores share, built from the machine as it stands (booted, not yet running):
     /// core 0's state moves out of `self.cpu` into `boot`.
     pub(crate) fn build_shared(&mut self) -> Arc<SharedSeg> {
-        self.switch_to(0);
         let mut h0 = Core::new(0);
         self.cpu.swap_core(&mut h0);
-        let n = self.slots.len();
+        let n = self.cfg.cores;
         let base_ticks = self.now();
         let soc: *mut Soc = &mut self.cpu.bus;
         let all = std::array::from_fn(|h| CoreCtl {
@@ -640,7 +648,7 @@ impl Machine {
             queue: Lock::new(Queue { n: 0, ops: [[0; 2]; 128] }),
             asked: AtomicU32::new(0),
             done: AtomicU32::new(0),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_family = "wasm"))]
             call: Call::default(),
             parker: Parker::default(),
             retired: AtomicU64::new(0),
@@ -653,7 +661,7 @@ impl Machine {
             lock: Lock::new(()),
             all,
             cores: n,
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_family = "wasm"))]
             last_call: AtomicU64::new(0),
             clock: Clock::new(base_ticks),
             psci: self.cfg.firmware,
@@ -663,11 +671,11 @@ impl Machine {
             dev: Parker::default(),
             boot: Lock::new(boot),
         };
-        Arc::new(Seg::new(shared, cfg!(target_os = "linux")))
+        Arc::new(Seg::new(shared, cfg!(not(target_family = "wasm"))))
     }
 
     /// Fork a process per core (once).
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn ensure_cores(&mut self) {
         if self.mt.is_some() {
             return;
@@ -686,9 +694,9 @@ impl Machine {
     }
 
     /// Wasm: the Workers are started by the embedder (`sm_mt_core_*`), after `sm_mt_prepare`.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_family = "wasm")]
     pub(crate) fn ensure_cores(&mut self) {
-        assert!(self.mt.is_some(), "cores that run at once need Linux, or sm_mt_prepare");
+        assert!(self.mt.is_some(), "several cores need their Workers: sm_mt_prepare");
     }
 
     /// Wasm: build what the cores share and let the embedder start them.
@@ -709,7 +717,7 @@ impl Machine {
     pub(crate) fn run_mt(&mut self, budget: u64) -> Stop {
         self.ensure_cores();
         let sh = self.mt.as_ref().unwrap().sh.clone();
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_family = "wasm"))]
         self.mt.as_mut().unwrap().pids.retain(|p| match crate::share::ended(*p, false) {
             None => true,
             Some(well) => {
@@ -723,7 +731,7 @@ impl Machine {
         let start = sh.retired();
         let mut quiet = 0;
         loop {
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_family = "wasm"))]
             sh.answer_calls();
             let (output, requests, parked_for_fetch) = {
                 let _g = sh.lock.lock();

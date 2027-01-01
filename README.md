@@ -190,10 +190,9 @@ A build does only what has changed: it goes on from the last command that is the
 the same layers underneath. It cannot tell that a download has a newer version: `--force` does everything again. What a command leaves
 in `/tmp` is not kept for the next build, so clean up and use such files in the same `RUN`.
 
-`subimago run` gives the guest one CPU core. `--cores N` gives it up to 16 that take turns
-(repeatable, no faster); add `--processes` (Linux) to run each in a process of its own. In the page,
-choose *cores* under Boot options; they run at once where the browser can share memory
-between Workers (localhost or https). See [docs/SMP.md](docs/SMP.md).
+`subimago run` gives the guest one CPU core. `--cores N` gives it up to 16, each in a process of its
+own. In the page, choose *cores* under Boot options: each runs in a Worker, where the browser can
+share memory between them (localhost or https). See [docs/SMP.md](docs/SMP.md).
 
 Memory and writable disk are `--mem MiB` and `--disk MiB`, and selectors in the same place in the page.
 2 GiB of memory and more uses the 64-bit module, which is slower and runs one core at a time.

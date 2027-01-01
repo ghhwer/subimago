@@ -52,23 +52,12 @@ fn uart_receive_raises_an_interrupt_through_the_gic() {
     assert_eq!(run_to_exit(&mut m), (Stop::Exit(0), "Q".into()));
 }
 
+/// Each core is a process, and the atomics are the host's.
 #[test]
 fn four_cores_keep_atomics_exact() {
     let Some(bin) = program("smp") else { return };
-    // Different turn lengths put the switches in different places, inside exclusive loops and critical sections too.
-    for quantum in [4096, 61, 13, 3] {
-        let mut m = machine(MachineConfig { cores: 4, quantum, ..Default::default() }, &bin);
-        assert_eq!(run_to_exit(&mut m), (Stop::Exit(0), "P".into()), "quantum {quantum}");
-    }
-}
-
-/// The same program with a process per core: now the atomics are the host's.
-#[cfg(target_os = "linux")]
-#[test]
-fn four_cores_in_processes_keep_atomics_exact() {
-    let Some(bin) = program("smp") else { return };
     for _ in 0..5 {
-        let mut m = machine(MachineConfig { cores: 4, processes: true, fast_forward: false, ..Default::default() }, &bin);
+        let mut m = machine(MachineConfig { cores: 4, ..Default::default() }, &bin);
         let (mut out, began) = (String::new(), std::time::Instant::now());
         let stop = loop {
             assert!(began.elapsed().as_secs() < 60, "the cores never finished (a lost update?)");

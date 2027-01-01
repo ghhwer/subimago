@@ -171,7 +171,7 @@ RAM at 0x4000_0000, a GICv3 at 0x0800_0000, a 16550 UART at 0x0900_0000, virtio-
   nearly everything compiled. 4 are skipped: DotProd and flush-to-zero.
 - One of our own for the crypto instructions, against plain C written from the standards and published examples
   (`tests/programs/crypto.c`), run the same two ways.
-- Linux in lock step with and without the JIT, on 1 and 4 cores: all registers, flags, vectors and system registers after every
+- Linux in lock step with and without the JIT, on one core: all registers, flags, vectors and system registers after every
   turn, RAM every 2000 turns.
 - Small bare-metal programs for interrupts, the timer, firmware calls and atomics between cores (`make baremetal`).
 
@@ -192,7 +192,7 @@ the JavaScript API and the CLI.
 | Setting | Today | What it takes |
 |---|---|---|
 | **Memory** | `--mem` in the CLI, `ramMib` in the JavaScript API, 256 MiB to 4 GiB in the page (from 2 GiB with the wasm64 build) | asking the browser what it can allocate before offering it |
-| **Core count** | 1 to 16 in the CLI (`--cores`, `--processes`) and the JavaScript API (`cores`, taking turns); 1, 2, 4 or 8 in the page, on a Worker each | faster boot with several |
+| **Core count** | 1 to 16 in the CLI (`--cores`, a process each) and the JavaScript API (`cores`, a Worker each); 1, 2, 4 or 8 in the page | faster boot with several |
 | **Max MIPS** | none: the machine runs as fast as the host allows | the host pacing `run()` slices against a budget per unit of real time |
 
 **Max MIPS** is for keeping many instances from starving each other and the page.
@@ -200,8 +200,8 @@ It should limit how fast a machine runs, not change what it computes. Guest time
 follows the host's clock, so a throttled guest would find itself slow, not its
 clock. Only tests and `--fast-forward` count time in instructions retired.
 
-**Multi-core** is built in two forms (docs/SMP.md): cores that take turns on one host thread, which is deterministic and the
-default, and cores that run at once in processes or Workers. Lock-step testing relies on the first, so it stays.
+**Multi-core** is real parallelism only (docs/SMP.md): processes natively, Workers in wasm. It is not deterministic, so
+lock-step testing uses one core.
 
 ## Why our own core
 

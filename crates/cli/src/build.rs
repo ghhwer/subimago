@@ -468,7 +468,6 @@ pub fn build(o: &Options) -> Result<Built, String> {
             firmware: true,
             fast_forward: false,
             cores: cores as usize,
-            processes: cores > 1 && cfg!(target_os = "linux"), // or they take turns
             ..Default::default()
         }));
         m.attach_fs("root", idle.take().expect("put there above"));

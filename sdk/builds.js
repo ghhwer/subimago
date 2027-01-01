@@ -15,19 +15,20 @@ export async function fetchBytes(url) {
 }
 
 /**
- * The module for a machine: { file, why, threads, wasm }. `threads`: its cores run at once; if they cannot (the page may
- * not share memory, or that build is not there), they take turns on one thread, which works but is no faster.
+ * The module for a machine: { file, why, threads, wasm }. `threads`: it is the one whose cores run on Workers. Several
+ * cores need it; where it cannot be had (the page may not share memory, that build is not there, or the memory needs the
+ * 64-bit one), the machine has one core.
  * `why`: 'default', 'memory' (it needs this much), 'cores', 'asked' (`wide`), or why a wide one was not given:
  * 'no-memory64' (the engine) or 'not-built'.
- * `wide`: prefer 64-bit memory. `threads: false`: always take turns.
+ * `wide`: prefer 64-bit memory.
  */
-export async function pickBuild({ memoryMib = 256, cores = 1, wide = false, threads = true } = {}) {
+export async function pickBuild({ memoryMib = 256, cores = 1, wide = false } = {}) {
   const get = async (file, why, atOnce = false) => ({ file, why, threads: atOnce, wasm: await fetchBytes(FILES[file]) });
   if (memoryMib >= BIG) {
     if (!hasMemory64()) throw new Error('this browser cannot give a machine 2 GiB of memory or more: pick less');
     return get('subimago64.wasm', 'memory').catch(() => { throw new Error('2 GiB of memory or more needs subimago64.wasm (make web)'); });
   }
-  if (cores > 1 && threads && globalThis.crossOriginIsolated) {
+  if (cores > 1 && globalThis.crossOriginIsolated) {
     try { return await get('subimago-mt.wasm', 'cores', true); } catch { /* not built */ }
   }
   let why = 'default';

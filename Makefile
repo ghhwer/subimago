@@ -42,7 +42,7 @@ web: ## Build the wasm modules for the web UI: sdk/subimago.wasm (32-bit memory)
 	@$(MAKE) web-threads && cp target/wasm-mt/wasm32-unknown-unknown/release/subimago_web.wasm sdk/subimago-mt.wasm || echo "note: skipped the threaded build (needs the rust-src component); several cores will take turns in the page"
 
 # The module with cores on threads: shared memory and atomics, so it IMPORTS its memory (the
-# ordinary modules import only a clock). The page uses it for several cores; see docs/SMP.md.
+# ordinary modules import only a clock). Several cores need it; see docs/SMP.md.
 THREADS_FLAGS = -C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=4294967296 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base -C link-arg=--export=__stack_pointer
 
 web-threads: ## Build target/wasm-mt/.../subimago_web.wasm, the wasm module for cores on Workers (needs rust-src)

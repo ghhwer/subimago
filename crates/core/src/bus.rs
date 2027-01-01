@@ -34,7 +34,7 @@ pub trait Bus {
     fn store(&mut self, addr: u64, size: u8, value: u64) -> Result<(), BusError>;
     /// Main RAM: host pointer, length, physical base. It must not move while the CPU exists.
     fn ram(&mut self) -> (*mut u8, usize, u64);
-    /// Other cores run at the same time, on other threads.
+    /// Other cores run at the same time, in other processes or Workers.
     #[inline(always)]
     fn shared(&self) -> bool {
         false

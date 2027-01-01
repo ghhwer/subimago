@@ -20,6 +20,13 @@ test('four cores on Workers boot Linux and run in parallel', { skip, timeout: 24
   assert.match(r.stdout, /MARKE1/);
 });
 
+const smp = `${root}image/cache/baremetal/smp.bin`;
+test('atomics stay exact between cores that run compiled code', { skip: !existsSync(wasm) ? 'make web-threads' : !existsSync(smp) ? 'make baremetal' : false, timeout: 240_000 }, () => {
+  const r = spawnSync('node', [`${root}scripts/threads-wasm.mjs`, '--cores', '4', '--jit', '--threshold', '20', '--flat', smp], { encoding: 'utf8', timeout: 200_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), 'exit 0 P', r.stderr);
+});
+
 test('their clock goes as fast as the real one, idle or busy', { skip, timeout: 240_000 }, () => {
   const script = join(mkdtempSync(join(tmpdir(), 'thr-')), 's.sh');
   const loop = '(i=0; while [ $i -lt 40000 ]; do i=$((i+1)); done)', clock = 'echo CLOCK $(cut -d" " -f1 /proc/uptime)';

@@ -1,6 +1,5 @@
-//! Linux on four cores at once, each in a process of its own. Needs
+//! Linux on four cores, each in a process of its own. Needs
 //! `make linux`; without it this reports and passes.
-#![cfg(target_os = "linux")]
 
 use std::time::{Duration, Instant};
 use subimago_machine::{Machine, MachineConfig, Stop};
@@ -11,7 +10,7 @@ fn boot() -> Option<Machine> {
         eprintln!("cores: no kernel in {dir}; skipping");
         return None;
     };
-    let mut m = Machine::new(MachineConfig { ram_mib: 256, cores: 4, processes: true, fast_forward: false, ..Default::default() });
+    let mut m = Machine::new(MachineConfig { ram_mib: 256, cores: 4, ..Default::default() });
     m.boot_linux(&kernel, Some(&initrd), "console=ttyS0 quiet panic=-1 rdinit=/init").unwrap();
     Some(m)
 }
@@ -29,6 +28,15 @@ fn until(m: &mut Machine, text: &str) -> String {
 }
 
 /// Processes forked by this one that are cores.
+#[cfg(target_os = "macos")]
+fn children() -> Vec<String> {
+    // A core has no name to be seen by here, and this test starts nothing else.
+    let found = std::process::Command::new("pgrep").args(["-P", &std::process::id().to_string()]).output().unwrap();
+    String::from_utf8_lossy(&found.stdout).split_whitespace().map(String::from).collect()
+}
+
+/// Processes forked by this one that are cores.
+#[cfg(target_os = "linux")]
 fn children() -> Vec<String> {
     let mut found = Vec::new();
     for t in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
@@ -53,8 +61,11 @@ fn linux_runs_on_four_processes_and_a_dead_core_stops_the_machine() {
     let Some(mut m) = boot() else { return };
     work(&mut m);
     assert_eq!(children().len(), 4);
-    let threads = || std::fs::read_dir("/proc/self/task").unwrap().flatten().filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.starts_with("cpu") || c.starts_with("devices"))).count();
-    assert_eq!(threads(), 0);
+    #[cfg(target_os = "linux")]
+    {
+        let threads = std::fs::read_dir("/proc/self/task").unwrap().flatten().filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.starts_with("cpu") || c.starts_with("devices"))).count();
+        assert_eq!(threads, 0);
+    }
     m.push_input(b"poweroff -f\n");
     let began = Instant::now();
     while m.run(1_000_000) != Stop::Exit(0) {

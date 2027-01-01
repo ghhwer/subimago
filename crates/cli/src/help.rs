@@ -49,10 +49,10 @@ pub const HELP: Help = Help {
             usage: &[("subimago run LAYER", "boot it on this terminal; Ctrl-A x quits"), ("subimago run --bare BIN", "run a program without an operating system")],
             about: LAYER,
             options: &[
-                ("Machine", &[("--mem MiB, --disk MiB", "memory, and how much the guest can write (256 each)"), ("--cores N", "cores that take turns"), ("--processes", "cores run at the same time, as processes (Linux)"), ("--quantum INSTR", "how long a core's turn is")]),
+                ("Machine", &[("--mem MiB, --disk MiB", "memory, and how much the guest can write (256 each)"), ("--cores N", "cores, each a process of its own (1)")]),
                 ("Network (without it the guest has none)", &[("--net", "a network card"), ("--net-allow-private", "the guest may reach this computer and its local network"), ("--net-allow-ports LIST", "only these ports, such as 80,443"), ("--net-allow-udp BOOL", "UDP and ping")]),
                 ("Data", &[PARAM, ("--commit", "save what changed as a new layer"), STATE]),
-                ("For scripts", &[("--until TEXT", "exit once the guest has printed TEXT"), ("--fast-forward", "skip idle time"), ("--stats", "print instructions and time")]),
+                ("For scripts", &[("--until TEXT", "exit once the guest has printed TEXT"), ("--fast-forward", "skip idle time (with one core)"), ("--stats", "print instructions and time")]),
                 ("Parts, instead of a LAYER", &[("--kernel FILE", "the kernel"), ("--initrd FILE", "its initramfs"), ("--append CMDLINE", "its command line"), ("--base DIGEST", "the lowest layer"), ("--layer DIGEST", "a layer on it; any number of them")]),
             ],
             examples: &["subimago run alpine", "subimago run alpine --net --commit"],

@@ -26,7 +26,7 @@ if (globalThis.ResizeObserver) new ResizeObserver(() => terminals.fit()).observe
 
 const app = document.querySelector('main'); // every panel's events end up here
 const picker = $('picker'), changesView = $('changes'), secretsView = $('secrets');
-const options = new URLSearchParams(location.search); // ?wasm64, ?nojit, ?nothreads, ?netprivate
+const options = new URLSearchParams(location.search); // ?wasm64, ?nojit, ?netprivate
 // Where the `subimago-server` is that has the releases and the network. This page comes from somewhere else.
 const server = new Remote((await fetch('config.json').then((r) => r.json())).server);
 
@@ -104,7 +104,8 @@ function renderFeatures() {
     chips.push(chip('release', `${machine.release.name}@${machine.release.version}`, 'on'));
     chips.push(chip('guest memory', `${r.bits}-bit`, r.bits === 64 ? 'on' : 'off', `${build.file}${build.why ? ` (${build.why})` : ''}: ${r.bits === 64 ? 'RAM can exceed 4 GiB' : 'RAM limited to under 4 GiB'}`));
     chips.push(chip('RAM', r.ramMib >= 1024 ? `${(r.ramMib / 1024).toFixed(1)} GiB` : `${r.ramMib} MiB`));
-    chips.push(chip('cores', `${r.cores}${r.cores > 1 ? (r.threads ? ' at once' : ' taking turns') : ''}`, r.threads ? 'on' : '', r.cores > 1 && !r.threads ? 'no faster than one: this needs subimago-mt.wasm (make web) and a page that may share memory (localhost or https)' : ''));
+    const fewer = r.cores < +$('cores').value;
+    chips.push(chip('cores', `${r.cores}`, r.cores > 1 ? 'on' : '', fewer ? 'several need subimago-mt.wasm (make web), under 2 GiB of memory, and a page that may share memory (localhost or https)' : ''));
     const j = feat.jit;
     chips.push(chip('JIT', r.jit ? (j ? `on · ${j.blocks} blocks · ${(j.bytes / 1024).toFixed(0)} KiB` : 'on') : r.jitWhy === 'off' ? 'off (?nojit)' : r.jitWhy ?? 'off', r.jit ? 'on' : 'off', 'hot blocks compiled to wasm'));
     chips.push(chip('firmware', 'built-in', 'on', 'the emulator answers firmware calls (PSCI: starting cores, shutdown)'));
@@ -392,7 +393,7 @@ $('boot').onclick = async () => {
     show(await Machine.boot({
       release, secrets: secrets(), cores: +$('cores').value, memoryMib: +$('ram').value, spaceMib: +$('disk').value, cmdline: $('cmdline').value,
       network: networkFound && { token: $('token').value || undefined, allowPrivate: options.has('netprivate') },
-      loadAhead: $('load').value === 'ahead', jit: !options.has('nojit'), wide: options.has('wasm64'), threads: !options.has('nothreads'),
+      loadAhead: $('load').value === 'ahead', jit: !options.has('nojit'), wide: options.has('wasm64'),
     }));
     setStatus('booting…');
   } catch (e) {
