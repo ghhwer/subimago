@@ -51,7 +51,7 @@ export class Machine {
         serverUrl: absolute(url || './'),
       },
     }, [wasm]);
-    /** Which build it runs on: { file, why, threads }, see pickBuild(). */
+    /** Which build it runs on: { file, why, threads, warning? }, see pickBuild(). `warning`: why it has fewer cores than asked. */
     machine.build = build;
     /** What it was booted from: { name, version, bytes }. */
     machine.release = { name: release.name, version: release.version, bytes: chunks.reduce((n, c) => n + c.len, 0) };

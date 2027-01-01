@@ -104,6 +104,20 @@ test('the performance sidebar shows what goes through the relay', async (t) => {
   machine.reset();
 });
 
+test('asking for cores that the page cannot give is warned of', async (t) => {
+  if (!ready) return t.skip('needs jsdom and a built sdk/subimago.wasm');
+  const choose = (id, v) => { $(id).value = v; $(id).onchange(); };
+  // jsdom is not cross-origin isolated.
+  choose('cores', '4');
+  assert.ok(!$('coreswarning').hidden);
+  assert.match($('coreswarning').textContent, /one core.*cross-origin isolated.*Cross-Origin-Opener-Policy/);
+  choose('ram', '2048');
+  assert.match($('coreswarning').textContent, /2 GiB/);
+  choose('ram', '256');
+  choose('cores', '1');
+  assert.ok($('coreswarning').hidden);
+});
+
 test('a server without releases says what to do, and what is pushed shows', async (t) => {
   if (!ready) return t.skip('needs jsdom and a built sdk/subimago.wasm');
   await wait(() => /None yet.*subimago push/.test(picker.shadowRoot.textContent), 'nothing');

@@ -54,8 +54,9 @@ The same loop, built with shared memory and atomics (`make web-threads`, which n
   `examples/demo/serve.py` sends both. The server with the layers can be elsewhere: `subimago-server` allows it. The page must also be a secure context: localhost or https.
 
 In the page (`sdk/cores.js`, `sdk/core-worker.js`), *cores* under Boot options picks 1, 2, 4 or 8. More than one
-needs `sdk/subimago-mt.wasm` (built by `make web` if the toolchain can); without that module or shared memory, or with
-2 GiB of memory or more (there is no 64-bit build with shared memory), the machine has one core and the page says so. The machine's Worker waits for every core to report before its
+needs `sdk/subimago-mt.wasm` (built by `make web` if the toolchain can); 2 GiB of memory or more and several cores is an error: there is no 64-bit build with shared memory.
+Without that module or shared memory, the machine has one core, and
+the SDK says why: `machine.build.warning` after boot, `coresWarning()` before it, and the console. The demo shows it. The machine's Worker waits for every core to report before its
 first `sm_run`: that call blocks, and a browser starts nested Workers only while their parent is free. There is no
 automated test of the page's part: it needs a real browser.
 

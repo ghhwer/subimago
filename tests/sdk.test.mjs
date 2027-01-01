@@ -23,7 +23,7 @@ test('the demo uses the public API only, and the SDK knows nothing of the demo',
 });
 
 test('layers, stacks and kernels are no concern of an app', async () => {
-  assert.deepEqual(Object.keys(sdk).sort(), ['Machine', 'Remote', 'deleteSecret', 'dropReleases', 'hasMemory64', 'keptReleases', 'saveSecret', 'savedSecrets', 'secretFromFile']);
+  assert.deepEqual(Object.keys(sdk).sort(), ['Machine', 'Remote', 'coresWarning', 'deleteSecret', 'dropReleases', 'hasMemory64', 'keptReleases', 'saveSecret', 'savedSecrets', 'secretFromFile']);
   const m = await boot();
   for (const name of ['commit', 'stack', 'layers']) assert.ok(!(name in m), name);
 });
@@ -117,6 +117,18 @@ test('a machine is told where things are in absolute URLs, and gets only the sec
   assert.equal(m.network, start.net.relayUrl);
   assert.deepEqual(m.build, { file: 'subimago.wasm', why: 'default', threads: false });
   assert.deepEqual(m.release, { name: 'acme/python', version: '0.1.0', bytes: 23 });
+});
+
+test('a machine that cannot have the cores asked for says why', async (t) => {
+  const said = t.mock.method(console, 'warn', () => {});
+  const m = await boot({ cores: 4 });
+  assert.match(m.build.warning, /one core.*cross-origin isolated/);
+  assert.equal(m.build.threads, false);
+  assert.equal(said.mock.calls[0].arguments[0], m.build.warning);
+  // Too much memory for several cores is not a reason to give fewer.
+  const before = workers.length;
+  await assert.rejects(boot({ cores: 4, memoryMib: 2048 }), /2 GiB of memory or more and several cores/);
+  assert.equal(workers.length, before);
 });
 
 test('a machine has a network only if the app asks for one, and it may be that of another server', async () => {

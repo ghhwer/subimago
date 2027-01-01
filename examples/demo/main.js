@@ -1,4 +1,4 @@
-import { Machine, Remote, hasMemory64, keptReleases, dropReleases, savedSecrets, saveSecret, deleteSecret, secretFromFile } from '../../sdk/index.js';
+import { Machine, Remote, hasMemory64, keptReleases, dropReleases, savedSecrets, saveSecret, deleteSecret, secretFromFile, coresWarning } from '../../sdk/index.js';
 import { all as everyVersion } from './releases-panel.js';
 import './secrets-panel.js';
 import './changes-panel.js';
@@ -104,8 +104,7 @@ function renderFeatures() {
     chips.push(chip('release', `${machine.release.name}@${machine.release.version}`, 'on'));
     chips.push(chip('guest memory', `${r.bits}-bit`, r.bits === 64 ? 'on' : 'off', `${build.file}${build.why ? ` (${build.why})` : ''}: ${r.bits === 64 ? 'RAM can exceed 4 GiB' : 'RAM limited to under 4 GiB'}`));
     chips.push(chip('RAM', r.ramMib >= 1024 ? `${(r.ramMib / 1024).toFixed(1)} GiB` : `${r.ramMib} MiB`));
-    const fewer = r.cores < +$('cores').value;
-    chips.push(chip('cores', `${r.cores}`, r.cores > 1 ? 'on' : '', fewer ? 'several need subimago-mt.wasm (make web), under 2 GiB of memory, and a page that may share memory (localhost or https)' : ''));
+    chips.push(chip('cores', `${r.cores}`, build.warning ? 'off' : r.cores > 1 ? 'on' : '', build.warning ?? ''));
     const j = feat.jit;
     chips.push(chip('JIT', r.jit ? (j ? `on · ${j.blocks} blocks · ${(j.bytes / 1024).toFixed(0)} KiB` : 'on') : r.jitWhy === 'off' ? 'off (?nojit)' : r.jitWhy ?? 'off', r.jit ? 'on' : 'off', 'hot blocks compiled to wasm'));
     chips.push(chip('firmware', 'built-in', 'on', 'the emulator answers firmware calls (PSCI: starting cores, shutdown)'));
@@ -321,12 +320,19 @@ app.addEventListener('refresh-changes', askChanges);
 
 // ---- the machine ----
 
+/** Say it where it cannot be missed if the cores asked for are not the cores the machine gets. */
+function warnCores(text = +$('cores').value > 1 ? coresWarning({ memoryMib: +$('ram').value }) : null) {
+  $('coreswarning').textContent = text ?? '';
+  $('coreswarning').hidden = !text;
+}
+
 // Remembered from one visit to the next. A value that is not (or no longer) offered gives the first choice.
 for (const id of ['cores', 'ram', 'disk', 'load']) {
   const key = `subimago.${id}`, saved = localStorage.getItem(key);
   if ([...$(id).options].some((o) => o.value === saved)) $(id).value = saved;
-  $(id).onchange = () => localStorage.setItem(key, $(id).value);
+  $(id).onchange = () => { localStorage.setItem(key, $(id).value); warnCores(); };
 }
+warnCores();
 
 /** Show what a machine that was just started says. */
 function watchMachine() {
@@ -395,6 +401,7 @@ $('boot').onclick = async () => {
       network: networkFound && { token: $('token').value || undefined, allowPrivate: options.has('netprivate') },
       loadAhead: $('load').value === 'ahead', jit: !options.has('nojit'), wide: options.has('wasm64'),
     }));
+    warnCores(machine.build.warning ?? null);
     setStatus('booting…');
   } catch (e) {
     setStatus(e.message, true);
