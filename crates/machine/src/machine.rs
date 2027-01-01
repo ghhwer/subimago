@@ -4,7 +4,7 @@ use crate::psci::{self, PsciEnv};
 use crate::soc::{Soc, MAX_CORES, RAM_BASE};
 use std::sync::Arc;
 use subimago_core::{Bus, Cpu, Core, Stats, PPI_VTIMER};
-use crate::net::{Gateway, NetConfig, NetStats};
+use crate::net::{Gateway, NetConfig};
 use crate::vfs::{self, P9Server, Vfs};
 use crate::{virtio::Virtio9p, virtio_net::VirtioNet, virtio_vsock::VirtioVsock};
 
@@ -150,10 +150,6 @@ impl Machine {
         self.with_devices(|m| m.cpu.bus.vsock.as_mut().ok_or("no vsock device")?.deliver(frames))
     }
 
-    pub fn net_stats(&self) -> Option<NetStats> {
-        self.cpu.bus.net.as_ref().map(|n| n.gateway.stats)
-    }
-
     pub fn fs_stats(&self) -> Option<vfs::p9::P9Stats> {
         self.cpu.bus.virtio.as_ref().map(|v| v.server.stats)
     }
@@ -227,10 +223,6 @@ impl Machine {
 
     pub fn cores(&self) -> usize {
         self.cfg.cores
-    }
-
-    pub fn cores_running(&self) -> usize {
-        self.slots.iter().filter(|s| s.running).count()
     }
 
     pub(crate) fn switch_to(&mut self, h: usize) {

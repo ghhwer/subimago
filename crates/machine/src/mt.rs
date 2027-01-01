@@ -554,11 +554,6 @@ impl CoreRunner {
         self.cpu.jit_set_threshold(n);
     }
 
-    /// The CPU's address, as compiled code is handed it.
-    pub fn cpu_ptr(&mut self) -> u64 {
-        &mut self.cpu as *mut Cpu<CoreBus> as usize as u64
-    }
-
     /// Instructions this core has retired.
     pub fn instret(&self) -> u64 {
         self.cpu.h.retired()

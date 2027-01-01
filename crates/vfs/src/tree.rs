@@ -18,7 +18,6 @@ pub const EIO: i32 = 5;
 pub const EAGAIN: i32 = 11;
 pub const EBADF: i32 = 9;
 pub const EEXIST: i32 = 17;
-pub const EXDEV: i32 = 18;
 pub const ENOTDIR: i32 = 20;
 pub const EISDIR: i32 = 21;
 pub const EINVAL: i32 = 22;
@@ -26,7 +25,6 @@ pub const EFBIG: i32 = 27;
 pub const ENOSPC: i32 = 28;
 pub const EROFS: i32 = 30;
 pub const EMLINK: i32 = 31;
-pub const ERANGE: i32 = 34;
 pub const ENAMETOOLONG: i32 = 36;
 pub const ENOSYS: i32 = 38;
 pub const ENOTEMPTY: i32 = 39;
@@ -34,7 +32,6 @@ pub const EOPNOTSUPP: i32 = 95;
 
 pub type R<T> = Result<T, i32>;
 
-pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
 pub const S_IFLNK: u32 = 0o120000;
