@@ -93,13 +93,16 @@ pub extern "C" fn sm_create(ram_mib: u64, firmware: u64, fast_forward: u64) -> i
     sm_create_smp(ram_mib, firmware, fast_forward, 1)
 }
 
-/// Like `sm_create`, with `cores` cores (1 to 16). Several need the build with shared memory and a Worker each
-/// (`sm_mt_*`); the other builds give the machine one.
+/// Like `sm_create`, with `cores` cores (1 to 16). Several need a build with shared memory and a Worker each
+/// (`sm_mt_*`); the other builds refuse.
 #[no_mangle]
 pub extern "C" fn sm_create_smp(ram_mib: u64, firmware: u64, fast_forward: u64, cores: u64) -> i64 {
     with(|st| {
         if ram_mib.checked_mul(1 << 20).and_then(|b| usize::try_from(b).ok()).is_none() {
             return fail(st, format!("{ram_mib} MiB of guest RAM does not fit this {}-bit build; use the 64-bit module", usize::BITS));
+        }
+        if cores > 1 && !cfg!(target_feature = "atomics") {
+            return fail(st, format!("{cores} cores need a module with shared memory"));
         }
         st.machine = Some(Machine::new(MachineConfig {
             ram_mib: ram_mib as usize,

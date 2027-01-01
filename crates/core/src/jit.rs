@@ -2902,7 +2902,8 @@ fn module(t: &Target, base: usize, regions: &[(u32, u64, Vec<u8>)]) -> Vec<u8> {
     let wide = if t.mem64 { 4 } else { 0 };
     if t.shared {
         import(&mut im, "memory", &[0x02, wide | 3, 1]);
-        uleb(&mut im, 65536);
+        // No less than the maximum of the memory it is given (sdk/cores.js): 4 GiB, or 16 GiB with 64-bit addresses.
+        uleb(&mut im, if t.mem64 { 262144 } else { 65536 });
     } else {
         import(&mut im, "memory", &[0x02, wide, 1]);
     }

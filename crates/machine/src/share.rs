@@ -378,6 +378,11 @@ mod wasm {
         pub fn unpark(&self) {}
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    use core::arch::wasm32 as arch;
+    #[cfg(all(target_arch = "wasm64", target_feature = "atomics"))]
+    use core::arch::wasm64 as arch;
+
     /// The same on a futex word (WebAssembly `memory.atomic.wait32` and `notify`, which a Worker may block in).
     #[cfg(target_feature = "atomics")]
     #[derive(Default)]
@@ -393,12 +398,12 @@ mod wasm {
             }
             let ns = d.as_nanos().min(i64::MAX as u128) as i64;
             // Returns at once if the word is no longer 0 (a wake came in), after `ns` otherwise.
-            unsafe { core::arch::wasm32::memory_atomic_wait32(self.word.as_ptr() as *mut i32, 0, ns) };
+            unsafe { arch::memory_atomic_wait32(self.word.as_ptr() as *mut i32, 0, ns) };
             self.word.store(0, std::sync::atomic::Ordering::SeqCst);
         }
         pub fn unpark(&self) {
             self.word.store(1, std::sync::atomic::Ordering::SeqCst);
-            unsafe { core::arch::wasm32::memory_atomic_notify(self.word.as_ptr() as *mut i32, 1) };
+            unsafe { arch::memory_atomic_notify(self.word.as_ptr() as *mut i32, 1) };
         }
     }
 }

@@ -1,4 +1,4 @@
-import { Machine, Remote, hasMemory64, keptReleases, dropReleases, savedSecrets, saveSecret, deleteSecret, secretFromFile, coresWarning } from '../../sdk/index.js';
+import { Machine, Remote, hasMemory64, keptReleases, dropReleases, savedSecrets, saveSecret, deleteSecret, secretFromFile, coresProblem } from '../../sdk/index.js';
 import { all as everyVersion } from './releases-panel.js';
 import './secrets-panel.js';
 import './changes-panel.js';
@@ -104,7 +104,7 @@ function renderFeatures() {
     chips.push(chip('release', `${machine.release.name}@${machine.release.version}`, 'on'));
     chips.push(chip('guest memory', `${r.bits}-bit`, r.bits === 64 ? 'on' : 'off', `${build.file}${build.why ? ` (${build.why})` : ''}: ${r.bits === 64 ? 'RAM can exceed 4 GiB' : 'RAM limited to under 4 GiB'}`));
     chips.push(chip('RAM', r.ramMib >= 1024 ? `${(r.ramMib / 1024).toFixed(1)} GiB` : `${r.ramMib} MiB`));
-    chips.push(chip('cores', `${r.cores}`, build.warning ? 'off' : r.cores > 1 ? 'on' : '', build.warning ?? ''));
+    chips.push(chip('cores', `${r.cores}`, r.cores > 1 ? 'on' : ''));
     const j = feat.jit;
     chips.push(chip('JIT', r.jit ? (j ? `on · ${j.blocks} blocks · ${(j.bytes / 1024).toFixed(0)} KiB` : 'on') : r.jitWhy === 'off' ? 'off (?nojit)' : r.jitWhy ?? 'off', r.jit ? 'on' : 'off', 'hot blocks compiled to wasm'));
     chips.push(chip('firmware', 'built-in', 'on', 'the emulator answers firmware calls (PSCI: starting cores, shutdown)'));
@@ -320,8 +320,9 @@ app.addEventListener('refresh-changes', askChanges);
 
 // ---- the machine ----
 
-/** Say it where it cannot be missed if the cores asked for are not the cores the machine gets. */
-function warnCores(text = +$('cores').value > 1 ? coresWarning({ memoryMib: +$('ram').value }) : null) {
+/** Say before Boot is pressed that it will fail, where it cannot be missed. */
+function warnCores() {
+  const text = +$('cores').value > 1 ? coresProblem() : null;
   $('coreswarning').textContent = text ?? '';
   $('coreswarning').hidden = !text;
 }
@@ -401,7 +402,6 @@ $('boot').onclick = async () => {
       network: networkFound && { token: $('token').value || undefined, allowPrivate: options.has('netprivate') },
       loadAhead: $('load').value === 'ahead', jit: !options.has('nojit'), wide: options.has('wasm64'),
     }));
-    warnCores(machine.build.warning ?? null);
     setStatus('booting…');
   } catch (e) {
     setStatus(e.message, true);

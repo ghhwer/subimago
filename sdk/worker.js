@@ -2,7 +2,7 @@
 //
 // Started by Machine (machine.js), which speaks this protocol. URLs in it are absolute: here, a relative one would not mean what it does in the page.
 //
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is the build with shared memory, which several cores need), fs?: {base, layers, blobs, params: {NAME: value}, spaceMib?, serverUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
+// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (wasm is a build with shared memory, which several cores need), wide? (with 64-bit memory), fs?: {base, layers, blobs, params: {NAME: value}, spaceMib?, serverUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
 // worker -> main: {type:'output', data} | {type:'guest', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'error', message}
 import { Subimago, TICKS_PER_MS } from './emulator.js';
 import { NetBridge } from './net.js';
@@ -201,8 +201,8 @@ onmessage = async (e) => {
   const m = e.data;
   try {
     if (m.type === 'start') {
-      const shared = m.threads ? await loadShared(m.wasm) : null;
-      const cores = shared ? m.cores : 1; // what the machine gets, whatever was asked
+      const shared = m.threads ? await loadShared(m.wasm, m.wide) : null;
+      const cores = m.cores ?? 1;
       sm = (shared?.sm ?? await Subimago.load(m.wasm)).create({ ramMib: m.ramMib ?? 256, firmware: true, fastForward: false, cores });
       if (shared) slice = SLICE * cores; // counted over all of them
       // Compile hot blocks to wasm (see crates/core/src/jit.rs). `nojit` turns it off.

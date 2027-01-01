@@ -4,6 +4,7 @@
 sdk/subimago.wasm
 sdk/subimago64.wasm
 sdk/subimago-mt.wasm
+sdk/subimago-mt64.wasm
 node_modules
 package-lock.json
 recipes/*.tgz

@@ -2,7 +2,7 @@
 // examples/demo uses nothing else (tests/sdk.test.mjs checks that). What a release is made of is no concern of an app's.
 
 export { Machine } from './machine.js';
-export { coresWarning } from './builds.js';
+export { coresProblem } from './builds.js';
 export { Remote } from './remote.js';
 export { hasMemory64 } from './emulator.js';
 

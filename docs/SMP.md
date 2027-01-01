@@ -40,7 +40,8 @@ such signal, so there each core asks for its parent at least every 100 ms.
 
 ### In the browser: Workers
 
-The same loop, built with shared memory and atomics (`make web-threads`, which needs `rust-src` as the wasm64 build does):
+The same loop, built with shared memory and atomics, for 32- and 64-bit memory (`make web-threads`, which needs `rust-src` as
+the wasm64 build does):
 
 - The module **imports** its memory (shared memory must be created by the host). The ordinary modules import only the
   clock, and there is a test that says so.
@@ -54,9 +55,9 @@ The same loop, built with shared memory and atomics (`make web-threads`, which n
   `examples/demo/serve.py` sends both. The server with the layers can be elsewhere: `subimago-server` allows it. The page must also be a secure context: localhost or https.
 
 In the page (`sdk/cores.js`, `sdk/core-worker.js`), *cores* under Boot options picks 1, 2, 4 or 8. More than one
-needs `sdk/subimago-mt.wasm` (built by `make web` if the toolchain can); 2 GiB of memory or more and several cores is an error: there is no 64-bit build with shared memory.
-Without that module or shared memory, the machine has one core, and
-the SDK says why: `machine.build.warning` after boot, `coresWarning()` before it, and the console. The demo shows it. The machine's Worker waits for every core to report before its
+needs `sdk/subimago-mt.wasm`, or from 2 GiB of memory `sdk/subimago-mt64.wasm` (`make web` builds both if the toolchain
+can). Nothing is given less than it asks for: without that module, or on a page that may not share memory, booting fails.
+`coresProblem()` of the SDK says beforehand whether the page may, and the demo shows it. The machine's Worker waits for every core to report before its
 first `sm_run`: that call blocks, and a browser starts nested Workers only while their parent is free. There is no
 automated test of the page's part: it needs a real browser.
 

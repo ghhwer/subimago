@@ -6,6 +6,7 @@
 //! skipped. Several cores run at the same time, as processes or in wasm as Workers, on the host's clock.
 
 #![cfg_attr(all(target_family = "wasm", target_feature = "atomics"), feature(stdarch_wasm_atomic_wait))]
+#![cfg_attr(all(target_arch = "wasm64", target_feature = "atomics"), feature(simd_wasm64))]
 
 mod clock;
 mod dtb;

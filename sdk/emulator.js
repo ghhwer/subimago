@@ -141,7 +141,7 @@ export class Subimago {
    *   firmware: answer PSCI calls, as Linux needs. fastForward: the guest's time is counted in instructions, and idle time is
    *   skipped instantly (tests); false: it is the real time, run() returns 'sleep' and the host waits sleepTicks / TICKS_PER_MS milliseconds.
    *   cores: how many cores the guest sees (1 to 16). Several need the module with shared memory and a Worker each (cores.js);
-   *   the other modules give the machine one.
+   *   the other modules refuse.
    */
   create({ ramMib = 256, firmware = true, fastForward = true, cores = 1 } = {}) {
     if (cores > 1) this._check(this.x.sm_create_smp(ramMib, firmware ? 1 : 0, fastForward ? 1 : 0, cores));

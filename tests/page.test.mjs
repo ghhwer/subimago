@@ -110,10 +110,7 @@ test('asking for cores that the page cannot give is warned of', async (t) => {
   // jsdom is not cross-origin isolated.
   choose('cores', '4');
   assert.ok(!$('coreswarning').hidden);
-  assert.match($('coreswarning').textContent, /one core.*cross-origin isolated.*Cross-Origin-Opener-Policy/);
-  choose('ram', '2048');
-  assert.match($('coreswarning').textContent, /2 GiB/);
-  choose('ram', '256');
+  assert.match($('coreswarning').textContent, /cannot have several cores.*cross-origin isolated.*Cross-Origin-Opener-Policy/);
   choose('cores', '1');
   assert.ok($('coreswarning').hidden);
 });
