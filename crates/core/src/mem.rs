@@ -183,7 +183,6 @@ impl Core {
         self.select_context();
     }
 
-    /// Forget every translation.
     pub(crate) fn tlb_flush_all(&mut self) {
         let t = &mut self.tlb;
         t.kernel = Space { asid: 0, epoch: 0, jepoch: 0 };

@@ -606,7 +606,7 @@ unsafe fn rmw(p: *mut u8, size: u8, b: u64, op: u8, m: u64, shared: bool) -> u64
     }
 }
 
-/// Compare and swap; returns what was there.
+/// Returns what was there.
 unsafe fn cas(p: *mut u8, size: u8, old: u64, new: u64, shared: bool) -> u64 {
     use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
     if !shared {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The web server of the demo app, on this computer only: its files and, until it comes from npm, the SDK.
+"""The web server of the demo app, on this computer only: its files and the SDK.
 
 Usage: serve.py PORT SERVER    SERVER: the address of the subimago-server, which the app reads from config.json
 

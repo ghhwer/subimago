@@ -1,18 +1,16 @@
 //! Several cores, which run at the same time. Natively each is a process, forked from the one
-//! that owns the machine once it is booted, and time is the host's clock. Wasm builds with shared memory
-//! (`+atomics`) run each core in a Worker that calls the `sm_mt_*` exports (crates/web). Whoever calls [`Machine::run`] serves the virtio devices and the network meanwhile
-//! and returns to its caller whenever there is something for the embedder to do.
+//! that owns the machine once it is booted. In wasm each runs in a Worker that calls the `sm_mt_*`
+//! exports (crates/web). Time is the host's clock. Whoever calls [`Machine::run`] serves the virtio
+//! devices and the network meanwhile, and gets control back whenever there is something to do.
 //!
-//! What is shared: guest RAM (read and written in place; the guest's atomics are the host's), and
-//! the devices with the interrupt controller, behind one lock. Everything else belongs to a core:
-//! registers, TLB, decoded blocks and compiled code. So a broadcast invalidation is a request in
-//! the other cores' queues, and the DSB after it waits until they have served it, except for cores
-//! that cannot notice: those asleep, and those running another address space than the one
-//! concerned. They serve their queue before they wake or switch to it.
+//! What the cores share is in docs/SMP.md. Registers, TLB, decoded blocks and compiled code are not
+//! shared, so a broadcast invalidation is a request in the other cores' queues, and the DSB after it
+//! waits until they have served it, except for cores that cannot notice: those asleep, and those
+//! running another address space than the one concerned. They serve their queue before they wake or
+//! switch to it.
 //!
-//! Processes have RAM, [`Shared`] and the interrupt controller in memory they have in common. The other
-//! devices are the parent's alone: a core leaves what it wants from them in its `Call`, and
-//! [`Machine::run`] does it.
+//! Of the devices, processes share only the interrupt controller. The others are the parent's: a core
+//! leaves what it wants from them in its `Call`, and [`Machine::run`] does it.
 //!
 //! Not deterministic. A machine with one core runs on its caller's thread instead (machine.rs).
 
@@ -122,7 +120,6 @@ pub struct Shared {
     boot: Lock<Vec<Option<Core>>>,
 }
 
-/// What the cores hold on to.
 pub type SharedSeg = Seg<Shared>;
 
 unsafe impl Send for Shared {}
@@ -148,7 +145,6 @@ impl Shared {
         self.kick_device();
     }
 
-    /// Whether the machine is going away.
     fn quitting(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         if crate::share::orphaned() {
@@ -563,7 +559,6 @@ impl CoreRunner {
         self.cpu.jit_set_threshold(n);
     }
 
-    /// Instructions this core has retired.
     pub fn instret(&self) -> u64 {
         self.cpu.h.retired()
     }

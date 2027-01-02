@@ -59,8 +59,8 @@ pub(crate) mod f {
     pub const FCMP: u32 = 6;
 }
 
-/// One core's state. Swapped into a [`Cpu`] to hand a core over to another; decoded
-/// and compiled code is shared, as it is keyed by physical address.
+/// One core's state. It can move to another [`Cpu`] (`swap_core`), as that of core 0 does once it is booted, if it gets a
+/// process or Worker of its own. Decoded and compiled code stays behind.
 #[repr(C)] // compiled code reads and writes the leading fields by offset
 pub struct Core {
     /// x0..x30, the current stack pointer, the slot writes to xzr go to, and a constant zero.
@@ -94,7 +94,6 @@ pub struct Core {
     pub(crate) daif: u64,
     /// The interrupt controller signals an interrupt.
     pub irq: bool,
-    /// Waiting for an interrupt.
     pub wfi: bool,
     /// Exclusive monitor: physical address, size and the value read.
     pub(crate) mon: Option<(u64, u8, [u64; 2])>,
@@ -146,7 +145,6 @@ impl Core {
         h
     }
 
-    /// Instructions retired so far.
     #[inline]
     pub fn retired(&self) -> u64 {
         self.icount + (self.slice - self.left) as u64

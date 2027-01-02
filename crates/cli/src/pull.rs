@@ -127,7 +127,6 @@ fn files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-/// The digest that a file has in it.
 fn read_digest(file: &Path) -> Result<String, String> {
     let text = at(file, std::fs::read_to_string(file))?.trim().to_string();
     if parse_hex(&text).is_some() { Ok(text) } else { Err(format!("{}: not a digest", file.display())) }

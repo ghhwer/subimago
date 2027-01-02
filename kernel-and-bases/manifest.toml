@@ -1,13 +1,8 @@
-# The kernel and the bases: what runs in the machine and is not made in a project. Each has a version of its own, and a folder here that builds it.
+# The kernel and the bases, in the versions that a project gets if it names none. README.md has the steps to a new one: what a published
+# version is never changes.
 #
 #   version         `alpine` 3.25.1 is `FROM alpine:3.25.1` in a recipe, and subimago-alpine-3.25.1.tar.gz in the release kernel-and-bases on GitHub.
-#                   .github/workflows/kernel-and-bases.yml puts it there. What a published version is never changes: for any change there is a
-#                   new one, such as 3.25.1-2.
-#   archive         the SHA-256 of the published download. The command line is built with it, and trusts no other for this version. Take the line
-#                   out when the version changes, and put the new one in when that is published: no Subimago is released without.
-#   source          what it is built from, and its SHA-256.
-#
-# A project that names no version gets these. README.md has the steps.
+#   archive         the SHA-256 of that download. The command line is built with it, and trusts no other for this version.
 
 [kernel]
 about = "Linux, and the initramfs that starts it, with busybox and musl of Alpine and Subimago's agent"

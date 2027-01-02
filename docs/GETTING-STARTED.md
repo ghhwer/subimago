@@ -47,7 +47,7 @@ Then `apk add` and `wget` work in it.
 
 There is a new file now, `subimago.lock`. It says exactly which kernel and which base the project uses, and gets a line for another base when you
 first use one. Put it in git, with `subimago.toml`. `.subimago` has a `.gitignore` of its own that keeps it out. Whoever clones the project
-gets the same kernel and bases, and makes the layers with `subimago build`. So you can delete `.subimago` too.
+gets the same kernel and bases, and makes the layers with `subimago build`. So you can delete `.subimago` too. [Projects](PROJECTS.md) has the details.
 
 ## 4. Build a layer
 
@@ -91,8 +91,8 @@ subimago layer show hello-python
 subimago layer remove hello-python
 ```
 
-`layer list` shows this project's layers. All of this stays on your computer. What a recipe can do is in the
-[README](../README.md#building-layers-from-a-recipe), and `subimago help` lists every command.
+`layer list` shows this project's layers. All of this stays on your computer. What a recipe can do is in [Recipes](RECIPES.md), and `subimago help` lists
+every command.
 
 ## 6. Release it to a web app
 
@@ -127,11 +127,8 @@ subimago build                     # you removed the layer in step 5
 subimago push
 ```
 
-An app with the [SDK](../README.md#the-sdk) now boots `acme/greeter`, and knows nothing of layers or recipes. More about both sides:
-[Make a release](RELEASES.md) and [Run a server](SERVER.md).
-
-The SDK is `subimago-sdk-0.1.0.tar.gz`, [among the downloads](https://github.com/ghhwer/subimago/releases/latest). To see the demo app with your browser, clone the repository and run `make serve`
-([from source](../README.md#the-page-from-source)).
+An app with [the SDK](SDK.md) now boots `acme/greeter`, and knows nothing of layers or recipes. To see one, clone the repository and run
+[the demo app](../examples/demo/README.md). More about both sides: [Make a release](RELEASES.md) and [Run a server](SERVER.md).
 
 ## From source
 

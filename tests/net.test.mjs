@@ -1,5 +1,5 @@
 // The guest's network end to end: Linux in wasm, the gateway, sdk/net.js, the real
-// server and real sockets. Needs `make linux layer web` and `cargo build -p subimago-server`
+// server and real sockets. Needs `make linux layer`, `make wasm-modules` and `cargo build -p subimago-server`
 // (skipped otherwise). Also covers the relay's lookup and flow-control frames directly.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -62,7 +62,7 @@ test('relay: names resolve, and a stream sends no more than its window', async (
 
 test('Linux in wasm reaches a server through the relay', async (t) => {
   const file = process.env.WASM ?? `${root}target/${target}/release/subimago_web.wasm`;
-  if (!relay || !existsSync(`${linux}store/names/alpine.digest`) || !existsSync(file)) return t.skip('needs `make linux layer web` and the server binary');
+  if (!relay || !existsSync(`${linux}store/names/alpine.digest`) || !existsSync(file)) return t.skip('needs `make linux layer`, `make wasm-modules` and the server binary');
   const sm = (await Subimago.load(readFileSync(file))).create({ ramMib: 256, fastForward: true });
   sm.enableJit();
   const base = readFileSync(`${linux}store/names/alpine.digest`, 'utf8').trim();

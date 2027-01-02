@@ -1,7 +1,7 @@
 # A layer that asks for values at boot: a small program, and a config file with placeholders.
-#   subimago build recipes/example_template.recipe --no-net
-# Then choose the layer in the page, which asks for USER_NAME and API_KEY, and run `hello`. In a terminal,
-# pass --param USER_NAME --param API_KEY to `subimago run` (values come from the environment).
+#   subimago build recipes/example_template.recipe --no-net --name hello-key
+#   USER_NAME=Ada API_KEY=secret subimago run hello-key --param USER_NAME --param API_KEY
+# Then run `hello`.
 FROM alpine
 COPY example_template.sh /usr/bin/hello
 RUN sh -n /usr/bin/hello

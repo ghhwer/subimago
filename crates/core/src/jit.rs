@@ -1,9 +1,9 @@
 //! JIT for the browser build: hot regions of guest code to WebAssembly functions.
 //!
 //! WebAssembly cannot patch its own code, so the emulator never executes generated code itself. It
-//! *writes* a small wasm module for a hot region into an outbox; the host (JS) compiles it between
-//! `run()` slices and stores the function in the emulator's exported function table. From then on
-//! the dispatcher calls it through a function pointer (sdk/emulator.js).
+//! *writes* the functions of hot regions into an outbox, as a small wasm module; the host (sdk/emulator.js)
+//! instantiates that between `run()` slices, which puts them into the emulator's exported function table.
+//! From then on the dispatcher calls them through function pointers.
 //!
 //! A region is the hot block plus what its direct branches lead to on the same page, turned into
 //! structured control flow over the dominator tree: loops are wasm loops, forward branches wasm
@@ -108,7 +108,6 @@ impl<B: Bus> Cpu<B> {
         self.jit.chain = on;
     }
 
-    /// Hits before a block is compiled (tuning).
     pub fn jit_set_threshold(&mut self, n: u16) {
         self.jit.threshold = n.max(1) as u32;
     }
@@ -161,7 +160,7 @@ impl<B: Bus> Cpu<B> {
         self.h.jc_flush();
     }
 
-    /// Whether memory still holds what a region was made from; if not, it is dropped.
+    /// Whether memory still holds what a region was made from.
     pub(crate) fn jit_still_good(&self, slot: u32) -> bool {
         self.jit.regions[slot as usize].as_ref().is_some_and(|r| {
             let page = r.pa & !0xfff;
@@ -203,7 +202,7 @@ impl<B: Bus> Cpu<B> {
         self.jit_check_era();
     }
 
-    /// After another core's state was swapped in.
+    /// The jump cache must not lead to code from before a reset.
     pub(crate) fn jit_check_era(&mut self) {
         if self.h.era != self.jit.era {
             self.h.era = self.jit.era;
@@ -674,7 +673,6 @@ impl Gen<'_> {
     pub fn ops(&mut self, b: &[u8]) {
         self.c.extend_from_slice(b);
     }
-    /// A SIMD instruction.
     pub fn simd(&mut self, n: u32) {
         self.c.push(0xfd);
         uleb(&mut self.c, n as u64);

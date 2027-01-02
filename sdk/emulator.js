@@ -1,17 +1,16 @@
 // JS wrapper around subimago.wasm's C ABI. Works in a page, a Worker, or Node.
 
-/**
- * Whether this engine can run the 64-bit-memory build (wasm64 / memory64: >4 GiB of guest RAM).
- * The module is a tiny one declaring a 64-bit memory.
- */
 /** The clock the module imports, in milliseconds. All Workers of a page count from the same moment. */
 export const clock_ms = () => performance.timeOrigin + performance.now();
 
+/**
+ * Whether this engine can run the 64-bit-memory build (wasm64 / memory64), which big machines need.
+ * The module is a tiny one declaring a 64-bit memory.
+ */
 export const hasMemory64 = () => WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1]));
 
-// The module's ABI is 64-bit integers throughout (identical for the wasm32 and wasm64 builds), which
-// JS sees as BigInt. This presents plain numbers instead (a plain object: module exports are frozen); only values that really need 64 bits
-// (guest registers) stay BigInt.
+// The module takes and gives 64-bit integers, which are BigInt here. This presents plain numbers instead (a plain object: module
+// exports are frozen); only values that really need 64 bits (guest registers) stay BigInt.
 const RAW64 = new Set(['sm_pc', 'sm_reg']);
 function adapt(exports) {
   const x = {};
@@ -104,7 +103,6 @@ export class Subimago {
     const wide = typeof t.length === 'bigint';
     const ix = (n) => (wide ? BigInt(n) : n);
     const base = Number(t.grow(ix(this.x.sm_jit_slots())));
-    // Compiled blocks that tail-call each other need the host's tail-call support.
     const chain = !!this.raw.sm_jit_lookup && TAIL_CALLS && !this._noChain;
     this._check(this.x.sm_jit_enable(base, chain ? 1 : 0));
     this.jit = { table: t, base, ix, installed: 0, bytes: 0, installMs: 0, chain };
@@ -116,7 +114,7 @@ export class Subimago {
     const n = this.x.sm_jit_outbox_len();
     if (!n) return;
     const p = this.x.sm_jit_outbox_ptr();
-    const box = this.mem.slice(p, p + n); // copy: instantiating can't move it, but be safe
+    const box = this.mem.slice(p, p + n); // a copy, which is not shared memory
     const dv = new DataView(box.buffer, box.byteOffset, box.byteLength);
     for (let o = 0; o < n; ) {
       const idx = dv.getUint32(o, true);
@@ -213,12 +211,12 @@ export class Subimago {
         this._with(enc.encode(cmdline), (cp, cl) => this._check(this.x.sm_boot_linux(kp, kl, ip, il, cp, cl)))));
   }
 
-  /** Load a flat binary at the start of RAM and start there. */
+  /** Load a flat binary at the start of RAM and start there, in EL1. */
   loadFlat(bytes) {
     this._with(bytes, (p, l) => this._check(this.x.sm_load_flat(p, l)));
   }
 
-  /** Run up to `budget` instructions: 'budget' | 'idle' | 'exit' | 'reboot'. */
+  /** Run up to `budget` instructions. Returns why it stopped, one of STOP. */
   run(budget) {
     const r = STOP[this._check(this.x.sm_run(budget))];
     if (this.jit) {
@@ -287,7 +285,7 @@ export class Subimago {
     return Array.from({ length: n }, (_, i) => hex(all.subarray(i * 32, i * 32 + 32)));
   }
 
-  /** Mount base + layers (hex digests, bottom to top) as the guest's 9p root. Call before bootLinux.
+  /** Mount base + layers (hex digests, bottom to top; their manifests must be in the store) as the guest's 9p root. Call before bootLinux.
    *  `params`: { NAME: string | Uint8Array } for the layers' templates, whose chunks must be in the store by now.
    *  `draft`: a layer to put on top as if the guest had made those changes; the next commit covers it too.
    *  `spaceMib`: how much the guest can write (0: the default, 256). */

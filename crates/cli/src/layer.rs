@@ -1,8 +1,6 @@
-//! `subimago layer build DIR [--exclude PATH]... [--template PATH]...`: turn a host directory
-//! into a layer in the store and print its digest. Deterministic: ownership is
+//! `subimago layer build DIR`: turn a host directory into a layer. Deterministic: ownership is
 //! forced to root and mtimes to 0, so the same tree always gives the same digest.
 //! Device nodes, sockets and fifos are skipped; setuid/setgid bits are dropped.
-//! A `--template` file has `{{subimago:NAME}}` placeholders, filled in by whoever mounts the layer.
 
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};

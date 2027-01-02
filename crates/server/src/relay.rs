@@ -1,10 +1,4 @@
-//! Carries the machines' connections over plain HTTP, since a page can do nothing but `fetch()`. The protocol is in docs/RELAY.md:
-//!
-//! - `POST /v1/session` -> `{"id": ...}`
-//! - `POST /v1/session/{id}/exchange?wait=ms`: the client's frames in, the server's out, with an `X-Seq` header. Waits up to `wait` ms
-//! - `DELETE /v1/session/{id}`
-//!
-//! Frame: `kind:u8, stream:u32 BE, len:u32 BE, payload`.
+//! Carries the machines' connections over plain HTTP, since a page can do nothing but `fetch()`. The protocol is in docs/RELAY.md.
 
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, Request, State},
@@ -106,9 +100,7 @@ struct Session {
     notify: Notify,
     streams: Mutex<HashMap<u32, StreamEntry>>,
     last_seen: Mutex<Instant>,
-    /// Name lookups in progress.
     lookups: AtomicUsize,
-    /// Pings in progress.
     pings: AtomicUsize,
     /// Room left for DATA on its way to targets.
     outbound: Arc<Semaphore>,

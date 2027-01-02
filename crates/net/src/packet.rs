@@ -108,7 +108,6 @@ pub fn udp_frame(dst_mac: [u8; 6], src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port:
     ip_frame(dst_mac, src_ip, dst_ip, UDP, &u)
 }
 
-/// Is this ICMP message an echo request (a ping)?
 pub fn is_echo_request(p: &[u8]) -> bool {
     p.len() >= 8 && p[0] == 8 && p[1] == 0
 }

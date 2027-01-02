@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build image/cache/linux/initramfs-9p.cpio.gz, which goes with the kernel: busybox, the agent (crates/agent) and init, which mounts the layers
-# over virtio-9p, starts the agent and hands over to the base (docs/STORAGE.md, "Boot path").
+# over virtio-9p, starts the agent and hands over to the base.
 set -euo pipefail
 umask 022
 HERE="$(cd "$(dirname "$0")" && pwd)"

@@ -221,7 +221,6 @@ impl Gateway {
         }
     }
 
-    /// The next frame for the guest.
     pub fn pop_frame(&mut self) -> Option<Vec<u8>> {
         self.wire.tx.pop_front()
     }
@@ -230,7 +229,6 @@ impl Gateway {
         !self.wire.tx.is_empty()
     }
 
-    /// Whether there is anything for the host to carry out.
     pub fn has_commands(&self) -> bool {
         !self.commands.is_empty()
     }

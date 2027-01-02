@@ -93,9 +93,9 @@ const release = await new Remote('https://subimago.example').release('acme/pytho
 const machine = await Machine.boot({ release });
 ```
 
-`acme/python@0.1.0` stays at that version. See [the SDK](../README.md#the-sdk).
+`acme/python@0.1.0` stays at that version. The rest is in [The SDK](SDK.md).
 
 ## What is in it is public
 
-Whoever can reach the server can read every release on it. Keep keys out of layers: use [a placeholder](../README.md#layers-that-need-a-key), which whoever boots the
-release fills in.
+Whoever can reach the server can read every release on it. Keep keys out of layers: use [a placeholder](RECIPES.md#files-that-need-a-key), which whoever boots
+the release fills in.

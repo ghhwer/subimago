@@ -1,68 +1,42 @@
 # Several cores
 
-The guest can have up to 16 cores (`--cores N`, `cores` in the JavaScript API). They run at the same time: natively each
-in a process of its own, in wasm each in a Worker. There is nothing to choose.
+A machine can have up to 16 cores, which really run at the same time: in the terminal each in a process of its own, in a browser each in a Worker. There is
+nothing to choose but their number.
 
-| | One core (default) | Several |
+| | One core | Several |
 |---|---|---|
-| Runs | on the emulator's thread | each core in a process (Linux, macOS) or a Worker (wasm) |
-| Deterministic | with `fast_forward`: same input, same run, same instruction counts | no |
-| Guest time | the host's clock; with `fast_forward`, instructions retired | the host's clock |
-| Tests | `tests/jit.test.mjs` boots Linux in lock step with and without the JIT | an atomics test and Linux on 4 processes (`crates/machine/tests`); Linux and compiled atomics on 4 Workers (`make test-threads`) |
+| Runs on | the emulator's own thread or Worker | a process or Worker for each |
+| The guest's time is | the real one, or with `--fast-forward` counted in instructions | the real one |
+| Does the same again | with `--fast-forward` | never |
 
-## Time
+So tests that compare two runs, such as the one in lock step, use one core.
 
-`crates/machine/src/clock.rs` is the one place that reads the host's clock (natively the TSC, calibrated once; in wasm the
-function `clock_ms`, the module's only import besides its memory). It is read when the guest reads its counter or sets a timer,
-when a core sleeps or wakes, and every 131072 instructions to see whether a timer is due. Not more often, because on some
-hosts it takes microseconds. Workers' clocks can differ a little, so the latest time anyone was told is shared: it never goes back.
+## What the cores share
 
-## Shared and per core
+- **Memory** is read and written in place, and the guest's atomics are the host's. An exclusive store succeeds if memory still holds what the load read, so a
+  value that changed and changed back is not noticed.
+- **The interrupt controller** is behind a lock. An interrupt sets a flag of the core it is for, and wakes it.
+- **Everything else belongs to a core**: registers, TLB, decoded blocks and compiled code. To invalidate something everywhere, a core leaves a request with the
+  others, and waits until all that could notice have served it.
+- **Time** is the host's clock. It is read when the guest asks, when a core sleeps or wakes, and now and then to see whether a timer is due, because on some
+  hosts reading it takes microseconds. The clocks of two Workers can differ a little, so the latest time anyone was told is shared: it never goes back.
 
-`crates/machine/src/mt.rs` and `share.rs`. The caller of `Machine::run` services virtio and the network, and
-gets control back for console output or network requests. Each core runs a `Cpu<CoreBus>`.
+`crates/machine/src/mt.rs` has the loop that every core runs, and `share.rs` the locks and wake-ups.
 
-- **RAM** is read and written in place. Atomics and exclusive stores are host compare-and-swaps: a `stxr` succeeds if memory
-  still holds what the `ldxr` read, so ABA is not caught.
-- **Interrupts and invalidations** are flags: an interrupt sets the target's flag and wakes it; a broadcast `tlbi` or `ic` is a
-  request the target serves at its next slice.
-- **The interrupt controller** is shared, behind a lock.
+## In the terminal: processes
 
-### Natively: processes
+Each core is a process, forked before the guest starts. Memory and the interrupt controller are in a mapping that they share. The other devices belong to the
+parent: a core leaves what it wants from them, and `Machine::run` does it, so whoever embeds the machine has to keep calling that. If a core's process dies, the
+machine stops, and the cores die with the parent.
 
-There are no threads. Each core is a process forked before the guest starts. RAM, the cores' control blocks and
-the interrupt controller are in a mapping they share, with locks and wake-ups on futexes. The UART and virtio devices are
-the parent's: a core posts an access and `Machine::run` does it, so the embedder has to keep calling that. A core whose
-process dies stops the machine (exit code 101), and the cores die with the parent.
+## In a browser: Workers
 
-This is how the command line runs on Linux and macOS. On Linux the system kills a core whose parent dies; macOS has no
-such signal, so there each core asks for its parent at least every 100 ms.
+Each core has its own instance of the module, all on the same memory, and installs its compiled code in its own function table. The module imports that memory
+and a clock, and nothing else; there is a test that says so.
 
-### In the browser: Workers
-
-The same loop. Both modules (32- and 64-bit memory) are built with shared memory and atomics, for one core as for several
-(`make wasm-modules`, which needs `rust-src`: the standard library is built with atomics):
-
-- The module **imports** its memory (shared memory must be created by the host) and the clock, nothing else, and there is a
-  test that says so.
-- So **every** machine needs a page that may share memory: see the headers below.
-- One core runs on the emulator's own Worker, as natively on the emulator's own thread, with the large block cache. The
-  rest of this list is about several.
-- One instance of the module per core, each in its own Worker, all on the same memory. The page's emulator Worker boots the
-  machine, calls `sm_mt_prepare`, then `sm_run` as before. A core's Worker gives its instance a stack and TLS block from
-  the shared heap (`__stack_pointer`, `__wasm_init_tls`), calls `sm_mt_core_new(h)`, then `sm_mt_core_slice()` in a loop.
-  `scripts/threads-wasm.mjs` is a working driver in Node.
-- Each core installs its own compiled code (`sm_mt_jit_*`) into its own instance's function table.
-- Sleeping is `memory.atomic.wait32`/`notify`.
-- Serving the page needs `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`;
-  `examples/demo/serve.py` sends both. The server with the layers can be elsewhere: `subimago-server` allows it. The page must also be a secure context: localhost or https.
-
-In the page (`sdk/cores.js`, `sdk/core-worker.js`), *cores* under Boot options picks 1, 2, 4 or 8. A machine gets
-`sdk/subimago.wasm`, or from 2 GiB of memory `sdk/subimago64.wasm` (`make web` builds both). Nothing is given less than
-it asks for: without that module, or on a page that may not share memory, booting fails. `pageProblem()` of the SDK says
-beforehand whether the page may, and the demo shows it. The machine's Worker waits for every core to report before its
-first `sm_run`: that call blocks, and a browser starts nested Workers only while their parent is free. There is no
-automated test of the page's part: it needs a real browser.
-
-Checked by hand in Zen 1.26 (Firefox's engine): `sha256sum` of 32 MiB takes 6.3 s on one core, and four of them at once take 5.5 s on
-four.
+- **Every machine needs a page that may share memory**, with one core too: both builds of the module are made for it. What that asks of the page is in
+  [the SDK](SDK.md#add-it-to-your-site).
+- **The machine's Worker waits until every core has reported** before it starts. From then on it blocks, and a browser starts nested Workers only while their
+  parent is free.
+- `make test-threads` runs this in Node, with `scripts/threads-wasm.mjs` in the place of `sdk/cores.js`. The page's own part is not tested automatically: after
+  a change to it, try the [demo](../examples/demo/README.md) with several cores.

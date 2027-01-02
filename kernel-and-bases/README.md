@@ -21,6 +21,9 @@ flowchart LR
 
 To build all of them for this computer, into `image/cache/linux`, run `make linux layer`. A folder's scripts can also be run on their own.
 
+`make linux` also makes `initramfs.cpio.gz`, which has all of Alpine in memory and no layers. Only `make boot` and some tests use it: they boot without the
+filesystem, so that a failure points at the processor.
+
 ## A new version
 
 1. Change what you want to, give it a new `version` in `manifest.toml` and take out its `archive`. A change of our own files counts from the
