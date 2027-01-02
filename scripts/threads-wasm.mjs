@@ -1,5 +1,5 @@
-// Spike: the wasm module built with threads (shared memory, +atomics) booting Linux with a Worker
-// per core. The main thread is the device thread, as the page's emulator Worker would be.
+// Several cores without a browser: boots Linux in Node with a Worker per core, for `make test-threads` and for trying things.
+// The main thread does what the machine's own Worker does in a page.
 //
 //   make wasm-modules
 //   node scripts/threads-wasm.mjs [--cores 4] [--jit] [--script FILE] [--real-time] [--flat BIN] [--threshold N] [--mem MiB]

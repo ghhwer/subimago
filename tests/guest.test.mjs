@@ -8,7 +8,7 @@ import { Subimago, TICKS_PER_MS } from '../sdk/emulator.js';
 import { Guest } from '../sdk/guest.js';
 
 const root = new URL('../', import.meta.url).pathname;
-const linux = process.env.GUEST_IMAGES ?? `${root}image/cache/linux/`;
+const linux = process.env.GUEST ? `${process.env.GUEST}/` : `${root}image/cache/linux/`;
 const wasm = `${root}target/${process.env.WASM_TARGET ?? 'wasm32-unknown-unknown'}/release/subimago_web.wasm`;
 const missing = [wasm, `${linux}Image`, `${linux}initramfs-9p.cpio.gz`, `${linux}store/names/alpine.digest`].find((f) => !existsSync(f));
 const dec = new TextDecoder();

@@ -1,216 +1,128 @@
-# Subimago design (v0, living document)
+# Design
 
-## Shape
+How Subimago works inside, and why it is made like that. The comment at the top of each file says more about its part.
 
+## Goals
+
+- **Boot fast enough to feel disposable.** If spinning one up isn't cheaper than thinking about whether you should, the ephemerality is a gimmick.
+- **Real software support.** The measure of success is running an ordinary program that was never built with Subimago in mind, without patching it first.
+- **Hermetic.** A guest that can't reach the host can't damage it. The sandbox is the security boundary, and it's the whole boundary.
+- **Cheap at scale.** One is convenient. A thousand simultaneously should still be reasonable.
+- **Sized to the job.** Whoever starts a machine chooses its memory, its disk and its cores.
+
+Not goals:
+
+- Being a general-purpose desktop, a gaming platform, or a place to keep your data.
+- Persistence as a first-class feature. Durable state is opt-in, and stays opt-in.
+- Reimplementing the Linux ecosystem. Subimago runs existing software; it doesn't ask that software to change.
+
+## The parts
+
+```mermaid
+flowchart LR
+  subgraph browser["Browser"]
+    app["A web app"] <--> sdk["The SDK"]
+    sdk <--> wasm["In a Worker, subimago.wasm:<br>processor, devices, filesystem, gateway"]
+  end
+  sdk <-- "releases" --> server["subimago-server"]
+  wasm <-- "files, network" --> server
+  server <--> net(("Internet"))
 ```
- browser page ── xterm.js ─┐
-                           │ JS shim (thin, in a Worker)
- ┌─────────────────────────▼───────────────────────────────────┐
- │ subimago.wasm (Rust)                                         │
- │  core      AArch64: block-cached interpreter + wasm JIT       │
- │  devices   GICv3, timer, UART, virtio-9p, -net, -vsock       │
- │  netstack  userspace gateway: DHCP, DNS, TCP/UDP termination │
- └───────────────────────────────┬──────────────────────────────┘
-                                 │ Transport (trait; JS implements it)
-                  ┌──────────────┴───────────────┐
-                  │ relay service (HTTP/fetch)   │  ← the only thing that
-                  └──────────────┬───────────────┘    leaves the sandbox
-                              internet
-```
 
-The guest is a real Linux (aarch64, Alpine/musl userland). Nothing in it is
-patched; the guest sees an ordinary ethernet NIC.
+The module has no dependency but a WebAssembly engine: all it imports is its memory and a clock. Everything else goes through its caller, so the same machine
+runs in the command line, which reads files and opens sockets itself and needs no server.
 
-## Networking
-
-Browsers cannot open raw TCP/UDP sockets, so a guest that "reaches the
-network" needs a relay somewhere. Decisions:
-
-1. **virtio-net in the guest, userspace gateway in the WASM.** The guest gets
-   a NIC, DHCP lease and a DNS server, all answered by our Rust netstack
-   (built on `smoltcp`). The gateway terminates the guest's TCP
-   connections and UDP flows itself, so no raw frames ever leave the sandbox.
-2. **The gateway talks to the outside through a `Transport` trait**, not a
-   concrete socket API. One method set: open stream (host, port), send,
-   receive, close; plus datagrams and DNS lookup. JS implements it.
-3. **First transport: a `fetch()` relay** (docs/RELAY.md). One multiplexed
-   HTTP endpoint carries framed TCP streams, so it works from any page, Worker
-   or proxy-fronted host with no WebSocket support required. The relay is a
-   part of `subimago-server`, which the page is pointed at. Alternatives stay open behind the same trait: WebSocket/Wisp for lower
-   latency, WebTransport, or a native socket transport when the core runs
-   outside a browser (tests, CLI, server-side scale-out).
-4. **Hermetic by default.** No `Transport` means no NIC, and the guest cannot
-   reach the host or the network at all. A transport is opt-in per instance and
-   carries a policy (allow/deny host and port lists, rate and byte limits,
-   no RFC1918 / loopback targets by default). Policy is enforced in the
-   gateway *and* should be enforced by the relay; the relay is untrusted
-   infrastructure from the sandbox's point of view, not a security boundary
-   we depend on.
-5. **TLS stays in the guest.** The relay sees ciphertext, so `apk`, `pip`,
-   `npm` and `curl` work against real HTTPS servers without us touching
-   certificate handling. The rootfs ships a CA bundle.
-
-As built:
-
-- The gateway is sans-I/O: it takes ethernet frames and emits relay-protocol frames, so
-  the wasm module has no import for it and the host is the `Transport`.
-- The guest's SYN is held until the outside connection succeeds, so `connect` reports the
-  real result. DHCP and DNS are answered by hand-written code; smoltcp does ARP, ICMP echo
-  (to the gateway) and TCP. UDP flows and pings to other hosts are passed to the host
-  (`UDP` and `PING` frames), which the relay allows unless `--allow-udp false`.
-- Both directions are windowed (512 KiB per connection), and there are limits on
-  connections (128) and, if set, total bytes. Rate limits are not implemented.
-- Lookups return A records only; the guest has no IPv6 route out.
-- A networked guest needs two things from the host: entropy (device tree `rng-seed`,
-  without which TLS hangs in `getrandom`) and the date (`subimago.epoch=` on the kernel
-  command line, without which certificates look not yet valid).
-- A networked run is not deterministic, and idle time is not skipped while a connection
-  or lookup is open.
-
-Why not a full virtual L2 bridge to the relay? It is simpler on the wire, but
-the relay would then see guest frames and have to enforce isolation per
-instance. Terminating in the gateway keeps the policy point inside the
-sandbox and makes the thousand-instances-per-relay case cheap.
-
-## Storage
-
-The guest filesystem is an immutable base plus content-addressed diff layers, served
-by a VFS inside the WASM over virtio-9p, with layers fetched from an untrusted
-store. See docs/STORAGE.md.
-
-## Commands, terminals and files
-
-The host runs programs in the guest over virtio-vsock (`crates/machine/src/virtio_vsock.rs`), with a stream for each command,
-terminal or file operation. The guest's kernel brings the flow control, so one that is not read does not hold up the others.
-
-- **The agent** (`crates/agent`) is the other end: a static program in the initramfs, which copies it to `/run` and starts it
-  before the root's own init. So it needs nothing from the layers and is never committed. `proto.rs` has the records it
-  speaks, `sdk/guest.js` the host's side of them; `subimago build` uses them too.
-- **Only the host opens streams.** One from the guest is refused. The agent tries one when it is ready: until the device has
-  seen that, streams wait, so nothing has to be timed or repeated.
-- **Frames**, in the relay's format, carry the streams between the module and its host (`sm_vsock_take`, `sm_vsock_deliver`),
-  so the module has no import for it. Without `sm_vsock_attach` the device does not exist.
-- **Limits**: 64 streams, 256 KiB on the way in each direction of each, and 256 KiB of input a command has not read, which
-  leaves room for signals. The host treats everything that comes back as untrusted.
-- **Ends.** Each command has a session of its own. It is over when its own process ends, whatever that left running. When the
-  host leaves first (a closed terminal, a timeout), the whole session gets SIGHUP or SIGTERM, and SIGKILL two seconds later.
-- A command asked for during boot waits for the network's lease, if there is a card, for at most 8 seconds.
-
-`exec(['true'])` takes about 16 ms on the development machine, and output arrives at about 4 MB/s, a little less than
-what a pipe between two programs in the guest does (Node 25, wasm32).
-
-## Status
-
-Linux 6.12 boots with an Alpine userland in the browser, under Node and natively; the layered filesystem streams and commits;
-networking works through the relay; Python and Node run. What is missing is under each section below.
-
-## Execution engine
-
-The guest's processor is AArch64: EL0 and EL1 of ARMv8.0 with Advanced SIMD and its AES, SHA-1, SHA-256 and `PMULL`
-instructions, plus LSE atomics and CRC32. `Cpu::run` interprets decoded blocks and enters compiled code where there is some.
-
-- **Blocks** are runs of decoded instructions on one physical page, keyed by physical address, so aliases share them. They are
-  dropped when the guest invalidates its instruction cache.
-- **Wasm JIT** (`crates/core/src/jit.rs`, `jit_simd.rs`). WebAssembly cannot patch its own code, so the emulator *writes* a wasm
-  module into an outbox and the host compiles it between `run()` slices. All regions found in one slice are one module, which
-  puts its functions into the emulator's own function table itself. The emulator has no import for that; compiled code imports
-  the emulator's memory and a few helpers.
-  - A *region* is a hot block (2400 hits) and what its direct branches reach on the same physical page, up to 400
-    instructions. The dominator tree gives structured control flow, so guest loops are wasm loops, and registers stay in
-    wasm locals.
-  - Flags are never computed eagerly: the operands are kept, and a condition becomes one wasm comparison of them.
-  - Loads and stores probe the software TLB inline. Misses, devices and faults call helpers that are the interpreter's own
-    code, as do system instructions, atomics and the rarer SIMD.
-  - NEON maps to wasm SIMD where the two agree. Every NaN result goes to the interpreter's code.
-  - AES and the SHA message schedules are wasm SIMD too; AES's byte substitution is computed with shuffles, without a table
-    in memory. The SHA rounds and `PMULL` are calls.
-  - Regions tail-call each other through a jump cache, when the host supports tail calls.
-  - Compiled code may run past the end of a slice by a straight stretch of a region.
-- **No native JIT**: the CLI interprets, at about 165 MIPS.
-- **32- and 64-bit builds.** The same source builds for `wasm32` and `wasm64` (memory64, a tier-3 Rust target: `make web` needs
-  the `rust-src` component for both, as their memory is shared between Workers: [SMP](SMP.md)). The wasm64 build lets guest RAM reach 2 GiB and more; it pays
-  for explicit bounds checks. Every integer crossing the JS boundary is 64-bit in both builds, so JS sees one ABI (BigInt);
-  `sdk/emulator.js` adapts it to numbers. Firefox copies the whole of a 64-bit memory whenever it grows, so that build's allocator
-  (`crates/web/src/grow.rs`) grows it 128 MiB at a time.
-
-Guest workloads are measured with `make bench` (`scripts/bench.mjs`). Node 25, wasm32, seconds:
-
-| | |
+| Path | Contents |
 |---|---|
-| shell loop, 100,000 passes | 4.9 |
-| `sha256sum` of 32 MiB | 4.5 |
-| Python: start / import json, re, asyncio | 1.25 / 4.7 |
-| Python: integer loop / float loop / JSON | 2.1 / 1.4 / 2.5 |
-| Node: start / integer loop / JSON | 2.1 / 1.6 / 1.5 |
-| `npm --version` | 7.1 |
+| `crates/core` | the AArch64 processor: interpreter, FP and SIMD, MMU, and the compiler to WebAssembly |
+| `crates/machine` | RAM, interrupt controller, timer, UART, virtio, firmware calls, device tree |
+| `crates/vfs` | the layered filesystem and its 9P server |
+| `crates/net` | the guest's gateway, and the format in which its traffic leaves the module |
+| `crates/web` | the WebAssembly interface |
+| `crates/cli` | `subimago`: runs machines, builds layers, pushes releases |
+| `crates/server` | `subimago-server`: keeps releases, and gives web apps those and a network |
+| `crates/store` | a project's layers, and the format of a release: what those two share |
+| `crates/agent` | runs in the guest: starts commands and terminals, and handles files for the host |
+| `crates/term` | how both programs write to a terminal |
+| `sdk/`, `examples/demo` | the SDK, and an app built on it |
+| `kernel-and-bases/` | what builds the kernel and the bases |
 
-`openssl speed` in 16 KiB blocks, MB/s, against the same build without the crypto instructions:
+## Processor
 
-| | wasm32 before | wasm32 | CLI before | CLI |
-|---|---|---|---|---|
-| AES-256-GCM | 8 | 32 | 2 | 30 |
-| SHA-256 | 10 | 60 | 4 | 52 |
+The guest sees ARMv8.0 in 64-bit mode, with Advanced SIMD, the AES, SHA-1, SHA-256 and `PMULL` instructions, and a little of what came later: LSE atomics,
+CRC32, `LDAPR` and `FJCVTZS`. It is ARM because some software only comes as ARM binaries, and a core of our own because everything in it is laid out for
+compiling to WebAssembly.
 
-BusyBox's own `sha256sum` does not use them.
-
-Not implemented:
-
-- FP exception flags other than QC, rounding modes other than nearest for arithmetic, flush-to-zero.
-- Everything after ARMv8.0 except LSE atomics and CRC32: no SHA-512 or SHA-3, FP16 arithmetic, DotProd, PAN or SVE. The guest is told
-  so, and programs that check run without; binaries built for a later baseline will not.
-- 32-bit ARM programs.
+- **The interpreter is the reference.** It runs blocks of decoded instructions, which are kept by physical address, so that all mappings of a page share them.
+- **In the browser, blocks that run often are compiled** to WebAssembly (`crates/core/src/jit.rs`). A module cannot change its own code, so the emulator writes
+  another one and its host instantiates that between two slices of work. Registers live in wasm locals, and guest loops become wasm loops. What is rare calls
+  the interpreter's own code, so that there is one implementation of it. The command line only interprets.
+- **Two builds**, with 32- and 64-bit memory. The second can have 2 GiB of guest memory and more, and pays for it with explicit bounds checks. Both have the
+  same interface to JavaScript.
 
 ## Machine
 
-RAM at 0x4000_0000, a GICv3 at 0x0800_0000, a 16550 UART at 0x0900_0000, virtio-9p, virtio-net and virtio-vsock at 0x0a00_0000, a test finisher at
-0x0b00_0000, a 10 MHz virtual timer, and PSCI over HVC answered by the emulator, so there is no firmware blob.
+An interrupt controller (GICv3), a timer, a UART for the console, and virtio devices for the disk, the network and the agent. The emulator itself answers the
+firmware's calls, so there is no firmware. Several cores are in [Several cores](SMP.md), and the disk is in [Storage](STORAGE.md).
+
+## Network
+
+A browser cannot open sockets, so a machine in a page needs a relay. What it does not need is trust in one:
+
+- **The gateway is in the module.** The guest has an ordinary network card. The gateway gives it an address, answers its DNS, and ends its TCP connections and
+  UDP flows. What leaves the sandbox is never the guest's packets, but requests such as "open a connection to this host". They are
+  [the relay's frames](RELAY.md), which a page sends on with `fetch()` and the command line turns into sockets.
+- **No network unless it is given.** Without it the machine has no card at all. With it, the gateway refuses private addresses and, if asked, all but some
+  ports. The relay does so too, as it cannot know who is asking.
+- **TLS stays in the guest.** The relay sees where connections go, and only ciphertext of what they carry. Certificates are the guest's business, as on any
+  Linux.
+- **The guest gets the real result.** Its `connect` is held until the connection outside is there, or failed.
+
+Passing the guest's packets to a virtual switch in the relay would be simpler on the wire. But then the relay would see them all, and would have to keep
+machines apart.
+
+## Commands, terminals and files
+
+The host does not type into the console: it talks to a small agent in the guest, over virtio-vsock, with a stream for each command, terminal or file.
+
+- **The agent comes with the kernel's initramfs** and starts before the root's own init. So it needs nothing from the layers, and is never in one.
+- **Only the host opens streams.** A program in the guest cannot reach the host. What comes back is treated as untrusted.
+- **Each stream has its own flow control.** A command whose output nobody reads waits, and holds up no other.
+- **A command is over when its own process ends**, whatever it left running. When the host leaves first, all that the command started is ended.
+
+## Speed
+
+Seconds on the development machine, in January 2027. WebAssembly is the 32-bit build in Node (`make bench`), which compiles what runs often. The command line
+only interprets.
+
+| | WebAssembly | Terminal |
+|---|---|---|
+| Boot, until there is a shell | 0.6 | 0.6 |
+| Shell loop, 100,000 passes | 4.6 | 17.6 |
+| `sha256sum` of 32 MiB | 3.8 | 13.3 |
+| Python: start | 0.7 | 0.6 |
+| Python: import json, re and asyncio | 3.8 | 4.0 |
+| Python: integer loop, float loop, JSON | 2.0, 1.3, 2.2 | 5.4, 3.8, 5.1 |
+| Node: start | 1.6 | 1.7 |
+| Node: integer loop, JSON | 1.3, 1.4 | 3.3, 2.7 |
+| `npm --version` | 6.1 | 6.4 |
+
+A program that starts runs most of its code once, which is not worth compiling. All files were at hand here; in a page they are loaded first.
+
+`openssl` uses the processor's instructions for cryptography: in WebAssembly it does 30 MB/s of AES-256-GCM, and 52 MB/s of SHA-256. BusyBox's `sha256sum` does
+not use them.
 
 ## How the processor is tested
 
-- 5376 self-checking programs from GCC's test suite (C torture and NEON intrinsics; `make programs`), in the interpreter and with
-  nearly everything compiled. 4 are skipped: DotProd and flush-to-zero.
-- One of our own for the crypto instructions, against plain C written from the standards and published examples
-  (`tests/programs/crypto.c`), run the same two ways.
-- Linux in lock step with and without the JIT, on one core: all registers, flags, vectors and system registers after every
-  turn, RAM every 2000 turns.
-- Small bare-metal programs for interrupts, the timer, firmware calls and atomics between cores (`make baremetal`).
+- More than 5000 programs from GCC's test suite check themselves, interpreted and with nearly everything compiled. One of our own does so for the crypto
+  instructions.
+- Linux boots twice in lock step, with and without the compiler: all registers are compared after every turn, and memory now and then.
+- Small programs without an operating system test interrupts, the timer, firmware calls, and atomics between cores.
 
-## Seeing inside
+## What is missing
 
-The page's performance sidebar (`examples/demo/telemetry-panel.js`) shows the running totals the
-emulator keeps (`Cpu::stats`, `P9Stats`, `sm_stats`), how the worker's time
-splits between guest code, module installs, disk waits, idle and overhead, a
-map of which guest RAM pages hold data (scanned a slice at a time), and the
-layer downloads. The worker samples twice a second, only while the panel is
-open.
-
-## Machine size and limits
-
-We want three settings per instance, chosen by whoever starts it, from the page,
-the JavaScript API and the CLI.
-
-| Setting | Today | What it takes |
-|---|---|---|
-| **Memory** | `--mem` in the CLI, `ramMib` in the JavaScript API, 256 MiB to 4 GiB in the page (from 2 GiB with the wasm64 build) | asking the browser what it can allocate before offering it |
-| **Core count** | 1 to 16 in the CLI (`--cores`, a process each) and the JavaScript API (`cores`, a Worker each); 1, 2, 4 or 8 in the page | faster boot with several |
-| **Max MIPS** | none: the machine runs as fast as the host allows | the host pacing `run()` slices against a budget per unit of real time |
-
-**Max MIPS** is for keeping many instances from starving each other and the page.
-It should limit how fast a machine runs, not change what it computes. Guest time
-follows the host's clock, so a throttled guest would find itself slow, not its
-clock. Only tests and `--fast-forward` count time in instructions retired.
-
-**Multi-core** is real parallelism only (docs/SMP.md): processes natively, Workers in wasm. It is not deterministic, so
-lock-step testing uses one core.
-
-## Why our own core
-
-The module has no requirements beyond a WebAssembly engine, and the dispatch loop is built around the wasm JIT. ARM64
-because some software only comes as ARM binaries.
-
-## Open questions
-
-- What the guest runs: decided. Kernel built from a pinned 6.12 LTS tarball with a small configuration
-  (`kernel-and-bases/kernel/config`, no modules); userland is Alpine's minirootfs (musl + busybox).
-- Relay deployment: who runs it for users of a hosted page? Self-hosted
-  only for now.
+- **Processor:** 32-bit programs, and most of what came after ARMv8.0, such as SVE, SHA-512, DotProd and half-precision arithmetic. The guest is told so, and
+  programs that check do without; those built for a later version fail. Of floating point: exception flags other than `QC`, rounding modes other than to nearest
+  for arithmetic, and flush-to-zero.
+- **Speed limit:** a machine runs as fast as it can.
+- **Network:** nobody can connect to a machine. There is no IPv6, and no traceroute.

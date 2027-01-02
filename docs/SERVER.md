@@ -14,7 +14,8 @@ On Linux or macOS. It needs neither root nor the command line `subimago`:
 curl -fsSL https://github.com/ghhwer/subimago/releases/latest/download/install.sh | sh -s -- --server
 ```
 
-This one file is all that the server downloads. Kernels and layers arrive with the releases.
+This one file is all that the server downloads. Kernels and layers arrive with the releases. To build it from source instead, run
+`cargo build --release -p subimago-server` in this repository.
 
 ## Start it
 
@@ -68,13 +69,32 @@ WantedBy=multi-user.target
 Make the folder first, as that user: `sudo install -d -o subimago /var/lib/subimago-server`, then
 `sudo -u subimago subimago-server init --data /var/lib/subimago-server`.
 
-Who may do what:
+## Who may do what
 
 | | Who |
 |---|---|
 | Read releases | everybody who can reach the server |
 | Push releases | whoever has the push token, and never a web page |
-| Use the network | pages on the server's own computer, or the apps you name with `--app`. Read [who may use it](RELAY.md#who-may-use-it) first |
+| Use the network | pages on the server's own computer, or the apps you name |
+
+### Who may use the network
+
+Whoever can use it reaches the internet through your server, with its address. So reading releases does not give the right to it, and neither does the push
+token:
+
+| Option of `serve` | Lets in | Protects against |
+|---|---|---|
+| none | web pages on this computer (`localhost`), and programs that can reach the server | any other site that is open in your browser |
+| `--app https://app.example`, one or more | pages of that app | other sites that use your server for their machines |
+| `--network-token T` | whoever sends this token | everything without it, also programs that are not browsers |
+| `--no-network` | nobody | |
+
+`--app` goes by the `Origin` that browsers send, which a program can make up. A token in a public web app can be read by its visitors. So for an app that
+everybody can open, neither keeps out someone who means to use your server: limit what machines can reach with `--allow-ports 80,443` and a firewall, and how
+much with whatever is in front of the server.
+
+Machines reach the public internet only. `--allow-private` lets them reach the server's own network too: it is for developing, never for a server that others
+can reach. `--allow-udp false` turns off UDP and ping.
 
 ## What it stores
 
@@ -111,6 +131,6 @@ again**, not even with the same contents. If it was the newest, apps get the one
 came or was still in use less than a day ago, because a push may be under way or an app still loading. If a release is damaged it
 deletes nothing, and says which one.
 
-Both are only for who has the server's folder: the push token does not allow them. Run them as the user that the server runs as, for example
-`sudo -u subimago subimago-server prune --data /var/lib/subimago-server`. The server can go on running. **It does not prune by itself**: if you use `push --dev` a lot, run
+Both are only for who has the server's folder: the push token does not allow them. Run them as the user that the server runs as, for example `sudo -u subimago
+subimago-server prune --data /var/lib/subimago-server`. The server can go on running. **It does not prune by itself**: if you use `push --dev` a lot, run
 `prune` once a day, for example with cron.

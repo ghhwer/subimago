@@ -2,7 +2,7 @@
 
 use crate::Stop;
 
-/// What the calls need from the machine; the same for cores on one thread and on their own.
+/// What the calls need from the machine, whether it has one core or several.
 pub(crate) trait PsciEnv {
     fn cores(&self) -> usize;
     fn core_on(&self, core: usize) -> bool;

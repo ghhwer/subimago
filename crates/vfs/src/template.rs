@@ -9,7 +9,6 @@ const CLOSE: &[u8] = b"}}";
 
 /// Largest template file, before filling in.
 pub const MAX_TEMPLATE: u64 = 1 << 20;
-/// Largest value of one parameter.
 pub const MAX_VALUE: usize = 64 << 10;
 /// Most bytes all filled-in files of a stack may take: a small template can repeat a large value.
 pub const MAX_RENDERED: usize = 16 << 20;

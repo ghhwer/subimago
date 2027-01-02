@@ -1,12 +1,5 @@
-//! The releases that were pushed here, and the data they are made of, in a folder of the server's own:
-//!
-//! ```text
-//! server.toml                    the number of the folder's format, and a hash of the push token
-//! blobs/DIGEST                   kernels, initramfs, layers and their data, each once
-//! releases/acme/python/0.1.0     a release (`subimago_store::release`); `dev` is next to it
-//! removed/acme/python/0.0.9      a release that was removed, so that its version is not used again
-//! incoming/                      files on their way; emptied when the server starts
-//! ```
+//! The releases that were pushed here, and the data they are made of, in a folder of the server's own. docs/SERVER.md says what is in
+//! it. `dev` is a file next to the versions, and `incoming` is emptied when the server starts.
 //!
 //! A file in `blobs` was last written, or part of a release that was replaced or removed, at the time it was modified: `prune` goes by that.
 //!

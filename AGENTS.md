@@ -1,20 +1,22 @@
 # Working on Subimago
 
-Read [README.md](README.md) for what this is and how to build it,
-[docs/CONCEPTS.md](docs/CONCEPTS.md) for the words to use, [docs/DESIGN.md](docs/DESIGN.md) for the architecture,
-[docs/STORAGE.md](docs/STORAGE.md) and [docs/RELAY.md](docs/RELAY.md) for the
+Read [README.md](README.md) for what this is, [docs/CONCEPTS.md](docs/CONCEPTS.md) for the words to use,
+[docs/GETTING-STARTED.md](docs/GETTING-STARTED.md#from-source) for building it, and [docs/DESIGN.md](docs/DESIGN.md) for the
+architecture and where things are. [docs/STORAGE.md](docs/STORAGE.md) and [docs/RELAY.md](docs/RELAY.md) are about the
 filesystem and the relay.
 
 ## Commands
 
 | Command | Use |
 |---|---|
-| `make check` | fast type-check |
+| `make check` | fast type-check (needs `rustup target add wasm32-unknown-unknown`) |
 | `make test` | everything |
 | `make test-rust` / `test-web` / `test-relay` / `test-threads` / `test-install` | one part |
 | `make web` | rebuild the wasm modules the page serves |
+| `make serve` | the [demo app](examples/demo/README.md) with a server of its own |
 | `make bench` | time guest workloads in wasm (builds the Python and Node layers first) |
 
+- `make help` lists all targets. What is in JavaScript, the tests and `make bench`, needs a recent Node: 25 works, and GitHub uses 26.
 - `cargo build` and `make test-web` do **not** update `sdk/*.wasm`. Run `make web`
   before trying a change in the browser.
 - `.github/workflows/tests.yml` tests and `downloads.yml` builds the programs and the SDK that are offered for download, for a version tag or by hand. Keep them apart: no
@@ -40,11 +42,10 @@ be built there too.
 |---|---|
 | `make programs` | the instruction-set programs (interpreter and JIT) and the bare-metal machine tests; `make baremetal` builds only the latter |
 | `make linux` | Linux boot, JIT lock-step, process and multi-core wasm tests |
-| `make linux layer web` | guest networking test (`tests/net.test.mjs`) |
 | `make linux layer`, `rust-src`, the musl Rust target of this machine and Docker | installing (`make test-install`; the target and Docker on Linux only) |
-| `make linux layer` | layered filesystem tests, and commands, terminals and files in a real guest (`tests/guest.test.mjs`) |
+| `make linux layer` | layered filesystem tests, the guest's network (`tests/net.test.mjs`), and commands, terminals and files in a real guest (`tests/guest.test.mjs`) |
 | `rustup target add aarch64-unknown-linux-musl` | building the guest's agent (`make layer`) |
-| `npm i --no-save jsdom fake-indexeddb` | page tests (`tests/page.test.mjs`) |
+| `make web` and `npm i --no-save jsdom fake-indexeddb` | page tests (`tests/page.test.mjs`) |
 | `rustup component add rust-src` | the wasm modules, and so every wasm test |
 
 The page tests stub the Worker and the terminal. A change to the page's looks or to
@@ -99,6 +100,13 @@ The page tests stub the Worker and the terminal. A change to the page's looks or
   sides' tests read. Another format needs another number in its first line.
 - Whoever may read releases may not, for that alone, use the network (`Apps` in `crates/server/src/lib.rs`) or push (`only_with_token` in
   `crates/server/src/releases.rs`). A pushed release is untrusted: the server checks all of it before anyone sees it.
+
+**Documentation and comments**
+
+- The README is the front page: what this is, how to try it, where to read on. Details go to `docs/`, in one place only; other pages link there.
+- Say what the code cannot: why it is so, what was measured, what others count on, what breaks if it changes. Leave out what the code says itself, such as
+  lists of options (`help.rs` has them), values, and what a line does. Leave out how it was before.
+- Describe what works, not what is planned.
 
 ## Measuring speed
 

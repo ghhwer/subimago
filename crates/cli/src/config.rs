@@ -1,34 +1,5 @@
-//! What need not be given on every command line, and what a project is. A flag wins over the environment (`SUBIMAGO_STATE`), then
-//! come `subimago.toml` of the project (in this directory or the nearest above), the user's `~/.config/subimago/config.toml`
-//! and the defaults.
-//!
-//! ```toml
-//! remote = "https://subimago.example"  # the subimago-server that `subimago push` sends releases to
-//!
-//! [project]                      # only in subimago.toml, as the releases and [layers]
-//! name = "acme/python"           # a name of its own, or with whose it is before a slash
-//! version = "0.1.0"
-//! kernel = "6.12.122-1"          # only to choose one: otherwise it is the one in subimago.lock
-//! state = "build/subimago"       # the folder with the kernel and, in `store`, the layers and their names; default .subimago
-//!
-//! [release]                      # what others get, under the project's name
-//! layer = "python"               # with all it was made on
-//! data = ["/workspace", "/home"] # belongs to who uses it: an update leaves it alone
-//!
-//! [releases."acme/tools"]        # any number of others, with the same settings
-//! layer = "tools"
-//! version = "1.2.0"              # if it is not the project's
-//!
-//! [build]                        # as in a recipe's BUILD line, which wins over this
-//! memory = 1024
-//! cores = 4
-//!
-//! [layers]                       # what the project consists of: `subimago build` makes them all
-//! python = "recipes/python.recipe"
-//! ```
-//!
-//! Relative paths start at the file's own directory. The files are a small part of TOML: strings, whole numbers, and lists of
-//! strings on one line.
+//! The settings files: the project's `subimago.toml` (in this directory or the nearest above) and the user's. docs/PROJECTS.md
+//! says what is in them, and what wins.
 
 use super::build::Settings;
 use subimago_store::release::{check_data, check_project_name, check_release_name, check_version};
@@ -277,7 +248,6 @@ impl Config {
         self.get(STATE).map(|f| f.value.to_string().into()).or_else(|| Some(self.project.as_ref()?.join(STATE_DIR)))
     }
 
-    /// The directory of the project, if this is one.
     pub fn project(&self) -> Option<&Path> {
         self.project.as_deref()
     }

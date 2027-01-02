@@ -1,15 +1,8 @@
 #!/usr/bin/env bash
-# `make serve`: the demo app and the subimago-server it needs, together, until Ctrl-C.
+# `make serve`: the demo app and the subimago-server it needs, together, until Ctrl-C. README.md says how to use it.
 #
 # Three programs, as for any app: `subimago` pushes a release (this repository's own, see subimago.toml), the server keeps it and gives
-# machines a network, and the app comes from a web server of its own. Builds what is missing first (the first run downloads about 200 MB
-# and takes 10 minutes or more).
-#
-#   PORT (8000)           the demo
-#   SERVER_PORT (8787)    subimago-server
-#   SERVER_ARGS           more options for it, such as "--allow-private" or "--no-network"
-#
-# The server's folder is image/cache/server, and the token for pushing to it is in image/cache/server-token.
+# machines a network, and the app comes from a web server of its own.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 PORT="${PORT:-8000}" SERVER_PORT="${SERVER_PORT:-8787}" MAKE="${MAKE:-make}"

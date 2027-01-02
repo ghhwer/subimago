@@ -50,7 +50,6 @@ pub struct Freed {
 
 pub struct Layers {
     pub store: DirStore,
-    /// By digest.
     pub all: BTreeMap<Digest, Layer>,
     names: BTreeMap<String, Digest>,
 }
@@ -219,7 +218,7 @@ impl Layers {
         Ok(Some(freed))
     }
 
-    /// Count, and with `delete` remove, what no layer refers to: an upload or a build that did not finish leaves it.
+    /// Count, and with `delete` remove, what no layer refers to: a build that did not finish leaves it.
     pub fn prune(&self, delete: bool) -> Result<Freed, String> {
         if !self.intact() {
             return Err("the store has a damaged layer or lacks a base, so what is unused cannot be told".into());

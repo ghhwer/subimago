@@ -1,5 +1,5 @@
 // Getting layers from a server. A request costs a round trip however little it carries, and a layer is mostly small
-// files, so blobs travel many to a request (POST /blobs/get, docs/STORAGE.md).
+// files, so blobs travel many to a request (POST /blobs/get, crates/server/src/releases.rs).
 
 const BATCH = 2 << 20; // bytes in a request: small enough that progress moves
 const AT_ONCE = 4;

@@ -74,11 +74,8 @@ pub struct Soc {
     pub ram: Ram,
     pub gic: Seg<Gic>,
     pub uart: Uart,
-    /// The guest filesystem device, if one is attached.
     pub virtio: Option<Virtio9p>,
-    /// The network card, if the guest has one.
     pub net: Option<VirtioNet>,
-    /// Streams between the host and programs in the guest, if there are any.
     pub vsock: Option<VirtioVsock>,
     /// Set when the guest writes the test finisher (bare-metal tests).
     pub exit: Option<i32>,

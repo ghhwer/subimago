@@ -1,9 +1,7 @@
 // Runs the machine off the main thread, in slices, so the page stays responsive.
 //
-// Started by Machine (machine.js), which speaks this protocol. URLs in it are absolute: here, a relative one would not mean what it does in the page.
-//
-// main -> worker: {type:'start', wasm, kernel?, initrd?, cmdline, ramMib, cores?, threads? (the cores run on Workers, as several do), fs?: {base, layers, blobs, params: {NAME: value}, spaceMib?, serverUrl?, ahead?: [{digest, len}] to download without being asked}, net?: {relayUrl, token, allowPrivate}} | {type:'changes'} | {type:'input', data} | {type:'guest', data: frames for the guest's agent, see guest.js}
-// worker -> main: {type:'output', data} | {type:'guest', data} | {type:'status', state, instret, ms} | {type:'exit', code} | {type:'error', message}
+// Machine (machine.js) starts it: boot() there makes the first message, and on() lists what comes back. URLs in it are absolute: here, a relative one
+// would not mean what it does in the page.
 import { Subimago, TICKS_PER_MS } from './emulator.js';
 import { NetBridge } from './net.js';
 import { startCores } from './cores.js';

@@ -26,7 +26,6 @@ impl Uart {
         self.rx.extend(bytes);
     }
 
-    /// Console output waiting for the host.
     pub fn has_output(&self) -> bool {
         !self.tx.is_empty()
     }

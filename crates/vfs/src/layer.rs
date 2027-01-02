@@ -378,7 +378,7 @@ impl Store for MemStore {
     }
 }
 
-/// The dev store: a directory of `<hex digest>` files.
+/// A store in a directory, with a file for each blob, named by its digest.
 pub struct DirStore(pub std::path::PathBuf);
 
 impl Store for DirStore {

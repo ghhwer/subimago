@@ -1,24 +1,8 @@
-# Relay protocol v0
+# The relay's protocol
 
-A sandboxed page can't open sockets, but it can `fetch()`. The relay turns HTTP requests into TCP streams. It is a part of
-`subimago-server` (`crates/server/src/relay.rs`), under `/relay`: `POST /relay/v1/session`, and so on. The client is
-`sdk/relay-client.js`; an app only says `network: true` ([SDK](../README.md#the-sdk)).
-
-## Who may use it
-
-Whoever can use it has a way onto the network, with the server's address. So reading releases does not give the right to it, and neither does the token for pushing:
-
-| Option | Lets in | Protects against |
-|---|---|---|
-| none | web pages on this computer (`localhost`), and programs that can reach the server | any other site that is open in your browser |
-| `--app https://app.example`, one or more | pages of that app | other sites that use your server for their machines |
-| `--network-token T` | whoever sends `Authorization: Bearer T` | everything without the token, also programs that are not browsers |
-| `--no-network` | nobody | |
-
-`--app` goes by the `Origin` that browsers send, which a program can make up. A token in a public web app can be read by its
-visitors. So for an app that everybody can open, neither keeps out someone who means to use your server: limit what
-it can reach with `--allow-ports` and a firewall, and how much with whatever is in front of it. Private addresses are refused
-unless you say `--allow-private`, and names are checked after they are looked up.
+A page cannot open sockets, but it can `fetch()`. The relay turns its HTTP requests into TCP connections and datagrams. It is the part of `subimago-server` that
+gives machines a network, under `/relay`: `POST /relay/v1/session`, and so on. This page is for whoever writes another client or relay. An app only says
+`network: true` ([the SDK](SDK.md#boot-a-release)), and [Run a server](SERVER.md#who-may-use-the-network) says who may use it.
 
 ## Endpoints
 
@@ -29,8 +13,7 @@ unless you say `--allow-private`, and names are checked after they are looked up
 | `DELETE /v1/session/{id}` | Drop the session and all its streams. |
 | `GET /v1/health` | Liveness. |
 
-If the server has a token, send `Authorization: Bearer <token>`. Every site may read the replies, also a refusal, and `X-Seq` is
-exposed; who is let in is described above.
+If the server has a token, send `Authorization: Bearer <token>`. Every site may read the replies, also a refusal, and `X-Seq` is exposed.
 
 ## Frames
 
@@ -44,15 +27,14 @@ are chosen by the client.
 | 3 CLOSE | half-close (done writing) | remote finished; stream is gone |
 | 4 ERROR | | failed (message); stream is gone |
 | 5 RESET | abort now | |
-| 6 RESOLVE | payload: a host name | its addresses, textual, one per line (the id is from the same space as streams) |
+| 6 RESOLVE | payload: a host name (the id is from the same space as streams) | its addresses, textual, one per line. Otherwise `ERROR` |
 | 7 WINDOW | payload `u32 BE`: how many more DATA bytes the server may send on this stream | |
 | 8 PING | payload: an IPv4 address | empty: it answered. Otherwise `ERROR` |
 | 9 UDP | payload `ip:port`: open a datagram flow | |
 
 ## UDP and ping
 
-On by default; `--allow-udp false` turns both off (`--net-allow-udp false` in the terminal).
-The address and port policy applies.
+A server can turn both off. The address and port policy applies.
 
 A UDP flow is a stream opened with `UDP`: each `DATA` frame is one datagram, there is no
 window, and datagrams are dropped, not queued, when a side falls behind. The relay closes a
@@ -70,7 +52,7 @@ The server sends at most 512 KiB of DATA on a stream before it needs a `WINDOW`,
 slow reader slows its own remote instead of filling the page's memory. The reference
 client grants automatically after `onData` returns, unless `stream.autoGrant` is false.
 In the other direction the relay has no window: the client knows the server took the
-bytes when the exchange carrying them returns.
+bytes when the exchange carrying them returns. So a client that sends frames has to keep a long-poll going while it waits for that.
 
 ## Limits of a session
 
@@ -85,8 +67,6 @@ limits on exchanges, streams and lookups by itself, and the two on what is queue
 | frames waiting for the client | about 1 MiB of DATA, 2 MiB with the other kinds. Beyond that, remotes are not read, and an exchange whose frames need an answer returns only when a long-poll has taken some. |
 | streams and UDP flows | 256. A closed one counts until its `CLOSE` or `ERROR` is queued. |
 | lookups, pings | 64 and 8, each until its answer is queued |
-
-So a client that sends frames has to keep a long-poll going while it waits for them to return.
 
 ## The gateway speaks it too
 
@@ -110,14 +90,12 @@ of bytes written.
   CGNAT, ULA, multicast and v4-mapped/NAT64 equivalents are refused. The check
   runs on the **resolved** address that is then connected to, so DNS rebinding
   can't slip past it.
-- Optional destination port allowlist, per-session stream cap, session cap,
-  idle expiry.
+- The server's options can allow only some ports, and private addresses.
+- A session that is silent for two minutes ends (`--idle-secs`).
 - The relay sees plaintext TCP. TLS is the guest's job, so for HTTPS it only
-  sees ciphertext. The relay is still a trusted component for availability and
-  metadata (who talks to whom).
-- `--allow-private` is for development only. Don't expose a relay that has it.
+  sees ciphertext. It always sees who talks to whom.
 
-## Known limits (v0)
+## Known limits
 
 - No ICMP other than ping. Datagrams over 1472 bytes are dropped (no fragmentation).
 - A remote that finishes sending closes the whole stream: half-close works only from
@@ -131,5 +109,5 @@ of bytes written.
   request bodies; they need HTTP/2 and a Chromium-only `duplex: 'half'`).
   Writes issued while a send is in flight are coalesced into the next request.
 - Server->client uses long-poll, not a streaming response, so it works through
-  buffering proxies. A streaming `GET` is a possible optimization.
+  buffering proxies.
 - Sessions are in memory on one node; no resume after relay restart.

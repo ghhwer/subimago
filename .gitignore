@@ -1,5 +1,4 @@
 /target
-/image/build
 /image/cache
 sdk/**.wasm
 node_modules

@@ -77,7 +77,6 @@ const IC_IVAU: u32 = r(1, 3, 7, 5, 1);
 const IC_IALLU: u32 = r(1, 0, 7, 5, 0);
 const IC_IALLUIS: u32 = r(1, 0, 7, 1, 0);
 
-/// Ticks of the generic timer per second.
 pub const TIMER_HZ: u64 = 10_000_000;
 
 /// The register field of a system instruction.
@@ -85,7 +84,7 @@ pub(crate) fn key(inst: u32) -> u32 {
     inst >> 5 & 0xffff
 }
 
-/// Requests cores send each other; see [`Core::remote`].
+/// Requests cores send each other; see [`Cpu::remote`].
 mod req {
     pub const TLB_ALL: u64 = 0;
     pub const TLB_VA: u64 = 1;
@@ -100,7 +99,7 @@ pub fn everything_changed() -> [[u64; 2]; 2] {
 }
 
 impl Core {
-    /// Carry out another core's broadcast on this core's private state.
+    /// Forget translations, because this core or another one says so.
     pub fn remote(&mut self, op: [u64; 2]) {
         match op[0] {
             req::TLB_ALL => self.tlb_flush_all(),
@@ -112,7 +111,7 @@ impl Core {
 }
 
 impl<B: Bus> Cpu<B> {
-    /// Carry out a broadcast from a core that does not share this one's decoded blocks.
+    /// Carry out what another core broadcast.
     pub fn remote(&mut self, op: [u64; 2]) {
         match op[0] {
             req::CODE_PAGE => self.code_changed(Some(op[1])),

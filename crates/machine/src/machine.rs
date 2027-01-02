@@ -39,18 +39,16 @@ impl Default for MachineConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
-    /// The instruction budget ran out.
     Budget,
     /// The guest is waiting for an interrupt that only the host can cause
     /// (e.g. console input). Feed input, then call `run` again.
     Idle,
-    /// The guest is idle until its next timer, this many `time` ticks away
+    /// The guest is idle until its next timer, this many ticks away
     /// (`TIMEBASE_HZ` per second). Wait that long, or until input arrives. With `fast_forward` (it waits
     /// for the network), then report the elapsed ticks with [`Machine::skip_time`].
     Sleep(u64),
     /// The guest powered off (PSCI `SYSTEM_OFF` or the test finisher).
     Exit(i32),
-    /// The guest asked for a reboot.
     Reboot,
     /// The guest filesystem needs layer chunks the store does not have yet (lazy stores only).
     /// Take them with [`Machine::fs_wanted`], put them in the store, call [`Machine::fs_resume`].
@@ -137,7 +135,6 @@ impl Machine {
         self.with_devices(|m| m.cpu.bus.vsock.as_mut().map(|v| v.take_frames()).unwrap_or_default())
     }
 
-    /// Frames for the streams.
     pub fn vsock_deliver(&mut self, frames: &[u8]) -> Result<(), &'static str> {
         self.with_devices(|m| m.cpu.bus.vsock.as_mut().ok_or("no vsock device")?.deliver(frames))
     }

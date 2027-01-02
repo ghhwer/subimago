@@ -1,31 +1,18 @@
-//! Wire format between the gateway, its host and the relay (re-implemented in JS). See docs/RELAY.md.
+//! Wire format between the gateway, its host and the relay (re-implemented in sdk/relay-client.js). docs/RELAY.md
+//! says what each kind of frame means, which depends on who sends it, and what its payload is.
 //!
 //! The gateway uses the same frames to talk to whatever hosts it, so a host that
 //! has a relay mostly just forwards them.
 
-/// Client -> server: open a stream to `host:port` (payload, UTF-8).
-/// Server -> client: stream is connected.
 pub const OPEN: u8 = 1;
-/// Bytes for / from the stream.
 pub const DATA: u8 = 2;
-/// Client -> server: half-close (no more data from the guest).
-/// Server -> client: the remote side is finished; the stream is gone.
+/// From the client a half-close, after which data may still come. From the server the stream is gone, as with `ERROR`.
 pub const CLOSE: u8 = 3;
-/// Server -> client: the stream failed (payload: message); the stream is gone.
 pub const ERROR: u8 = 4;
-/// Client -> server: abort the stream immediately.
 pub const RESET: u8 = 5;
-/// Client -> server: resolve the host name in the payload.
-/// Server -> client: its addresses, textual, one per line. Failures use `ERROR`.
 pub const RESOLVE: u8 = 6;
-/// Flow control: the payload (u32 BE) is how many more DATA bytes may be sent
-/// towards the sender of this frame on this stream.
 pub const WINDOW: u8 = 7;
-/// Client -> server: ping the IPv4 address in the payload (text).
-/// Server -> client: it answered (empty). No answer, or pings not allowed: `ERROR`.
 pub const PING: u8 = 8;
-/// Client -> server: open a datagram flow to `ip:port`. It then uses the stream frames,
-/// with one datagram per `DATA` and no `WINDOW`: what cannot be taken is dropped.
 pub const UDP: u8 = 9;
 
 /// DATA bytes either side may send on a new stream before the first `WINDOW`.

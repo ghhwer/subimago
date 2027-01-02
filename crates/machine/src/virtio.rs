@@ -1,10 +1,9 @@
 //! virtio-mmio (modern, version 2): the register and queue handling shared by the
-//! devices, and virtio-9p. The network card is in [`crate::virtio_net`].
+//! devices, and virtio-9p.
 //!
 //! The guest kicks a queue by writing `QueueNotify`; the machine calls the device's
 //! `service` from its poll loop (guest RAM is not reachable from the register
-//! interface). 9P requests complete synchronously, so every kick is answered by the
-//! next poll.
+//! interface). The next poll answers every 9P request, unless one has to wait for chunks.
 
 use std::ops::Range;
 use subimago_vfs::P9Server;

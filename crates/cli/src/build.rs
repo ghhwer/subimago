@@ -1,18 +1,8 @@
-//! `subimago build RECIPE`: boot a base layer, carry out the recipe in the guest and commit
-//! what changed as one new layer. The recipe is a small subset of a Dockerfile:
+//! `subimago build RECIPE`: boot a base layer, carry out the recipe (docs/RECIPES.md) in the guest and commit
+//! what changed as one new layer.
 //!
-//! ```text
-//! FROM alpine [LAYER]...          # a base ("alpine", "alpine:3.25.1") or a layer, by name or digest, plus layers on top
-//! BUILD memory=1024 cores=4       # the machine that builds: memory, disk (MiB), cores, timeout (seconds)
-//! COPY src /dest                  # from the recipe's directory; only before the first RUN
-//! RUN apk add --no-cache python3  # sh, stops at the first failing command; `\` continues a line
-//! TEMPLATE app.conf /etc/app.conf # a file with {{subimago:NAME}} in it; only at the end
-//! ```
-//!
-//! Whoever boots the layer supplies the value of NAME. A template is added after the commands, which do not
-//! see it, so building needs no value.
-//!
-//! What has not changed since the last build is not done again: see `cache.rs`.
+//! A template is added after the commands, which do not see it, so building needs no value. What has not changed
+//! since the last build is not done again: see `cache.rs`.
 
 use crate::SAY;
 use subimago_term::progress::{self, Status};
@@ -351,7 +341,7 @@ impl<F: Fn(Vec<u8>) + Clone + Send + 'static> Guest<F> {
 
 pub struct Options {
     pub recipe: PathBuf,
-    /// Where `make linux layer` put the kernel and its initramfs.
+    /// The folder with the kernel and its initramfs.
     pub kernels: PathBuf,
     pub store: PathBuf,
     /// Values for the templates of the layers the recipe starts from.

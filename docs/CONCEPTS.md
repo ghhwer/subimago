@@ -3,11 +3,11 @@
 The words Subimago uses, and how the things they name fit together. To try them, see [Getting started](GETTING-STARTED.md).
 
 ```mermaid
-flowchart LR
+flowchart TB
   recipe["Recipe: hello.recipe"] -- "subimago build" --> layer["Layer"]
   base["Base: alpine"] --> stack
   layer --> stack["Stack: base and layers"]
-  name["Name: hello"] -- "points to" --> layer
+  name["Name: hello-python"] -- "points to" --> layer
   stack -- "subimago run" --> machine["Running machine"]
   kernel["Kernel, with its initramfs"] --> machine
   stack -- "subimago push" --> release["Release: acme/greeter 0.1.0"]
@@ -51,9 +51,10 @@ flowchart BT
 
 Here `tools` has Python too, and `node` stands on its own.
 
-**What a machine changes is gone when it stops**, unless you save it as a new layer (`subimago run --commit`). Layers themselves are never written to, so any number of machines can use the same one.
+**What a machine changes is gone when it stops**, unless you save it as a new layer (`subimago run --commit`). Layers themselves are never written to, so any
+number of machines can use the same one.
 
 **A layer can need a value**, such as a key. Whoever runs the layer gives it, and it is never in the layer: see
-[layers that need a key](../README.md#layers-that-need-a-key).
+[files that need a key](RECIPES.md#files-that-need-a-key).
 
-How layers are stored is in [STORAGE.md](STORAGE.md), how to release them in [Make a release](RELEASES.md).
+How layers are stored is in [Storage](STORAGE.md), how to release them in [Make a release](RELEASES.md).

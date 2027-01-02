@@ -1,11 +1,4 @@
-//! `subimago run LAYER` : boot Linux on the terminal, with a layer from the store as its filesystem.
-//! `subimago run --kernel Image --initrd initramfs.cpio.gz` : the same, from files.
-//! `subimago run --bare prog.bin` : run a bare-metal program at 0x40000000.
-//!
-//! Ctrl-A x quits (like QEMU's -nographic).
-//!
-//! Scripting: `--until TEXT` exits (status 0) once the guest has printed TEXT; `--fast-forward`
-//! skips idle time instead of waiting for it in real time; `--stats` prints instructions and wall time.
+//! The command line. `help.rs` says what each command does; `run` is here, and the small commands.
 
 mod build;
 mod cache;

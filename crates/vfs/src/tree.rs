@@ -207,7 +207,6 @@ pub struct TemplateFile {
     pub text: Vec<u8>,
 }
 
-/// Whether `path` is somewhere under `dir`.
 fn inside(path: &[u8], dir: &[u8]) -> bool {
     path.strip_prefix(dir).is_some_and(|r| r.first() == Some(&b'/'))
 }

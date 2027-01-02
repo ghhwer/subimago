@@ -2,28 +2,19 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusError;
 
-/// The interrupt controller's system-register interface, as seen by one core.
+/// The interrupt controller's system-register interface, as seen by one core: `Iar` is ICC_IAR1_EL1, and so on.
+/// Reading that one acknowledges the interrupt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gic {
-    /// ICC_IAR1_EL1: acknowledge the highest pending interrupt.
     Iar,
-    /// ICC_HPPIR1_EL1
     Hppir,
-    /// ICC_EOIR1_EL1
     Eoir,
-    /// ICC_DIR_EL1
     Dir,
-    /// ICC_PMR_EL1
     Pmr,
-    /// ICC_BPR1_EL1
     Bpr,
-    /// ICC_CTLR_EL1
     Ctlr,
-    /// ICC_IGRPEN1_EL1
     Igrpen,
-    /// ICC_RPR_EL1
     Rpr,
-    /// ICC_SGI1R_EL1
     Sgi,
 }
 
